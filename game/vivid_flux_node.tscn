@@ -1,0 +1,20 @@
+[gd_scene format=3 uid="uid://dxts10p7cvak4"]
+
+[sub_resource type="BoxMesh" id="BoxMesh_o0npy"]
+lightmap_size_hint = Vector2i(14, 21)
+
+[node name="Main" type="Node3D" unique_id=9085167]
+transform = Transform3D(1.0000001, 0, 1.8626451e-09, 0, 1, 0, -9.313226e-10, 0, 1.0000001, 0, 0, 0)
+
+[node name="VividFluxNode" type="VividFluxNode" parent="." unique_id=1097402247]
+transform = Transform3D(0.7155328, 0, 0.6985792, 0, 1, 0, -0.6985792, 0, 0.7155328, 0, 0, 0)
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="VividFluxNode" unique_id=709425183]
+mesh = SubResource("BoxMesh_o0npy")
+
+[node name="Camera3D" type="Camera3D" parent="." unique_id=507640874]
+transform = Transform3D(0.18223551, 0, 0.9832548, 0, 1, 0, -0.9832548, 0, 0.18223551, 3.301897, 0, 0.10797809)
+fov = 89.99999
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=840498871]
+transform = Transform3D(0.9999999, 0, -9.3132235e-10, 0, 1, 0, 0, 0, 0.9999999, 1.2695414, 1.8890121, 1.1986243)
