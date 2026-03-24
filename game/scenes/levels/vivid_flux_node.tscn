@@ -1,0 +1,61 @@
+[gd_scene format=3 uid="uid://dxts10p7cvak4"]
+
+[ext_resource type="VividElementData" uid="uid://df7k0evn04hno" path="res://resources/elements/water_element.tres" id="1_4jufd"]
+[ext_resource type="Shader" uid="uid://dmxp8oeed5t1b" path="res://vfx/vivid_pulse.gdshader" id="2_4jufd"]
+[ext_resource type="VividBiomeData" uid="uid://drcbgu15il4ss" path="res://resources/biomes/test_biome.tres" id="3_jpo05"]
+[ext_resource type="Material" uid="uid://bxrbytb3e2m43" path="res://resources/shaders/terrain_material.tres" id="4_ve35v"]
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_2tn6j"]
+ground_bottom_color = Color(0.13277736, 0.43071672, 0.08674071, 1)
+ground_curve = 0.0053588036
+sun_angle_max = 132.86
+sun_curve = 0.13518693
+energy_multiplier = 0.2
+
+[sub_resource type="Sky" id="Sky_g6k3x"]
+sky_material = SubResource("ProceduralSkyMaterial_2tn6j")
+
+[sub_resource type="Environment" id="Environment_2tn6j"]
+background_mode = 2
+background_energy_multiplier = 3.0
+sky = SubResource("Sky_g6k3x")
+glow_enabled = true
+glow_intensity = 1.0
+glow_strength = 0.6
+glow_blend_mode = 0
+
+[sub_resource type="BoxMesh" id="BoxMesh_o0npy"]
+lightmap_size_hint = Vector2i(14, 21)
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_jpo05"]
+render_priority = 0
+shader = ExtResource("2_4jufd")
+shader_parameter/albedo_color = Color(0, 0.89411765, 1, 1)
+shader_parameter/base_emission_strength = 5.0
+shader_parameter/pulse_speed = 3.0
+
+[node name="Main" type="Node3D" unique_id=9085167]
+transform = Transform3D(1.0000001, 0, 1.8626451e-09, 0, 1, 0, -9.313226e-10, 0, 1.0000001, 0, 0, 0)
+
+[node name="Camera3D" type="Camera3D" parent="." unique_id=507640874]
+transform = Transform3D(-0.50753814, 0.22300605, -0.8322698, 0, 0.9659258, 0.258819, 0.8616291, 0.13136055, -0.49024418, -3.6695263, 2.5970442, -5.0263076)
+fov = 89.99999
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=840498871]
+transform = Transform3D(0.9999999, 0, -9.3132235e-10, 0, 1, 0, 0, 0, 0.9999999, 1.2695414, 1.8890121, 1.1986243)
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=365571224]
+environment = SubResource("Environment_2tn6j")
+
+[node name="VividFluxNode" type="VividFluxNode" parent="." unique_id=1097402247]
+stability = 2.0
+element_data = ExtResource("1_4jufd")
+transform = Transform3D(-0.5106832, 0, 0.86197007, 0, 1, 0, -0.86197007, 0, -0.5106832, 0, 0, 0)
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="VividFluxNode" unique_id=709425183]
+mesh = SubResource("BoxMesh_o0npy")
+surface_material_override/0 = SubResource("ShaderMaterial_jpo05")
+
+[node name="VividTerrain" type="VividTerrain" parent="." unique_id=787822846]
+biome_data = ExtResource("3_jpo05")
+terrain_material = ExtResource("4_ve35v")

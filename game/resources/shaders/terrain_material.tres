@@ -1,0 +1,15 @@
+[gd_resource type="ShaderMaterial" format=3 uid="uid://bxrbytb3e2m43"]
+
+[ext_resource type="Shader" uid="uid://b8klqld6x0cdk" path="res://resources/shaders/terrain.gdshader" id="1_uvwbd"]
+[ext_resource type="Texture2D" uid="uid://b18c4iaq6guvd" path="res://resources/textures/grass-1.jpg" id="2_0pq76"]
+[ext_resource type="Texture2D" uid="uid://bxjyoyrt4lmx7" path="res://resources/textures/stone.jpg" id="3_mkth4"]
+[ext_resource type="Texture2D" uid="uid://b7iaks0cwxyt3" path="res://resources/textures/snow.jpg" id="4_mkth4"]
+
+[resource]
+render_priority = 2
+shader = ExtResource("1_uvwbd")
+shader_parameter/grass_texture = ExtResource("2_0pq76")
+shader_parameter/rock_texture = ExtResource("3_mkth4")
+shader_parameter/snow_texture = ExtResource("4_mkth4")
+shader_parameter/uv_scale = 0.20000000880148
+shader_parameter/vivid_chunk_offset = Vector2(0, 0)

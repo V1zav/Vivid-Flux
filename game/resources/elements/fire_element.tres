@@ -1,0 +1,7 @@
+[gd_resource type="VividElementData" format=3 uid="uid://blgj34opt0410"]
+
+[resource]
+element_name = "Fire"
+albedo_color = Color(1, 0.19607843, 0, 1)
+rotation_speed = 0.2
+emission_strength = 5.0

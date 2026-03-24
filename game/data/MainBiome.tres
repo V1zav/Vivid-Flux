@@ -1,0 +1,20 @@
+[gd_resource type="VividBiomeData" format=3 uid="uid://bv88addejcbpw"]
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_ii0uh"]
+noise_type = 0
+seed = 3716
+frequency = 0.03
+fractal_octaves = 6
+fractal_lacunarity = 3.0
+fractal_gain = 0.4
+fractal_weighted_strength = 0.6
+domain_warp_fractal_octaves = 2
+domain_warp_fractal_gain = 45.0
+metadata/_preview_in_3d_space_ = true
+
+[resource]
+base_noise = SubResource("FastNoiseLite_ii0uh")
+seed = 3716
+plains_ratio = 32.0
+hills_ratio = 24.0
+mountains_ratio = 8.0

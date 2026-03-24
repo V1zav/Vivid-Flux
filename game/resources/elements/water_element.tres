@@ -1,0 +1,7 @@
+[gd_resource type="VividElementData" format=3 uid="uid://df7k0evn04hno"]
+
+[resource]
+element_name = "Water"
+albedo_color = Color(0, 0.89411765, 1, 1)
+rotation_speed = 0.1
+emission_strength = 5.0

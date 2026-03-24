@@ -1,10 +1,25 @@
+#include "register_types.h"
+
+// Данные (Resources) - регистрируем первыми
+#include "../data/elements/vivid_element_data.h"
+#include "../data/resources/vivid_biome_data.h"
+#include "../data/resources/vivid_rune.h"
+
+// Ноды (Nodes)
+#include "../nodes/flux/vivid_flux_node.h"
+#include "../nodes/spawner/vivid_spawner.h"
+#include "../nodes/terrain/vivid_terrain.h"
+#include "../nodes/terrain/vivid_terrain_chunk.h"
+#include "../nodes/terrain/vivid_terrain_manager.h"
+#include "../nodes/terrain/vivid_world_save_system.h"
+#include "../nodes/player/vivid_inventory_component.h"
+#include "../nodes/player/vivid_player.h"
+
 #include <gdextension_interface.h>
+#include <godot_cpp/core/class_db.hpp> // Добавлено для ClassDB
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/godot.hpp>
-#include "register_types.h"
-#include "../elements/vivid_element_data.h"
-#include "../nodes/vivid_flux_node.h"
-#include <godot_cpp/variant/utility_functions.hpp>
+#include <godot_cpp/variant/utility_functions.hpp> // Для print
 
 using namespace godot;
 
@@ -12,19 +27,38 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
         return;
     }
-    // Этот текст ДОЛЖЕН появиться в консоли Godot при запуске
-    UtilityFunctions::print("Vivid Flux Module: Initializing classes..."); 
-    
-    GDREGISTER_CLASS(VividFluxNode);
-}
-void uninitialize_vivid_flux_module(ModuleInitializationLevel p_level) {}
 
+    UtilityFunctions::print("Vivid Flux Module: Registering Classes..."); 
+    
+    // ПРАВИЛЬНЫЙ СПОСОБ РЕГИСТРАЦИИ (Godot 4.x)
+    
+    // 1. Сначала ресурсы/данные
+    ClassDB::register_class<VividElementData>();
+    ClassDB::register_class<VividBiomeData>();
+    ClassDB::register_class<VividRune>();
+
+    // 2. Затем компоненты и логика
+    ClassDB::register_class<VividInventoryComponent>();
+    
+    // 3. Затем физические объекты и менеджеры
+    ClassDB::register_class<VividFluxNode>();
+    ClassDB::register_class<VividSpawner>();
+    ClassDB::register_class<VividTerrain>();
+    ClassDB::register_class<VividTerrainChunk>();
+    ClassDB::register_class<VividWorldSaveSystem>();
+    ClassDB::register_class<VividTerrainManager>();
+    ClassDB::register_class<VividPlayer>();
+}
+
+void uninitialize_vivid_flux_module(ModuleInitializationLevel p_level) {
+    if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
+        return;
+    }
+    // Здесь обычно ничего не нужно для простых классов
+}
 
 extern "C" {
-// __declspec(dllexport) — говорит компилятору выставить эту функцию наружу DLL
-// GDExtensionBool — тип возвращаемого значения
-// __stdcall — соглашение о вызовах
-__declspec(dllexport) GDExtensionBool __stdcall library_init(GDExtensionInterfaceGetProcAddress p_get_proc_address, const GDExtensionClassLibraryPtr p_library, GDExtensionInitialization *r_initialization) {
+GDExtensionBool GDE_EXPORT library_init(GDExtensionInterfaceGetProcAddress p_get_proc_address, const GDExtensionClassLibraryPtr p_library, GDExtensionInitialization *r_initialization) {
     godot::GDExtensionBinding::InitObject init_obj(p_get_proc_address, p_library, r_initialization);
 
     init_obj.register_initializer(initialize_vivid_flux_module);

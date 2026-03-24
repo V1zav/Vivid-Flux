@@ -15,4 +15,8 @@ void VividElementData::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_rotation_speed"), &VividElementData::get_rotation_speed);
     ClassDB::bind_method(D_METHOD("set_rotation_speed", "p_speed"), &VividElementData::set_rotation_speed);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "rotation_speed"), "set_rotation_speed", "get_rotation_speed");
+
+    ClassDB::bind_method(D_METHOD("get_emission_strength"), &VividElementData::get_emission_strength);
+    ClassDB::bind_method(D_METHOD("set_emission_strength", "p_strength"), &VividElementData::set_emission_strength);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "emission_strength", PROPERTY_HINT_RANGE, "0,100,0.1"), "set_emission_strength", "get_emission_strength");
 }

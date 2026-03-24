@@ -1,0 +1,8 @@
+[gd_resource type="VividBiomeData" format=3 uid="uid://drcbgu15il4ss"]
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_3et4j"]
+frequency = 0.05
+metadata/_preview_in_3d_space_ = true
+
+[resource]
+base_noise = SubResource("FastNoiseLite_3et4j")

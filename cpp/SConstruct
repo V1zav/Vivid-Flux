@@ -22,7 +22,11 @@ if sys.platform == "win32":
 out_file = "../game/bin/libvividflux"
 
 # Собираем все .cpp файлы из твоей папки src
-sources = Glob('src/*.cpp') + Glob('src/*/*.cpp')
+sources = []
+for root, dirs, files in os.walk('src'):
+    for file in files:
+        if file.endswith('.cpp'):
+            sources.append(os.path.join(root, file))
 
 # Указываем, где искать скомпилированную библиотеку моста
 env.Append(LIBPATH=['godot-cpp/bin/'])
