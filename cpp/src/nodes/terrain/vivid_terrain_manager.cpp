@@ -974,4 +974,6 @@ void VividTerrainManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("_on_noise_changed"), &VividTerrainManager::_on_noise_changed);
     ClassDB::bind_method(D_METHOD("_connect_biome_signals"), &VividTerrainManager::_connect_biome_signals);
     ClassDB::bind_method(D_METHOD("get_player_position"), &VividTerrainManager::get_player_position);
+    ClassDB::bind_method(D_METHOD("force_editor_refresh"), &VividTerrainManager::force_editor_refresh);
+    ClassDB::bind_method(D_METHOD("update_chunks"), &VividTerrainManager::update_chunks);
 }

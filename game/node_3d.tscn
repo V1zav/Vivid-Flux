@@ -4,7 +4,7 @@
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_a202f"]
 noise_type = 0
-seed = 3716
+seed = 3717
 frequency = 0.012
 fractal_octaves = 8
 fractal_lacunarity = 3.2
@@ -12,7 +12,7 @@ fractal_gain = 0.4
 
 [sub_resource type="VividBiomeData" id="VividBiomeData_noarx"]
 base_noise = SubResource("FastNoiseLite_a202f")
-seed = 3716
+seed = 3717
 plains_ratio = 20.0
 hills_ratio = 5.0
 mountains_ratio = 15.0
@@ -24,7 +24,7 @@ biome_data = SubResource("VividBiomeData_noarx")
 render_distance = 3
 chunk_size = 64.0
 terrain_material = ExtResource("2_noarx")
-seed = 3716
+seed = 3717
 player_node_path = NodePath("../Player")
 collision_radius_chunks = 3
 hysteresis_chunks = 5
