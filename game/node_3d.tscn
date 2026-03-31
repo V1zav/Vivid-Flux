@@ -1,33 +1,44 @@
 [gd_scene format=3 uid="uid://do6eadaw32lql"]
 
+[ext_resource type="Script" uid="uid://c8pl6s1mk4wdo" path="res://scripts/voxel_migration.gd" id="1_noarx"]
 [ext_resource type="Material" uid="uid://bxrbytb3e2m43" path="res://resources/shaders/terrain_material.tres" id="2_noarx"]
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_a202f"]
 noise_type = 0
-seed = 3717
-frequency = 0.012
+seed = 3715
 fractal_octaves = 8
 fractal_lacunarity = 3.2
 fractal_gain = 0.4
 
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_noarx"]
+noise_type = 0
+seed = 3721
+frequency = 0.015
+
 [sub_resource type="VividBiomeData" id="VividBiomeData_noarx"]
 base_noise = SubResource("FastNoiseLite_a202f")
-seed = 3717
+seed = 3715
 plains_ratio = 20.0
 hills_ratio = 5.0
-mountains_ratio = 15.0
+mountains_ratio = 12.0
+cave_noise = SubResource("FastNoiseLite_noarx")
+voxel_max_depth = 16
+use_sparse_voxel_mode = true
 
 [node name="Node3D" type="Node3D" unique_id=775382909]
+script = ExtResource("1_noarx")
 
 [node name="VividTerrainManager" type="VividTerrainManager" parent="." unique_id=894450788]
 biome_data = SubResource("VividBiomeData_noarx")
 render_distance = 3
 chunk_size = 64.0
+use_voxel_mode = true
 terrain_material = ExtResource("2_noarx")
-seed = 3717
-player_node_path = NodePath("../Player")
+seed = 3715
+player_node_path = NodePath("../Player/VividPlayer")
 collision_radius_chunks = 3
-hysteresis_chunks = 5
+hysteresis_chunks = 4
+script = ExtResource("1_noarx")
 
 [node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=2122762368]
 transform = Transform3D(0.97317886, 0.12630257, 0.19227725, 0, -0.8358073, 0.5490229, 0.23004973, -0.53429747, -0.81339, 0, 42.865097, 0)
@@ -36,7 +47,7 @@ light_indirect_energy = 2.0
 shadow_enabled = true
 
 [node name="Player" type="Node3D" parent="." unique_id=1369362919]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -27.614841, 29.895279, 93.74273)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 40, 0)
 
 [node name="VividPlayer" type="VividPlayer" parent="Player" unique_id=1207103998]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -28.165298, -19.70227, -22.04422)
