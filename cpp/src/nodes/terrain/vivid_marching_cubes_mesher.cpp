@@ -420,16 +420,19 @@ VividMarchingCubesMesher::MeshData VividMarchingCubesMesher::generate_mesh(
     return result;
 }
 
-// ===== DENSITY GRID GENERATION =====
-float* VividMarchingCubesMesher::generate_density_grid(
+// FIX #4: DENSITY GRID GENERATION — возвращает PackedFloat32Array вместо raw pointer
+PackedFloat32Array VividMarchingCubesMesher::generate_density_grid(
     const VividBiomeData* biome_data,
     int grid_size,
     int chunk_size,
     const Vector3& chunk_world_pos
 ) {
-    if (!biome_data) return nullptr;
+    PackedFloat32Array grid;
+    if (!biome_data) return grid;
     
-    float* grid = new float[grid_size * grid_size * grid_size];
+    int total_size = grid_size * grid_size * grid_size;
+    grid.resize(total_size);
+    float* grid_ptr = grid.ptrw();
     float scale = chunk_size / (float)(grid_size - 1);
     
     for (int z = 0; z < grid_size; z++) {
@@ -439,7 +442,7 @@ float* VividMarchingCubesMesher::generate_density_grid(
                 float world_y = chunk_world_pos.y + y * scale;
                 float world_z = chunk_world_pos.z + z * scale;
                 
-                grid[grid_index(x, y, z, grid_size)] = biome_data->get_density(world_x, world_y, world_z);
+                grid_ptr[grid_index(x, y, z, grid_size)] = biome_data->get_density(world_x, world_y, world_z);
             }
         }
     }

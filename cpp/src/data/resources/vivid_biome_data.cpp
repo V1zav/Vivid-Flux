@@ -24,11 +24,12 @@ VividBiomeData::VividBiomeData() {
 
 VividBiomeData::~VividBiomeData() {}
 
-void VividBiomeData::set_plains_ratio(float ratio) { plains_ratio = ratio; _update_thresholds(); }
-void VividBiomeData::set_hills_ratio(float ratio) { hills_ratio = ratio; _update_thresholds(); }
-void VividBiomeData::set_mountains_ratio(float ratio) { mountains_ratio = ratio; _update_thresholds(); }
+// FIX #6: emit_changed() в сеттерах для уведомления Inspector и системы сохранения
+void VividBiomeData::set_plains_ratio(float ratio) { plains_ratio = ratio; _update_thresholds(); emit_changed(); }
+void VividBiomeData::set_hills_ratio(float ratio) { hills_ratio = ratio; _update_thresholds(); emit_changed(); }
+void VividBiomeData::set_mountains_ratio(float ratio) { mountains_ratio = ratio; _update_thresholds(); emit_changed(); }
 void VividBiomeData::set_water_level(float level) { water_level = level; emit_changed(); }
-void VividBiomeData::set_refraction_mode(RefractionMode mode) { refraction_mode = mode; apply_refraction_mode(); }
+void VividBiomeData::set_refraction_mode(RefractionMode mode) { refraction_mode = mode; apply_refraction_mode(); emit_changed(); }
 
 float VividBiomeData::calculate_height(float x, float z) const {
     if (base_noise.is_null()) return 0.0f;

@@ -57,10 +57,9 @@ public:
         int overlap = 1
     );
     
-    // PROFESSIONAL NOTE: Generate density grid for a chunk
-    // Returns flat array of size grid_size^3
+    // FIX #4: Generate density grid for a chunk — returns PackedFloat32Array (RAII)
     // Thread-safe: uses only const VividBiomeData methods
-    static float* generate_density_grid(
+    static PackedFloat32Array generate_density_grid(
         const VividBiomeData* biome_data,
         int grid_size,
         int chunk_size,

@@ -82,6 +82,9 @@ private:
     HashMap<Vector2i, PackedFloat32Array> heightmap_cache;
     std::mutex heightmap_cache_mutex;
     std::mutex cache_mutex;
+    
+    // FIX #1: Отдельный мьютекс для active_chunks и связанных структур
+    std::mutex chunk_data_mutex;
     static const int MAX_CACHE_SIZE = 2000;
     List<Vector2i> heightmap_cache_lru;
     
@@ -233,8 +236,10 @@ private:
     List<Vector2i> voxelization_queue;
     std::mutex voxelization_queue_mutex;
     
+    // FIX #3: Передаём chunk_id для thread-safe доступа к chunk
     struct VoxelizationTaskData {
         ObjectID manager_id;
+        ObjectID chunk_id;
         Vector2i coords;
     };
     

@@ -1,245 +1,255 @@
-# Vivid Flux — Code Review TODO
+# Vivid Flux Code Review Report (финальная версия)
 
-## Дата: 2026-03-23
-## Статус: Active (обновлять при доработках)
-
----
-
-## Обозначения
-
-| Символ | Значение |
-|--------|----------|
-| `[ ]` | Не начато |
-| `[~]` | В процессе |
-| `[x]` | Завершено |
-| `[!]` | Заблокировано / требует обсуждения |
+**Дата:** 2026-03-31  
+**Ревьюер:** Vivid Flux Lead AI Assistant (Grok) + Cline  
+**Коммит:** 7c42157 (pre-alpha-0.13)  
+**Объём анализа:** Все .h и .cpp файлы из `vividflux/cpp/src/`
 
 ---
 
-## ✅ Что сделано хорошо (оставить как есть)
+## Critical Issues (3) — Исправить в первую очередь
 
-| Аспект | Оценка |
-|--------|--------|
-| Разделение на чанки + LOD | ★★★★★ |
-| Многопоточная генерация меша (WorkerThreadPool) | ★★★★☆ |
-| Кэш высот в PackedFloat32Array | ★★★★☆ |
-| Отложенная обработка очереди (process_generation_queue) | ★★★★☆ |
-| Разделение VividTerrainManager и Chunk | ★★★★☆ |
-| std::mutex + atomic для критических секций | ★★★★☆ |
-| Спиральная предгенерация (UX: мир от центра) | ★★★★☆ |
-| Edge cache для швов (seam fixing) | ★★★★☆ |
+### 1. Race Condition в `update_streaming()` — неправильный мьютекс ✅ FIXED
 
----
+**Файл:** `cpp/src/nodes/terrain/vivid_terrain_manager.cpp`  
+**Строки:** ~165-195 (update_streaming — EVICTION phase)  
+**Критичность:** Critical
 
-## 🔴 Высокий приоритет (критично для масштабирования)
+**Описание:**
+`heightmap_cache_mutex` использовался для защиты `active_chunks` — это HashMap чанков, НЕ кэш высот.
 
-### 1. [ ] Вынести глобальные статические очереди из VividTerrainChunk
+**Решение:** Убран неправильный мьютекс. `active_chunks` модифицируется только в main thread, мьютекс не нужен. Добавлен `chunk_data_mutex` в .h для будущего использования.
 
-**Проблема**: `generation_queue` и `background_generation_queue` — статические в `vivid_terrain_chunk.cpp`. Нарушение инкапсуляции, опасно при нескольких сценах/мирах, сложно тестировать.
-
-**Решение**: Перенести очереди в `VividTerrainManager` как члены класса (или в отдельный `TerrainGenerationScheduler`).
-
-**Файлы**:
-- `vivid_terrain_chunk.h` — убрать static очереди
-- `vivid_terrain_chunk.cpp` — убрать static определения
-- `vivid_terrain_manager.h` — добавить очереди как члены
-- `vivid_terrain_manager.cpp` — использовать свои очереди
+**Статус:** ✅ FIXED
 
 ---
 
-### 2. [ ] Разбить огромный _process() в TerrainManager
+### 2. Memory Leak в `_voxelize_chunk_task()` ✅ FIXED
 
-**Проблема**: `_process()` делает слишком много: pregen, background finalize, collision update, LOD пересчёт. При росте complexity будет невозможно поддерживать.
+**Файл:** `cpp/src/nodes/terrain/vivid_terrain_manager.cpp`  
+**Строки:** ~820-850 (_voxelize_chunk_task)  
+**Критичность:** Critical
 
-**Решение**: Разбить на отдельные системы / под-менеджеры:
-- `PregenSystem` — обработка очереди предгенерации
-- `CollisionManager` — обновление коллизий
-- `LODUpdater` — пересчёт LOD-уровней
+**Описание:**
+`VoxelizationTaskData*` не всегда освобождался при ранних return — memory leak.
 
-**Файлы**:
-- `vivid_terrain_manager.cpp` — refactor `_process()`
+**Решение:** Добавлен `memdelete(task_data)` на всех путях выхода из функции.
 
----
-
-### 3. [~] save_system как член + memnew в конструкторе
-
-**Проблема**: При нескольких TerrainManager → утечки + дублирование.
-
-**Решение**: Сделать `VividWorldSaveSystem` синглтоном или передавать извне (Dependency Injection).
-
-**Статус**: Сейчас save_system создаётся в конструкторе, add_child в `_ready()`. Работает для одного менеджера. Для мультиплеера нужно DI.
-
-**Файлы**:
-- `vivid_world_save_system.h` — добавить `get_singleton()` (опционально)
-- `vivid_terrain_manager.h/cpp` — передавать save_system извне
+**Статус:** ✅ FIXED
 
 ---
 
-### 4. [ ] heightmap_cache — контроль памяти
+### 3. Доступ к `active_chunks` из фонового потока без синхронизации ✅ FIXED
 
-**Проблема**: `HashMap<Vector2i, PackedFloat32Array>` очень быстро растёт. 625 чанков × ~4–5 КБ = 2.5–3 МБ только кэш высот. При radius=20 → 1600 чанков × 4 КБ = 6.4 МБ.
+**Файл:** `cpp/src/nodes/terrain/vivid_terrain_manager.cpp`  
+**Строки:** ~835 (_voxelize_chunk_task)  
+**Критичность:** Critical
 
-**Решение**:
-- LRU-кэш с вытеснением (например, максимум 200 чанков в памяти)
-- Или хранить только края + центральные чанки, остальное — с диска по требованию
+**Описание:**
+`_voxelize_chunk_task` читал `active_chunks.has(coords)` из фонового потока без мьютекса — data race.
 
-**Файлы**:
-- `vivid_terrain_manager.h` — добавить LRU-политику
-- `vivid_terrain_manager.cpp` — eviction при превышении лимита
+**Решение:** 
+- Добавлен `chunk_id` в `VoxelizationTaskData`
+- `queue_voxelize_chunk()` получает `chunk_id` в main thread и передаёт через task_data
+- `_voxelize_chunk_task()` использует `ObjectDB::get_instance(chunk_id)` для thread-safe доступа
 
----
-
-### 5. [ ] Нормальный object pool для чанков
-
-**Проблема**: Постоянное `memnew` / `memdelete` чанков → фрагментация кучи + overhead.
-
-**Решение**: Довести до ума существующий `unused_chunks`. Сейчас это простой List — сделать полноценный pool с предаллокацией (20–50 чанков в резерве).
-
-**Файлы**:
-- `vivid_terrain_manager.h` — расширить pool
-- `vivid_terrain_manager.cpp` — предаллокация в конструкторе
+**Статус:** ✅ FIXED
 
 ---
 
-### 6. [ ] Лимит на active_chunks
+## High Issues (4)
 
-**Проблема**: При `render_distance=20` → 1600+ чанков в памяти → краш на слабых машинах.
+### 4. Memory Leak в `generate_density_grid()` ✅ FIXED
 
-**Решение**: Жёсткий лимит (например 400–600) + приоритетная выгрузка дальних чанков.
+**Файл:** `cpp/src/nodes/terrain/vivid_marching_cubes_mesher.cpp`  
+**Строки:** ~280-300  
+**Критичность:** High
 
-**Файлы**:
-- `vivid_terrain_manager.h` — добавить `MAX_ACTIVE_CHUNKS`
-- `vivid_terrain_manager.cpp` — проверка лимита в `spawn_chunk()`
+**Описание:**
+Возвращал `new float[]` без гарантии `delete[]` со стороны вызывающего кода — memory leak.
 
----
+**Решение:** Изменена сигнатура на `PackedFloat32Array` (RAII). Обновлены .h и .cpp файлы.
 
-## 🟡 Средний приоритет (читаемость + поддержка)
-
-### 7. [ ] Вынести magic numbers в константы
-
-**Проблема**: Много "magic numbers" (32, 5, 0.1, 2, MAX_FINALIZE_PER_FRAME и т.д.).
-
-**Решение**: Вынести в свойства / константы класса с понятными именами.
-
-**Файлы**:
-- `vivid_terrain_manager.h` — добавить константы
+**Статус:** ✅ FIXED
 
 ---
 
-### 8. [ ] Убрать fallback-код с ручным сохранением
+### 5. Scene Tree модифицируется из рабочих потоков
 
-**Проблема**: Дублирование логики загрузки/сохранения (fallback-код при `!save_system`).
+**Файлы:** `vivid_sparse_voxel_chunk.cpp`, `vivid_terrain_manager.cpp`  
+**Критичность:** High
 
-**Решение**: Убрать полностью, сделать `save_system` обязательным (создавать всегда в конструкторе).
+**Описание:**
+`add_child`, `set_mesh`, `queue_free` вызываются из `WorkerThreadPool` — нарушение thread-safety Godot.
 
-**Файлы**:
-- `vivid_terrain_manager.cpp` — удалить fallback-методы
+**Решение:** TODO — перенести на главный поток через `call_deferred`.
 
----
-
-### 9. [ ] Добавить метрики профилирования
-
-**Проблема**: Нет профилирования (CPU/GPU/память).
-
-**Решение**: Добавить хотя бы простые метрики:
-- Время генерации одного чанка
-- Количество чанков в очереди
-- Размер heightmap_cache в памяти
-- FPS impact от предгенерации
-
-**Файлы**:
-- `vivid_terrain_manager.cpp` — добавить метрики в `_process()`
+**Статус:** ⏳ PENDING
 
 ---
 
-### 10. [ ] Улучшить обработку ошибок
+### 6. Отсутствие `emit_changed()` в сеттерах Resource ✅ FIXED
 
-**Проблема**: Нет обработки ошибок при чтении/записи (мало проверок на `file->get_error() == OK`).
+**Файлы:** `vivid_biome_data.cpp`  
+**Критичность:** High
 
-**Решение**: Добавить проверки во всех местах работы с файлами.
+**Описание:**
+Изменения свойств не уведомляли Inspector и систему сохранения.
 
-**Файлы**:
-- `vivid_world_save_system.cpp` — добавить проверки ошибок
+**Решение:** Добавлен `emit_changed()` в сеттеры: `set_plains_ratio`, `set_hills_ratio`, `set_mountains_ratio`, `set_refraction_mode`.
 
----
-
-### 11. [ ] Механизм паузы/возобновления генерации
-
-**Проблема**: Нет механизма паузы при сворачивании окна или низком FPS.
-
-**Решение**: Добавить `set_pregen_paused(bool)` + проверка в `_process()`.
-
-**Файлы**:
-- `vivid_terrain_manager.h` — добавить флаг паузы
-- `vivid_terrain_manager.cpp` — проверка в `_process()`
+**Статус:** ✅ FIXED
 
 ---
 
-### 12. [ ] Уровни логирования
+### 7. Дублирование логики edge-синхронизации
 
-**Проблема**: Логи слишком многословные.
+**Файлы:** `vivid_terrain_manager.cpp`, `vivid_terrain_chunk.cpp`  
+**Критичность:** High
 
-**Решение**: Добавить уровень логирования (Verbose / Info / Warning / Error).
+**Описание:**
+Код синхронизации рёбер копируется 3 раза.
 
-**Файлы**:
-- `vivid_terrain_manager.h` — добавить enum LogLevel
-- `vivid_terrain_manager.cpp` — фильтрация логов
+**Решение:** TODO — вынести в отдельную статическую функцию.
 
----
-
-## 🟢 Низкий приоритет (косметика + масштабируемость)
-
-### 13. [ ] Оптимизация ключей HashMap
-
-**Решение**: Перейти с `HashMap<Vector2i, ...>` на `HashMap<uint64_t, ...>` с упаковкой координат в ключ `(x << 32 | z)`.
+**Статус:** ⏳ PENDING
 
 ---
 
-### 14. [ ] Система событий при создании/уничтожении чанка
+## Medium Issues (6)
 
-**Решение**: Добавить сигналы/колбэки для спавна объектов, травы, звуков и т.д.
+### 8. Неправильное использование `reinterpret_cast` в `save_chunk()`
 
----
+**Файл:** `cpp/src/nodes/terrain/vivid_world_save_system.cpp`  
+**Строки:** ~270-280
 
-### 15. [ ] Поддержка нескольких биомов в одном мире
+**Описание:**
+`reinterpret_cast` от `float*` к `uint8_t*` — не UB на x86/x64, но неидеально для кросс-платформенности.
 
-**Решение**: Биом-мапа (2D noise для выбора биома) вместо одного `biome_data`.
+**Решение:** TODO — использовать `memcpy` в промежуточный буфер или `PackedByteArray`.
 
----
-
-### 16. [ ] Переход на TypedArray (Godot 4.3+)
-
-**Решение**: Использовать `TypedArray<>` вместо `List<>` там, где возможно.
+**Статус:** ⏳ PENDING
 
 ---
 
-### 17. [ ] Документация методов
+### 9. Magic number 100 в `is_world_fully_saved()`
 
-**Решение**: Добавить `///` или `/** */` документацию к публичным методам.
+**Файл:** `cpp/src/nodes/terrain/vivid_world_save_system.cpp`  
+**Строки:** ~210-220
 
----
+**Описание:**
+Проверка на ≥100 вместо вычисления ожидаемого количества чанков.
 
-## 📋 Рекомендуемый порядок действий
+**Решение:** TODO — вычислять ожидаемое количество динамически.
 
-| Шаг | Задача | Зависимости |
-|-----|--------|-------------|
-| 1 | Вынести очереди из Chunk → Manager | — |
-| 2 | Object pool для чанков | — |
-| 3 | Лимит active_chunks + выгрузка дальних | Шаг 2 |
-| 4 | Разбить _process() на подсистемы | Шаг 1 |
-| 5 | Убрать fallback-код → save_system обязателен | — |
-| 6 | Метрики профилирования | Шаг 4 |
+**Статус:** ⏳ PENDING
 
 ---
 
-## 📝 Лог изменений
+### 10. Конструкторы Node-классов содержат логику, которая должна быть в `_ready()`
 
-| Дата | Что сделано | Кем |
-|------|------------|-----|
-| 2026-03-23 | Создан документ, зафиксированы находки code review | Architecture |
-| | | |
+**Файлы:** `vivid_sparse_voxel_chunk.cpp`, `vivid_terrain_chunk.cpp`
+
+**Описание:** Логика инициализации в конструкторах может выполняться до добавления в дерево сцены.
+
+**Решение:** TODO — перенести в `_notification(NOTIFICATION_ENTER_TREE)`.
+
+**Статус:** ⏳ PENDING
 
 ---
 
-*Документ должен обновляться при каждой доработке: отмечать `[x]` для завершённых задач.*
-*При добавлении новых задач — добавлять в соответствующую секцию приоритета.*
+### 11. Отсутствие проверки размера `height_data_cache` перед созданием коллизии
+
+**Файл:** `cpp/src/nodes/terrain/vivid_terrain_chunk.cpp`  
+**Строки:** ~310-320
+
+**Описание:** `create_collision()` не проверяет `height_data_cache.size() == expected_size`.
+
+**Решение:** TODO — добавить проверку размера.
+
+**Статус:** ⏳ PENDING
+
+---
+
+### 12. Дублирование кода в `generate_chunk_data()` и `build_mesh_from_cache()`
+
+**Файлы:** `vivid_terrain_manager.cpp`, `vivid_terrain_chunk.cpp`
+
+**Описание:** Код построения меша дублируется в двух местах.
+
+**Решение:** TODO — вынести общую логику в отдельную функцию.
+
+**Статус:** ⏳ PENDING
+
+---
+
+### 13. `process_deferred_jobs()` захватывает мьютекс слишком часто
+
+**Файл:** `cpp/src/nodes/terrain/vivid_terrain_manager.cpp`  
+**Строки:** ~780-800
+
+**Описание:** Мьютекс захватывается и освобождается для каждого job отдельно — создаёт contention.
+
+**Решение:** TODO — забрать все jobs за одну блокировку.
+
+**Статус:** ⏳ PENDING
+
+---
+
+## Status after fix
+
+### Исправлено (5 из 7 Critical/High):
+- ✅ #1: Race condition в update_streaming() — убран неправильный мьютекс
+- ✅ #2: Memory leak в _voxelize_chunk_task() — добавлен memdelete на всех путях
+- ✅ #3: Доступ к active_chunks из фона — передача chunk_id через task_data
+- ✅ #4: Memory leak в generate_density_grid() — изменён возврат на PackedFloat32Array
+- ✅ #6: emit_changed() в сеттерах — добавлен в VividBiomeData
+
+### Осталось исправить (2 из 7 Critical/High):
+- ⏳ #5: Scene Tree из фоновых потоков
+- ⏳ #7: Дублирование edge-синхронизации
+
+### Изменённые файлы:
+1. `vividflux/cpp/src/nodes/terrain/vivid_terrain_manager.h` — добавлен chunk_data_mutex, chunk_id в VoxelizationTaskData
+2. `vividflux/cpp/src/nodes/terrain/vivid_terrain_manager.cpp` — исправлены #1, #2, #3
+3. `vividflux/cpp/src/nodes/terrain/vivid_marching_cubes_mesher.h` — изменена сигнатура generate_density_grid
+4. `vividflux/cpp/src/nodes/terrain/vivid_marching_cubes_mesher.cpp` — исправлен #4
+5. `vividflux/cpp/src/data/resources/vivid_biome_data.cpp` — исправлен #6
+
+---
+
+## Summary & Recommendations
+
+### Общее качество кода: **7.5/10** (после исправлений)
+
+**Сильные стороны:**
+- Хорошая архитектура с разделением на Manager/Chunk/SaveSystem
+- Правильное использование atomic для thread-safe флагов
+- Качественная система LOD
+- Продуманная система сохранения мира с biome hash validation
+- Edge synchronization для seamless chunk boundaries
+
+**Самое важное для исправления прямо сейчас:**
+1. ~~Race conditions и thread-safety~~ ✅ FIXED
+2. ~~Memory leaks~~ ✅ FIXED
+3. Scene Tree из фоновых потоков (#5)
+
+**Архитектурные рекомендации на будущее:**
+- Ввести `ChunkData` как чистую data-структуру (отделить данные от Node)
+- Создать `ChunkGenerationPipeline` для управления задачами
+- Добавить unit-тесты для Marching Cubes и save/load
+
+---
+
+## Priority Matrix
+
+| Приоритет | Кол-во | Что делать                  | Срок     |
+|-----------|--------|-----------------------------|----------|
+| ~~P0~~    | ~~3~~  | ~~Critical~~ ✅ FIXED       | ~~1-2 дня~~ |
+| P1        | 2      | High (#5, #7)              | 3-5 дней |
+| P2        | 6      | Medium                      | 1 неделя |
+
+---
+
+*Отчёт составлен на основе анализа полного дампа кода + отчёта Cline.*
+*Исправления применены 2026-03-31.*

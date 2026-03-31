@@ -199,14 +199,12 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
         }
     }
     
-    // ШАГ 2: EVICTION — сохраняем и удаляем чанки за пределами
+    // FIX #1: ШАГ 2: EVICTION — без неправильного мьютекса
+    // active_chunks модифицируется только в main thread, мьютекс не нужен
     List<Vector2i> chunks_to_evict;
-    {
-        std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-        for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-            if (!required_coords.has(pair.key)) {
-                chunks_to_evict.push_back(pair.key);
-            }
+    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+        if (!required_coords.has(pair.key)) {
+            chunks_to_evict.push_back(pair.key);
         }
     }
     
@@ -1674,8 +1672,16 @@ void VividTerrainManager::queue_voxelize_chunk(const Vector2i &coords) {
     
     voxelization_queue.push_back(coords);
     
+    // FIX #3: Получаем chunk_id для thread-safe доступа
+    VividTerrainChunk *chunk = nullptr;
+    if (active_chunks.has(coords)) {
+        chunk = active_chunks[coords];
+    }
+    if (!chunk) return;
+    
     VoxelizationTaskData *task_data = memnew(VoxelizationTaskData);
     task_data->manager_id = get_instance_id();
+    task_data->chunk_id = chunk->get_instance_id();
     task_data->coords = coords;
     
     WorkerThreadPool::get_singleton()->add_native_task(
@@ -1697,12 +1703,11 @@ void VividTerrainManager::_voxelize_chunk_task(void *p_userdata) {
         return;
     }
     
+    // FIX #3: Используем chunk_id для thread-safe доступа к chunk
+    VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(
+        ObjectDB::get_instance(task_data->chunk_id)
+    );
     Vector2i coords = task_data->coords;
-    
-    VividTerrainChunk *chunk = nullptr;
-    if (manager->active_chunks.has(coords)) {
-        chunk = manager->active_chunks[coords];
-    }
     
     if (!chunk || !chunk->is_inside_tree()) {
         memdelete(task_data);
