@@ -1,41 +1,105 @@
 #!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+================================================================================
+  SConstruct — VividFlux GDExtension Build System
+================================================================================
+
+  PROFESSIONAL NOTE:
+  This SConstruct configures the build environment for the VividFlux
+  GDExtension module targeting Godot 4.3+ via godot-cpp.
+
+  The base environment is inherited from godot-cpp/SConstruct, which provides:
+    - C++17 standard enforcement
+    - Platform-specific compiler/linker flags (MSVC, GCC, Clang)
+    - Godot API header paths and generated bindings
+    - Correct shared library naming per platform
+    - Debug/release target configuration
+
+  Supported platforms:  windows | linux | macos
+  Supported targets:    template_debug | template_release
+
+  Usage examples:
+    scons platform=windows target=template_debug -j8
+    scons platform=linux target=template_release -j$(nproc)
+
+================================================================================
+"""
+
 import os
 import sys
 
-# Используем стандартный способ создания окружения
-env = Environment()
+# ==============================================================================
+# PROFESSIONAL NOTE: Inherit godot-cpp base environment
+# ==============================================================================
+# SConscript() returns the Environment object pre-configured by godot-cpp.
+# This is the ONLY correct way to set up a GDExtension build for Godot 4.3+.
+# Manual environment construction will miss critical flags and break
+# cross-platform compatibility.
 
-# Добавляем пути к заголовочным файлам
+env = SConscript("godot-cpp/SConstruct")
+
+# ==============================================================================
+# PROFESSIONAL NOTE: Preprocessor definitions
+# ==============================================================================
+# VIVID_FLUX_MODULE enables conditional compilation paths specific to this
+# extension. Guard all VividFlux-only code with #ifdef VIVID_FLUX_MODULE.
+
+env.Append(CPPDEFINES=["VIVID_FLUX_MODULE"])
+
+# ==============================================================================
+# PROFESSIONAL NOTE: Include paths
+# ==============================================================================
+# The '#' prefix tells SCons that paths are relative to the directory
+# containing this SConstruct file (cpp/). All source subdirectories are
+# registered so that headers can be included without relative path hacks.
+
 env.Append(CPPPATH=[
-    'src/', 
-    'godot-cpp/include/', 
-    'godot-cpp/gen/include/', 
-    'godot-cpp/gdextension/'
+    "#src",
+    "#src/core",
+    "#src/data/elements",
+    "#src/data/resources",
+    "#src/nodes/terrain",
+    "#src/nodes/player",
+    "#src/nodes/flux",
+    "#src/nodes/spawner",
 ])
 
-# Настройки для Windows
-if sys.platform == "win32":
-    env.Append(CPPFLAGS=["/EHsc", "/D_CRT_SECURE_NO_WARNINGS", "/std:c++17", "/vmg"])
+# ==============================================================================
+# PROFESSIONAL NOTE: Source file collection
+# ==============================================================================
+# PROFESSIONAL NOTE: On Windows, Glob("src/**/*.cpp") may not work with SCons.
+# Use explicit Glob calls for each subdirectory to ensure all sources are found.
 
-# Название выходного файла (DLL)
-# Он будет сохранен в папку game/bin/
-out_file = "../game/bin/libvividflux"
-
-# Собираем все .cpp файлы из твоей папки src
 sources = []
-for root, dirs, files in os.walk('src'):
-    for file in files:
-        if file.endswith('.cpp'):
-            sources.append(os.path.join(root, file))
+sources += Glob("src/*.cpp")
+sources += Glob("src/core/*.cpp")
+sources += Glob("src/data/elements/*.cpp")
+sources += Glob("src/data/resources/*.cpp")
+sources += Glob("src/nodes/terrain/*.cpp")
+sources += Glob("src/nodes/player/*.cpp")
+sources += Glob("src/nodes/flux/*.cpp")
+sources += Glob("src/nodes/spawner/*.cpp")
 
-# Указываем, где искать скомпилированную библиотеку моста
-env.Append(LIBPATH=['godot-cpp/bin/'])
-env.Append(LIBS=['libgodot-cpp.windows.template_debug.x86_64.lib'])
+# ==============================================================================
+# PROFESSIONAL NOTE: Output library path
+# ==============================================================================
+# The target path is relative to cpp/. SCons appends the platform extension:
+#   Windows  -> .dll
+#   Linux    -> .so
+#   macOS    -> .dylib
+#
+# The .gdextension file references this library via:
+#   windows.debug.x86_64 = "res://bin/libvividflux.dll"
 
-# Создаем общую библиотеку (DLL)
 library = env.SharedLibrary(
-    target=out_file,
-    source=sources
+    target="../game/bin/libvividflux",
+    source=sources,
 )
+
+# ==============================================================================
+# PROFESSIONAL NOTE: Default build target
+# ==============================================================================
+# Running bare `scons` without arguments builds the shared library.
 
 Default(library)

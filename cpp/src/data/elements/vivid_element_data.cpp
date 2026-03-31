@@ -1,0 +1,46 @@
+#include "vivid_element_data.h"
+#include <godot_cpp/core/class_db.hpp>
+
+using namespace godot;
+
+VividElementData::VividElementData() {}
+
+VividElementData::~VividElementData() {}
+
+void VividElementData::set_albedo_color(const Color &p_color) {
+    albedo_color = p_color;
+}
+
+Color VividElementData::get_albedo_color() const {
+    return albedo_color;
+}
+
+void VividElementData::set_emission_strength(float p_strength) {
+    emission_strength = p_strength;
+}
+
+float VividElementData::get_emission_strength() const {
+    return emission_strength;
+}
+
+void VividElementData::set_rotation_speed(float p_speed) {
+    rotation_speed = p_speed;
+}
+
+float VividElementData::get_rotation_speed() const {
+    return rotation_speed;
+}
+
+void VividElementData::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("get_albedo_color"), &VividElementData::get_albedo_color);
+    ClassDB::bind_method(D_METHOD("set_albedo_color", "p_color"), &VividElementData::set_albedo_color);
+    ADD_PROPERTY(PropertyInfo(Variant::COLOR, "albedo_color"), "set_albedo_color", "get_albedo_color");
+
+    ClassDB::bind_method(D_METHOD("get_emission_strength"), &VividElementData::get_emission_strength);
+    ClassDB::bind_method(D_METHOD("set_emission_strength", "p_strength"), &VividElementData::set_emission_strength);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "emission_strength", PROPERTY_HINT_RANGE, "0.0,10.0,0.1"), "set_emission_strength", "get_emission_strength");
+
+    ClassDB::bind_method(D_METHOD("get_rotation_speed"), &VividElementData::get_rotation_speed);
+    ClassDB::bind_method(D_METHOD("set_rotation_speed", "p_speed"), &VividElementData::set_rotation_speed);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "rotation_speed", PROPERTY_HINT_RANGE, "0.0,20.0,0.1"), "set_rotation_speed", "get_rotation_speed");
+}
