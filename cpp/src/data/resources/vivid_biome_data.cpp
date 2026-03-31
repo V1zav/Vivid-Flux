@@ -16,6 +16,9 @@ VividBiomeData::VividBiomeData() {
     mountain_mask->set_frequency(0.005f);
     mountain_mask->set_noise_type(FastNoiseLite::TYPE_VALUE);
     
+    // PROFESSIONAL NOTE: Cave noise is nullable — user must assign via Inspector or set_cave_noise()
+    // No default instantiation to avoid Godot WARNING about instantiated default values
+    
     _update_thresholds();
 }
 
@@ -216,7 +219,45 @@ void VividBiomeData::set_master_seed(int p_master_seed) {
     if (attribute_noise.is_valid()) {
         attribute_noise->set_seed(p_master_seed + 5);
     }
+    if (cave_noise.is_valid()) {
+        cave_noise->set_seed(p_master_seed + 6);
+    }
     _on_noise_changed();
+}
+
+// ===== VOXEL DENSITY =====
+float VividBiomeData::get_density(float x, float y, float z) const {
+    // PROFESSIONAL NOTE: Multi-layered density for Marching Cubes voxel terrain
+    // Positive density = solid, negative = air
+    
+    // Layer 1: Base height surface (replicates original 2D terrain shape)
+    float surface_height = calculate_height(x, z);
+    float base = surface_height - y;
+    
+    // Layer 2: 3D cave noise (creates underground caves and tunnels)
+    float cave = 0.0f;
+    if (cave_noise.is_valid()) {
+        cave = cave_noise->get_noise_3d(x * 0.8f, y * 1.2f, z * 0.8f);
+    }
+    
+    // Layer 3: Overhang offset (creates floating islands and overhangs)
+    float overhang = 0.0f;
+    if (overhang_intensity > 0.01f) {
+        Vector3 offset = calculate_vertex_offset(x, y, z);
+        overhang = offset.y * 0.5f;
+    }
+    
+    // Combine layers: base surface + cave carving + overhang support
+    // Cave noise * 8.0 creates significant carving depth
+    return base + cave * 8.0f + overhang;
+}
+
+void VividBiomeData::set_cave_noise(const Ref<FastNoiseLite> p_noise) {
+    cave_noise = p_noise;
+    if (cave_noise.is_valid()) {
+        cave_noise->set_seed(seed + 6);
+    }
+    emit_changed();
 }
 
 void VividBiomeData::_bind_methods() {
@@ -249,4 +290,25 @@ void VividBiomeData::_bind_methods() {
     ADD_PROPERTY(PropertyInfo(Variant::INT, "refraction_mode", PROPERTY_HINT_ENUM, "Origin,Chaos,Harmony,Anomaly"), "set_refraction_mode", "get_refraction_mode");
 
     ClassDB::bind_method(D_METHOD("_on_noise_changed"), &VividBiomeData::_on_noise_changed);
+    
+    // PROFESSIONAL NOTE: Cave noise for 3D voxel density field
+    ClassDB::bind_method(D_METHOD("get_cave_noise"), &VividBiomeData::get_cave_noise);
+    ClassDB::bind_method(D_METHOD("set_cave_noise", "p_noise"), &VividBiomeData::set_cave_noise);
+    ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "cave_noise", PROPERTY_HINT_RESOURCE_TYPE, "FastNoiseLite"), "set_cave_noise", "get_cave_noise");
+
+    // PROFESSIONAL NOTE: get_density for voxel terrain (exposed to GDScript)
+    ClassDB::bind_method(D_METHOD("get_density", "x", "y", "z"), &VividBiomeData::get_density);
+    
+    // ===== SPARSE VOXEL PARAMETERS =====
+    ClassDB::bind_method(D_METHOD("get_voxel_max_depth"), &VividBiomeData::get_voxel_max_depth);
+    ClassDB::bind_method(D_METHOD("set_voxel_max_depth", "depth"), &VividBiomeData::set_voxel_max_depth);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "voxel_max_depth", PROPERTY_HINT_RANGE, "8,128,1"), "set_voxel_max_depth", "get_voxel_max_depth");
+    
+    ClassDB::bind_method(D_METHOD("get_cave_carve_threshold"), &VividBiomeData::get_cave_carve_threshold);
+    ClassDB::bind_method(D_METHOD("set_cave_carve_threshold", "threshold"), &VividBiomeData::set_cave_carve_threshold);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "cave_carve_threshold", PROPERTY_HINT_RANGE, "-1.0,0.0,0.01"), "set_cave_carve_threshold", "get_cave_carve_threshold");
+    
+    ClassDB::bind_method(D_METHOD("get_use_sparse_voxel_mode"), &VividBiomeData::get_use_sparse_voxel_mode);
+    ClassDB::bind_method(D_METHOD("set_use_sparse_voxel_mode", "use"), &VividBiomeData::set_use_sparse_voxel_mode);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_sparse_voxel_mode"), "set_use_sparse_voxel_mode", "get_use_sparse_voxel_mode");
 }

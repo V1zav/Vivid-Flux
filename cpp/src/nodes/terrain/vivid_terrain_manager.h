@@ -15,8 +15,13 @@
 #include <mutex>
 #include "vivid_terrain_chunk.h"
 #include "vivid_world_save_system.h"
+#include "vivid_sparse_voxel_chunk.h"
+#include "vivid_voxel_modification.h"
 
 namespace godot {
+
+// PROFESSIONAL NOTE: Forward declarations
+class VividBiomeData;
 
 class VividTerrainManager : public Node3D {
     GDCLASS(VividTerrainManager, Node3D)
@@ -29,9 +34,9 @@ private:
     int collision_radius_chunks = 5;
     int hysteresis_chunks = 6;
     int seed = 0;
+    int64_t _current_seed = -1;
     Vector2i last_player_chunk;
-    float chunk_size = 32.0f;
-    bool is_editor_mode = false;
+    mutable Vector3 last_valid_player_position;
     
     Timer *update_timer = nullptr;
 
@@ -39,9 +44,8 @@ private:
     void _on_noise_changed();
     void _on_biome_data_changed();
     
-    static void _generate_chunk_task(void *p_userdata);
-    
     void update_chunks(const Vector3 &player_position);
+    void update_streaming(const Vector2i &current_chunk);
     void spawn_chunk(int x, int z, const Vector3 &player_pos); 
     void despawn_chunk(int x, int z);
     Vector2i world_to_chunk_coords(float world_x, float world_z);
@@ -49,6 +53,8 @@ private:
     bool is_chunk_visible(int chunk_x, int chunk_z, int player_chunk_x, int player_chunk_z);
     bool update_pending = false;
     bool biome_setup_in_progress = false;
+    bool is_editor_mode = false;
+    bool properties_fully_applied = false;
     void _do_deferred_update();
     Ref<Material> terrain_material;
     
@@ -62,47 +68,44 @@ private:
     // Пул неиспользуемых чанков
     List<VividTerrainChunk*> unused_chunks;
     
-    // Методы для пула чанков
     VividTerrainChunk* get_unused_chunk();
     void return_chunk_to_pool(VividTerrainChunk *chunk);
     
-    // Метод для получения чанка по мировым координатам
     VividTerrainChunk* get_chunk_at(const Vector3 &world_pos);
-    
-    // Вспомогательный метод для преобразования мировых координат в сетку
     Vector2i _world_to_grid(const Vector3 &world_pos);
     
     void start_generation();
-    
-    // Обработка очереди фоновой генерации данных
     void process_background_queue();
-    
-    // Обновление коллизий с гистерезисом
     void update_collisions();
     
-    // ===== ГЛОБАЛЬНЫЙ КЭШ ВЫСОТ (LOD 0) =====
-    // Источник истины: все меши и коллизии строятся из этого кэша
+    // ===== ГЛОБАЛЬНЫЙ КЭШ ВЫСОТ =====
     HashMap<Vector2i, PackedFloat32Array> heightmap_cache;
     std::mutex heightmap_cache_mutex;
+    std::mutex cache_mutex;
+    static const int MAX_CACHE_SIZE = 2000;
+    List<Vector2i> heightmap_cache_lru;
+    
+    void _evict_old_cache_entries();
     
     // Предгенерация
     int pregenerate_radius = 12;
     bool world_pregenerated = false;
     bool world_pregeneration_scheduled = false;
-    bool world_loaded_from_disk = false;  // PROFESSIONAL NOTE: Флаг — мир загружен с диска, не генерировать заново
+    bool world_loaded_from_disk = false;
+    bool generation_scheduled = false;
+    bool _force_full_regeneration = false;
+    
     void pregenerate_world(const Vector3 &player_pos);
     void generate_chunk_spiral(int center_x, int center_z, int radius);
     
-    // PROFESSIONAL NOTE: _ready() вызывается ПОСЛЕ полной сборки дерева сцены — безопасный момент для инициализации
-    
-    // PROFESSIONAL NOTE: Пошаговая предгенерация (queued pregen)
+    // Пошаговая предгенерация
     List<Vector2i> pregen_queue;
     int pregen_processed = 0;
     int pregen_total = 0;
     static const int CHUNKS_PER_FRAME = 8;
     void _pregen_process_chunk(const Vector2i &coords);
     
-    // PROFESSIONAL NOTE: Система сохранения мира
+    // Система сохранения мира
     VividWorldSaveSystem *save_system = nullptr;
     
     // Сохранение/загрузка на диск
@@ -125,11 +128,15 @@ private:
     
     void _log_chunk_spawned(const Vector3 &chunk_pos);
     
-    // PROFESSIONAL NOTE: Принудительное обновление редактора после загрузки/генерации мира
-    // Очищает active_chunks, сбрасывает last_player_chunk, пересоздаёт видимые чанки.
-    // Критично для Editor mode: без этого старые чанки (MeshInstance3D) остаются в сцене
-    // и мешают отображению нового мира.
+    void _clear_all_chunks();
+    void _reset_terrain_for_new_seed(int64_t new_seed);
     void force_editor_refresh();
+    void regenerate_all_visible_chunks();
+    
+    void spawn_all_cached_chunks();
+    void _spawn_batch();
+    static const int CHUNKS_PER_BATCH = 35;
+    List<Vector2i> spawn_queue;
 
 public:
     void _process(double delta) override;
@@ -140,6 +147,13 @@ public:
 
     VividTerrainManager();
     ~VividTerrainManager();
+    
+    // ===== ОЧЕРЕДИ ГЕНЕРАЦИИ =====
+    List<VividTerrainChunk*> generation_queue;
+    std::mutex generation_queue_mutex;
+    
+    List<VividTerrainChunk::ChunkGenerationData> background_generation_queue;
+    std::mutex background_generation_queue_mutex;
 
     void set_biome_data(const Ref<VividBiomeData> p_data);
     void set_render_distance(int distance);
@@ -166,12 +180,65 @@ public:
     
     Vector3 get_player_position() const;
     
-    // Кэш высот границ (для бесшовной стыковки)
+    // ===== ЕДИНАЯ ФУНКЦИЯ ГЕНЕРАЦИИ ДАННЫХ ЧАНКА =====
+    PackedFloat32Array generate_chunk_data(const Vector2i &coords);
+    
+    // ===== RECONFIGURE =====
+    void reconfigure_all_chunks();
+    
+    // ===== VOXEL MODE PUBLIC API =====
+    void queue_voxelize_chunk(const Vector2i& coords);
+    void set_use_voxel_mode(bool p_enabled);
+    bool get_use_voxel_mode() const { return use_voxel_mode; }
+    
+    // ===== CHUNK SIZE CONFIGURATION =====
+    int chunk_size = 32;
+    int voxel_grid_resolution = 33;
+    int get_voxel_grid_resolution() const { return voxel_grid_resolution; }
+    
+    // ===== BATCH JOB QUEUE (main-thread) =====
+    // PROFESSIONAL NOTE: Batch cleanup/save jobs to avoid micro-freezes
+    // Jobs are processed in _process() with a limit per frame
+    struct DeferredJob {
+        enum Type { SAVE_CHUNK, CLEANUP_CHUNK };
+        Type type;
+        Vector2i coords;
+        PackedFloat32Array height_data; // For SAVE_CHUNK only
+    };
+    
+    List<DeferredJob> deferred_job_queue;
+    std::mutex deferred_job_queue_mutex;
+    static const int MAX_DEFERRED_JOBS_PER_FRAME = 4;
+    
+    // PROFESSIONAL NOTE: Add save job (called from any thread, thread-safe)
+    void enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data);
+    
+    // PROFESSIONAL NOTE: Add cleanup job (called from any thread, thread-safe)
+    void enqueue_cleanup_job(const Vector2i &coords);
+    
+    // PROFESSIONAL NOTE: Process deferred jobs in main thread
+    void process_deferred_jobs();
+    
+    // Кэш высот границ
     HashMap<Vector2i, VividTerrainChunk::EdgeHeights> edge_height_cache;
     std::mutex edge_cache_mutex;
     
 private:
     NodePath player_node_path;
+    bool verbose_logging = false;
+    
+    // ===== VOXEL MODE =====
+    bool use_voxel_mode = false;
+    
+    List<Vector2i> voxelization_queue;
+    std::mutex voxelization_queue_mutex;
+    
+    struct VoxelizationTaskData {
+        ObjectID manager_id;
+        Vector2i coords;
+    };
+    
+    static void _voxelize_chunk_task(void* p_userdata);
 };
 
 }

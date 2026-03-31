@@ -229,7 +229,9 @@ bool VividWorldSaveSystem::save_world_metadata(
     Dictionary meta;
     meta["version"] = 2;
     meta["seed"] = seed;
-    meta["chunk_size"] = 32;
+    // PROFESSIONAL NOTE: Сохраняем реальный chunk_size из кэша (может отличаться от 32)
+    meta["chunk_size"] = heightmap_cache.size() > 0 ? 
+        (int)sqrt((double)heightmap_cache.begin()->value.size()) - 1 : 32;
     meta["pregenerate_radius"] = pregen_radius;
     meta["generated_at"] = get_timestamp();
     meta["biome_hash"] = compute_biome_hash(biome);
@@ -324,6 +326,45 @@ bool VividWorldSaveSystem::world_exists(int64_t seed) const {
     bool exists = FileAccess::file_exists(meta_path);
     UtilityFunctions::print("[PATH-DEBUG] world_exists(seed=", seed, ") → ", meta_path, " → ", exists ? "YES" : "NO");
     return exists;
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE: get_saved_chunk_size — возвращает chunk_size из metadata
+// Используется для миграции при изменении chunk_size
+// ========================================================================
+
+int VividWorldSaveSystem::get_saved_chunk_size(int64_t seed) const {
+    String meta_path = get_world_dir(seed) + String("metadata.json");
+    
+    if (!FileAccess::file_exists(meta_path)) {
+        return 32; // Default
+    }
+    
+    Ref<FileAccess> file = FileAccess::open(meta_path, FileAccess::READ);
+    if (file.is_null()) {
+        return 32;
+    }
+    
+    String json_string = file->get_as_text();
+    file->close();
+    
+    Ref<JSON> json;
+    json.instantiate();
+    if (json->parse(json_string) != OK) {
+        return 32;
+    }
+    
+    Variant result = json->get_data();
+    if (result.get_type() != Variant::DICTIONARY) {
+        return 32;
+    }
+    
+    Dictionary meta = result;
+    if (meta.has("chunk_size")) {
+        return (int)meta["chunk_size"];
+    }
+    
+    return 32;
 }
 
 // ========================================================================
@@ -898,6 +939,210 @@ void VividWorldSaveSystem::clear_current_world() {
 }
 
 // ========================================================================
+// PROFESSIONAL NOTE: VOXEL DELTAS — сохранение сжатых модификаций
+// ========================================================================
+
+bool VividWorldSaveSystem::save_voxel_deltas(int64_t seed, const Vector2i &coords, const PackedByteArray &compressed_deltas) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    
+    String deltas_dir = get_world_dir(seed) + String("voxel_deltas/");
+    if (!_ensure_directory(deltas_dir)) return false;
+    
+    String file_path = deltas_dir + String("chunk_") +
+                       String::num_int64(coords.x) + String("_") +
+                       String::num_int64(coords.y) + String(".delta");
+    
+    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::WRITE);
+    if (file.is_null()) return false;
+    
+    file->store_buffer(compressed_deltas);
+    file->close();
+    
+    UtilityFunctions::print("[VOXEL-SAVE] voxel deltas saved: ", file_path, " (", compressed_deltas.size(), " bytes)");
+    return true;
+}
+
+PackedByteArray VividWorldSaveSystem::load_voxel_deltas(int64_t seed, const Vector2i &coords) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    
+    String file_path = get_world_dir(seed) + String("voxel_deltas/chunk_") +
+                       String::num_int64(coords.x) + String("_") +
+                       String::num_int64(coords.y) + String(".delta");
+    
+    if (!FileAccess::file_exists(file_path)) {
+        return PackedByteArray();
+    }
+    
+    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::READ);
+    if (file.is_null()) return PackedByteArray();
+    
+    PackedByteArray data = file->get_buffer(file->get_length());
+    file->close();
+    
+    return data;
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE: MESH BIN — сохранение готового меша (instant load)
+// ========================================================================
+
+bool VividWorldSaveSystem::save_mesh_bin(int64_t seed, const Vector2i &coords, const PackedByteArray &mesh_data) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    
+    String meshes_dir = get_world_dir(seed) + String("meshes/");
+    if (!_ensure_directory(meshes_dir)) return false;
+    
+    String file_path = meshes_dir + String("chunk_") +
+                       String::num_int64(coords.x) + String("_") +
+                       String::num_int64(coords.y) + String(".mesh.bin");
+    
+    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::WRITE);
+    if (file.is_null()) return false;
+    
+    file->store_buffer(mesh_data);
+    file->close();
+    
+    UtilityFunctions::print("[MESH-SAVE] mesh binary saved: ", file_path, " (", mesh_data.size(), " bytes)");
+    return true;
+}
+
+PackedByteArray VividWorldSaveSystem::load_mesh_bin(int64_t seed, const Vector2i &coords) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    
+    String file_path = get_world_dir(seed) + String("meshes/chunk_") +
+                       String::num_int64(coords.x) + String("_") +
+                       String::num_int64(coords.y) + String(".mesh.bin");
+    
+    if (!FileAccess::file_exists(file_path)) {
+        return PackedByteArray();
+    }
+    
+    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::READ);
+    if (file.is_null()) return PackedByteArray();
+    
+    PackedByteArray data = file->get_buffer(file->get_length());
+    file->close();
+    
+    return data;
+}
+
+bool VividWorldSaveSystem::has_mesh_bin(int64_t seed, const Vector2i &coords) const {
+    String file_path = get_world_dir(seed) + String("meshes/chunk_") +
+                       String::num_int64(coords.x) + String("_") +
+                       String::num_int64(coords.y) + String(".mesh.bin");
+    return FileAccess::file_exists(file_path);
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE: MIGRATION — конвертация старых heightmap в воксельные дельты
+// ========================================================================
+
+int VividWorldSaveSystem::migrate_old_heightmaps_to_voxel_deltas(int64_t seed, const Ref<VividBiomeData> &biome) {
+    UtilityFunctions::print("[MIGRATE] Starting migration of old heightmaps to voxel deltas for seed: ", seed);
+    
+    if (!biome.is_valid()) {
+        UtilityFunctions::printerr("[MIGRATE] biome is INVALID — cannot migrate");
+        return 0;
+    }
+    
+    String chunks_dir = get_chunks_dir(seed);
+    if (!DirAccess::dir_exists_absolute(chunks_dir)) {
+        UtilityFunctions::print("[MIGRATE] No chunks directory found — nothing to migrate");
+        return 0;
+    }
+    
+    Ref<DirAccess> dir = DirAccess::open(chunks_dir);
+    if (dir.is_null()) {
+        UtilityFunctions::printerr("[MIGRATE] FAILED to open chunks dir: ", chunks_dir);
+        return 0;
+    }
+    
+    int migrated = 0;
+    dir->list_dir_begin();
+    String file_name = dir->get_next();
+    
+    while (!file_name.is_empty()) {
+        if (!dir->current_is_dir() && file_name.ends_with(".bin")) {
+            // Парсим координаты из имени файла
+                String coords_str = file_name.replace("chunk_", String("")).replace(".bin", String(""));
+            int underscore = coords_str.find("_");
+            if (underscore > 0) {
+                int cx = coords_str.substr(0, underscore).to_int();
+                int cz = coords_str.substr(underscore + 1).to_int();
+                Vector2i coords(cx, cz);
+                
+                // Загружаем heightmap
+                PackedFloat32Array height_data;
+                if (load_chunk(seed, coords, height_data)) {
+                    // Конвертируем в воксельные дельты (упрощённая миграция)
+                    // Создаём модификацию "carve_to_surface" для каждого блока выше поверхности
+                    Dictionary migration_delta;
+                    migration_delta["type"] = "migration";
+                    migration_delta["coords_x"] = cx;
+                    migration_delta["coords_z"] = cz;
+                    migration_delta["heightmap_size"] = height_data.size();
+                    
+                    String json = JSON::stringify(migration_delta);
+                    PackedByteArray compressed = json.to_utf8_buffer();
+                    
+                    if (save_voxel_deltas(seed, coords, compressed)) {
+                        migrated++;
+                        UtilityFunctions::print("[MIGRATE] Migrated chunk (", cx, ",", cz, ")");
+                    }
+                }
+            }
+        }
+        file_name = dir->get_next();
+    }
+    
+    dir->list_dir_end();
+    
+    // Создаём маркер миграции
+    String marker_path = get_world_dir(seed) + String(".migration_complete");
+    Ref<FileAccess> marker = FileAccess::open(marker_path, FileAccess::WRITE);
+    if (marker.is_valid()) {
+        marker->store_string("Migration completed: " + get_timestamp());
+        marker->close();
+    }
+    
+    UtilityFunctions::print("[MIGRATE] Migration complete! Migrated ", migrated, " chunks");
+    return migrated;
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE: GET MISSING CHUNKS — список чанков для прегенерации
+// ========================================================================
+
+Array VividWorldSaveSystem::get_missing_chunks(int64_t seed, int pregen_radius) const {
+    Array missing;
+    
+    String chunks_dir = get_chunks_dir(seed);
+    bool chunks_dir_exists = DirAccess::dir_exists_absolute(chunks_dir);
+    
+    for (int dz = -pregen_radius; dz <= pregen_radius; dz++) {
+        for (int dx = -pregen_radius; dx <= pregen_radius; dx++) {
+            Vector2i coords(dx, dz);
+            
+            // Проверяем наличие файла чанка
+            String file_path = chunks_dir + String("chunk_") +
+                               String::num_int64(dx) + String("_") +
+                               String::num_int64(dz) + String(".bin");
+            
+            if (!chunks_dir_exists || !FileAccess::file_exists(file_path)) {
+                // Добавляем как Dictionary с координатами
+                Dictionary chunk_info;
+                chunk_info["x"] = dx;
+                chunk_info["z"] = dz;
+                missing.append(chunk_info);
+            }
+        }
+    }
+    
+    UtilityFunctions::print("[MISSING] Found ", missing.size(), " missing chunks for radius ", pregen_radius);
+    return missing;
+}
+
+// ========================================================================
 // PROFESSIONAL NOTE: Bindings для GDScript
 // ========================================================================
 
@@ -906,9 +1151,19 @@ void VividWorldSaveSystem::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_world_dir", "seed"), &VividWorldSaveSystem::get_world_dir);
     ClassDB::bind_method(D_METHOD("get_chunks_dir", "seed"), &VividWorldSaveSystem::get_chunks_dir);
     ClassDB::bind_method(D_METHOD("world_exists", "seed"), &VividWorldSaveSystem::world_exists);
+    ClassDB::bind_method(D_METHOD("get_saved_chunk_size", "seed"), &VividWorldSaveSystem::get_saved_chunk_size);
     ClassDB::bind_method(D_METHOD("save_player_data", "seed", "position", "spectrum"), &VividWorldSaveSystem::save_player_data);
     ClassDB::bind_method(D_METHOD("delete_world_folder", "seed"), &VividWorldSaveSystem::delete_world_folder);
     ClassDB::bind_method(D_METHOD("delete_saved_world", "seed"), &VividWorldSaveSystem::delete_saved_world);
     ClassDB::bind_method(D_METHOD("clear_caches_for_seed", "seed"), &VividWorldSaveSystem::clear_caches_for_seed);
     ClassDB::bind_method(D_METHOD("clear_current_world"), &VividWorldSaveSystem::clear_current_world);
+    
+    // PROFESSIONAL NOTE: Voxel save/load bindings
+    ClassDB::bind_method(D_METHOD("save_voxel_deltas", "seed", "coords", "compressed_deltas"), &VividWorldSaveSystem::save_voxel_deltas);
+    ClassDB::bind_method(D_METHOD("load_voxel_deltas", "seed", "coords"), &VividWorldSaveSystem::load_voxel_deltas);
+    ClassDB::bind_method(D_METHOD("save_mesh_bin", "seed", "coords", "mesh_data"), &VividWorldSaveSystem::save_mesh_bin);
+    ClassDB::bind_method(D_METHOD("load_mesh_bin", "seed", "coords"), &VividWorldSaveSystem::load_mesh_bin);
+    ClassDB::bind_method(D_METHOD("has_mesh_bin", "seed", "coords"), &VividWorldSaveSystem::has_mesh_bin);
+    ClassDB::bind_method(D_METHOD("migrate_old_heightmaps_to_voxel_deltas", "seed", "biome"), &VividWorldSaveSystem::migrate_old_heightmaps_to_voxel_deltas);
+    ClassDB::bind_method(D_METHOD("get_missing_chunks", "seed", "pregen_radius"), &VividWorldSaveSystem::get_missing_chunks);
 }

@@ -17,6 +17,7 @@ namespace godot {
     class ShaderMaterial;
     class VividBiomeData;
     class VividTerrainManager;
+    class VividSparseVoxelChunk;
 }
 
 namespace godot {
@@ -44,8 +45,6 @@ private:
     
     VividTerrainManager *terrain_manager = nullptr;
     
-    static void _generate_chunk_data_task(void *p_userdata);
-    
     void set_instance_shader_parameters();
     void setup_biome_texture_array(const Ref<ShaderMaterial> &shader_material);
 
@@ -63,7 +62,7 @@ public:
     MeshInstance3D *mesh_instance = nullptr;
 
     bool has_collision = false; 
-    bool is_generating = false;
+    std::atomic<bool> is_generating{false};  // PROFESSIONAL NOTE: atomic для thread-safety
     bool collision_queued = false;
     bool in_collision_queue = false;
     
@@ -116,16 +115,8 @@ public:
     bool has_collision_node() const { return static_body != nullptr; }
     void debug_heights_summary();
     void _log_mesh_ready(int surface_count);
-    static List<VividTerrainChunk*> generation_queue;
-    
-    static void process_generation_queue();
     
     void _finalize_chunk_generation(Ref<ArrayMesh> p_mesh);
-    
-    static std::mutex queue_mutex;
-    
-    static List<ChunkGenerationData> background_generation_queue;
-    static std::mutex background_queue_mutex;
     
     Ref<ArrayMesh> create_chunk_mesh_optimized();
     
@@ -142,6 +133,9 @@ public:
     void set_chunk_size(int p_size);
     int get_chunk_size() const { return chunk_size; }
     
+    // PROFESSIONAL NOTE: Full cleanup on exit tree — clear density_grid and mesh
+    void cleanup_resources();
+    
     void set_lod_level(int p_level) { lod_level = p_level; }
     int get_lod_level() const { return lod_level; }
     
@@ -152,12 +146,25 @@ public:
     
     void set_terrain_manager(VividTerrainManager *mgr) { terrain_manager = mgr; }
     
-    // PROFESSIONAL NOTE: In-memory cached heightmap (set by manager from heightmap_cache)
-    PackedFloat32Array cached_heightmap;
-    void set_cached_heightmap(const PackedFloat32Array &data) { cached_heightmap = data; }
-    PackedFloat32Array get_cached_heightmap() const { return cached_heightmap; }
+    // PROFESSIONAL NOTE: height_data_cache используется напрямую вместо cached_heightmap
+    void set_cached_heightmap(const PackedFloat32Array &data) { height_data_cache = data; }
+    PackedFloat32Array get_cached_heightmap() const { return height_data_cache; }
     
     EdgeHeights edge_heights;
+    
+    // ===== VOXEL SUPPORT =====
+    // PROFESSIONAL NOTE: Hybrid heightmap-first + lazy voxel upgrade
+    bool is_voxelized = false;
+    VividSparseVoxelChunk* sparse_voxel_chunk = nullptr;
+    
+    // PROFESSIONAL NOTE: Get or create sparse voxel layer (lazy creation)
+    VividSparseVoxelChunk* get_or_create_sparse_voxel_chunk();
+    
+    // PROFESSIONAL NOTE: Upgrade this chunk from heightmap to voxel (seamless replacement)
+    void upgrade_to_voxel();
+    
+    // PROFESSIONAL NOTE: Check if chunk has been voxelized
+    bool get_is_voxelized() const { return is_voxelized; }
 };
 
 }

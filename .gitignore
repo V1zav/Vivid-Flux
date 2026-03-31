@@ -1,0 +1,39 @@
+# === Godot Project ===
+game/.godot/
+game/bin/
+game/*.log
+game/*.pck
+game/export_presets.cfg
+game/**/*.import
+game/.godot/imported/
+
+# === C++ Build Artifacts (SCons + GDExtension) ===
+**/bin/
+**/gen/
+.sconsign.dblite
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exp
+*.pdb
+*.ilk
+*.suo
+*.user
+
+# === Temporary / Editor files ===
+.vscode/
+.vs/
+.idea/
+*.code-workspace
+*.tmp
+Thumbs.db
+.DS_Store
+CODE_ANALYSIS_REPORT.md
+SAVE_SYSTEM_ARCHITECTURE.md
+
+# === Godot-cpp submodule (уже управляется отдельно) ===
+cpp/godot-cpp/

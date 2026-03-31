@@ -3,6 +3,7 @@
 
 #include <godot_cpp/classes/resource.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
+#include <godot_cpp/variant/vector3.hpp>
 
 namespace godot {
 
@@ -41,6 +42,9 @@ private:
     
     Ref<FastNoiseLite> overhang_noise;
     Ref<FastNoiseLite> mountain_mask; // Low-frequency mask for mountain ranges
+    
+    // PROFESSIONAL NOTE: 3D cave noise for voxel density field
+    Ref<FastNoiseLite> cave_noise;
     
     float plains_ratio = 60.0f;
     float hills_ratio = 30.0f;
@@ -119,6 +123,33 @@ public:
     RefractionMode get_refraction_mode() const { return refraction_mode; }
     
     void apply_refraction_mode();
+    
+    // ===== VOXEL DENSITY FIELD (Marching Cubes) =====
+    // PROFESSIONAL NOTE: Returns density at world position. Positive = solid, negative = air.
+    // Thread-safe: uses only const methods and pre-configured noise objects.
+    // Formula: base_height - y + cave_noise * 8.0 + overhang_offset
+    virtual float get_density(float x, float y, float z) const;
+    
+    // PROFESSIONAL NOTE: Cave noise accessor for external configuration
+    void set_cave_noise(const Ref<FastNoiseLite> p_noise);
+    Ref<FastNoiseLite> get_cave_noise() const { return cave_noise; }
+    
+    // ===== SPARSE VOXEL PARAMETER ACCESSORS =====
+    void set_voxel_max_depth(int p_depth) { voxel_max_depth = p_depth; }
+    int get_voxel_max_depth() const { return voxel_max_depth; }
+    
+    void set_cave_carve_threshold(float p_threshold) { cave_carve_threshold = p_threshold; }
+    float get_cave_carve_threshold() const { return cave_carve_threshold; }
+    
+    void set_use_sparse_voxel_mode(bool p_use) { use_sparse_voxel_mode = p_use; }
+    bool get_use_sparse_voxel_mode() const { return use_sparse_voxel_mode; }
+
+private:
+    // ===== SPARSE VOXEL PARAMETERS =====
+    // PROFESSIONAL NOTE: Parameters for hybrid heightmap + sparse voxel system
+    int voxel_max_depth = 32; // Maximum depth below surface to check for voxels
+    float cave_carve_threshold = -0.25f; // Density threshold for cave carving
+    bool use_sparse_voxel_mode = false; // Default false - full backward compatibility
 };
 
 }

@@ -1,5 +1,6 @@
 #include "vivid_terrain_chunk.h"
 #include "vivid_terrain_manager.h"
+#include "vivid_sparse_voxel_chunk.h"
 #include "../../data/resources/vivid_biome_data.h"
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/collision_shape3d.hpp>
@@ -14,26 +15,6 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 using namespace godot;
-
-// ===== СТАТИЧЕСКИЕ ОЧЕРЕДИ =====
-List<VividTerrainChunk*> VividTerrainChunk::generation_queue;
-std::mutex VividTerrainChunk::queue_mutex;
-
-List<VividTerrainChunk::ChunkGenerationData> VividTerrainChunk::background_generation_queue;
-std::mutex VividTerrainChunk::background_queue_mutex;
-
-void VividTerrainChunk::process_generation_queue() {
-    const int MAX_PROCESS = 2;
-    for (int i = 0; i < MAX_PROCESS && !generation_queue.is_empty(); ++i) {
-        std::lock_guard<std::mutex> lock(queue_mutex);
-        VividTerrainChunk *chunk = generation_queue.front()->get();
-        generation_queue.pop_front();
-        
-        if (ObjectDB::get_instance(chunk->get_instance_id())) {
-            chunk->generate_chunk_optimized();
-        }
-    }
-}
 
 // ===== КОНСТРУКТОР / ДЕСТРУКТОР =====
 VividTerrainChunk::VividTerrainChunk() {
@@ -84,91 +65,55 @@ void VividTerrainChunk::set_chunk_coords(const Vector2i &p_coords) {
 
 // ========================================================================
 // PROFESSIONAL NOTE: ГЛАВНЫЙ МЕТОД — ГЕНЕРАЦИЯ С ПРИОРИТЕТОМ КЭШЕЙ
-// 
-// Приоритет загрузки высот (именно в таком порядке):
-//   1. cached_heightmap (из heightmap_cache менеджера) — самый быстрый путь
-//   2. Дисковый индивидуальный кэш (user://terrain_cache/chunk_x_z.bin) — fallback
-//   3. Полная генерация в WorkerThreadPool (только если ничего нет)
-//
-// Ключевое исправление: РАНЬШЕ load_from_cache() проверял только диск и всегда
-// возвращал false (путь не совпадал с save_system). ТЕПЕРЬ сначала проверяем
-// in-memory cached_heightmap, который гарантированно заполнен менеджером.
 // ========================================================================
 void VividTerrainChunk::generate_chunk_optimized() {
     GenerationState state = generation_state.load();
-    UtilityFunctions::print("[CHUNK-DEBUG] generate_chunk_optimized(", chunk_coords, "): state=", (int)state);
     
     if (state == GENERATING || state == DATA_READY || state == MESH_BUILT) {
-        UtilityFunctions::print("[CHUNK-DEBUG] generate_chunk_optimized(", chunk_coords, "): SKIPPING, already in state ", (int)state);
         return;
     }
 
     generation_state.store(GENERATING);
     const int full_res = (int)chunk_size + 1;
     const int expected_size = full_res * full_res;
-    
-    UtilityFunctions::print("[CHUNK-DEBUG] generate_chunk_optimized(", chunk_coords, "): cached_heightmap.size()=", cached_heightmap.size(), " expected=", expected_size);
 
-    // ────────────────────────────────────────────────────────────────────
-    // ПРИОРИТЕТ 1: In-memory cached_heightmap (из heightmap_cache менеджера)
-    // Это самый быстрый путь — данные уже в RAM, не надо ничего читать с диска
-    // ────────────────────────────────────────────────────────────────────
-    if (cached_heightmap.size() == expected_size) {
-        UtilityFunctions::print("[CACHE-DEBUG] In-memory hit for chunk ", chunk_coords, 
-            " (", cached_heightmap.size(), " floats) → USING IN-MEMORY CACHE");
-        
-        // PROFESSIONAL NOTE: Копируем ссылку — cached_heightmap больше не нужен
-        height_data_cache = cached_heightmap;
-        
-        // PROFESSIONAL NOTE: Синхронизируем швы с соседями ДАЖЕ при загрузке из кэша
+    // ПРИОРИТЕТ 1: In-memory height_data_cache (из heightmap_cache менеджера)
+    if (height_data_cache.size() == expected_size) {
+        // Синхронизируем швы с соседями ДАЖЕ при загрузке из кэша
         if (terrain_manager) {
             std::lock_guard<std::mutex> lock(terrain_manager->edge_cache_mutex);
             
-            // Левая граница (x=0) ← правый край левого соседа
             Vector2i left_coords(chunk_coords.x - 1, chunk_coords.y);
             auto *left_edge = terrain_manager->edge_height_cache.getptr(left_coords);
             if (left_edge && left_edge->valid && left_edge->right_edge.size() == full_res) {
                 for (int z = 0; z < full_res; z++) {
                     height_data_cache.set(z * full_res + 0, left_edge->right_edge[z]);
                 }
-                UtilityFunctions::print("[SEAM] [CACHE] Chunk ", chunk_coords, 
-                    " left edge synced from (", left_coords.x, ",", left_coords.y, ")");
             }
             
-            // Задняя граница (z=0) ← передний край заднего соседа
             Vector2i back_coords(chunk_coords.x, chunk_coords.y - 1);
             auto *back_edge = terrain_manager->edge_height_cache.getptr(back_coords);
             if (back_edge && back_edge->valid && back_edge->front_edge.size() == full_res) {
                 for (int x = 0; x < full_res; x++) {
                     height_data_cache.set(0 * full_res + x, back_edge->front_edge[x]);
                 }
-                UtilityFunctions::print("[SEAM] [CACHE] Chunk ", chunk_coords, 
-                    " back edge synced from (", back_coords.x, ",", back_coords.y, ")");
             }
         }
         
-        // PROFESSIONAL NOTE: Вычисляем и кэшируем рёбра для будущих соседей
         compute_edge_heights_from_data();
         
-        // Сохраняем рёбра в менеджер для соседей
         if (terrain_manager) {
             std::lock_guard<std::mutex> elock(terrain_manager->edge_cache_mutex);
             terrain_manager->edge_height_cache[chunk_coords] = edge_heights;
         }
         
-        // Строим меш из кэша
         build_mesh_from_cache();
-        is_generating = false;
+        is_generating.store(false);
         return;
     }
 
-    // ────────────────────────────────────────────────────────────────────
     // ПРИОРИТЕТ 2: Дисковый индивидуальный кэш (fallback)
-    // ────────────────────────────────────────────────────────────────────
     if (load_from_cache()) {
-        UtilityFunctions::print("[CACHE] Disk hit for chunk ", chunk_coords);
-        
-        // Синхронизируем швы
         if (terrain_manager) {
             std::lock_guard<std::mutex> lock(terrain_manager->edge_cache_mutex);
             
@@ -197,17 +142,13 @@ void VividTerrainChunk::generate_chunk_optimized() {
         }
         
         build_mesh_from_cache();
-        is_generating = false;
+        is_generating.store(false);
         return;
     }
 
-    // ────────────────────────────────────────────────────────────────────
     // ПРИОРИТЕТ 3: Полная генерация в WorkerThreadPool (только если ничего нет)
-    // ────────────────────────────────────────────────────────────────────
-    UtilityFunctions::print("[GEN] Full generation required for chunk ", chunk_coords);
-    
-    if (!is_generating) {
-        is_generating = true;
+    if (!is_generating.load()) {
+        is_generating.store(true);
         WorkerThreadPool::get_singleton()->add_native_task(
             [](void *p_userdata) {
                 VividTerrainChunk *chunk = static_cast<VividTerrainChunk*>(p_userdata);
@@ -223,12 +164,9 @@ void VividTerrainChunk::generate_chunk_optimized() {
 
 // ========================================================================
 // PROFESSIONAL NOTE: ГЕНЕРАЦИЯ ДАННЫХ (В ФОНОВОМ ПОТОКЕ)
-// 
-// Исправление: Если cached_heightmap уже заполнен, используем его напрямую
-// без вызова calculate_height(). Это ключевая оптимизация для загрузки из кэша.
 // ========================================================================
 void VividTerrainChunk::generate_chunk_data() {
-    if (!biome_data.is_valid() || abort_generation) return;
+    if (!biome_data.is_valid() || abort_generation.load()) return;
 
     ChunkGenerationData data;
     data.chunk_id = get_instance_id();
@@ -239,19 +177,20 @@ void VividTerrainChunk::generate_chunk_data() {
     const int full_res = (int)chunk_size + 1;
     const int expected_size = full_res * full_res;
     
-    // PROFESSIONAL NOTE: Заполняем height_data
     data.height_data.resize(expected_size);
     data.height_data.fill(0.0f);
 
     // Используем предгенерированные высоты из in-memory кэша (если есть)
-    if (cached_heightmap.size() == expected_size) {
-        UtilityFunctions::print("[CACHE] In-memory (async) for chunk ", chunk_coords);
-        data.height_data = cached_heightmap;
+    if (height_data_cache.size() == expected_size) {
+        data.height_data = height_data_cache;
     } else {
         // Fallback: генерируем на месте
-        UtilityFunctions::print("[GEN] Computing heights for chunk ", chunk_coords);
         for (int z = 0; z < full_res; z++) {
             for (int x = 0; x < full_res; x++) {
+                // Проверяем abort_generation каждые 64 итерации для быстрого выхода из потока
+                if ((z * full_res + x) % 64 == 0 && abort_generation.load()) {
+                    return;
+                }
                 float x_world = (float)x + world_offset_x;
                 float z_world = (float)z + world_offset_z;
                 float h = biome_data->calculate_height(x_world, z_world);
@@ -266,26 +205,20 @@ void VividTerrainChunk::generate_chunk_data() {
     if (terrain_manager) {
         std::lock_guard<std::mutex> lock(terrain_manager->edge_cache_mutex);
         
-        // Левая граница (x=0) ← правый край левого соседа (x-1, y)
         Vector2i left_coords(chunk_coords.x - 1, chunk_coords.y);
         auto *left_edge = terrain_manager->edge_height_cache.getptr(left_coords);
         if (left_edge && left_edge->valid && left_edge->right_edge.size() == full_res) {
             for (int z = 0; z < full_res; z++) {
                 data.height_data.set(z * full_res + 0, left_edge->right_edge[z]);
             }
-            UtilityFunctions::print("[SEAM] Chunk ", chunk_coords, 
-                " left edge synced from (", left_coords.x, ",", left_coords.y, ")");
         }
         
-        // Задняя граница (z=0) ← передний край заднего соседа (x, y-1)
         Vector2i back_coords(chunk_coords.x, chunk_coords.y - 1);
         auto *back_edge = terrain_manager->edge_height_cache.getptr(back_coords);
         if (back_edge && back_edge->valid && back_edge->front_edge.size() == full_res) {
             for (int x = 0; x < full_res; x++) {
                 data.height_data.set(0 * full_res + x, back_edge->front_edge[x]);
             }
-            UtilityFunctions::print("[SEAM] Chunk ", chunk_coords, 
-                " back edge synced from (", back_coords.x, ",", back_coords.y, ")");
         }
     }
     
@@ -300,7 +233,7 @@ void VividTerrainChunk::generate_chunk_data() {
     }
     data.edge_heights.valid = true;
 
-    // Генерируем меш с учетом stride (LOD) — читаем ВСЕГДА из height_data
+    // Генерируем меш с учетом stride (LOD)
     int num_steps = (int)chunk_size / stride;
     
     for (int z_idx = 0; z_idx <= num_steps; z_idx++) {
@@ -331,7 +264,6 @@ void VividTerrainChunk::generate_chunk_data() {
         }
     }
 
-    // Индексы
     int v_line = num_steps + 1;
     for (int z = 0; z < num_steps; z++) {
         for (int x = 0; x < num_steps; x++) {
@@ -346,17 +278,16 @@ void VividTerrainChunk::generate_chunk_data() {
         }
     }
 
-    std::lock_guard<std::mutex> lock(background_queue_mutex);
-    background_generation_queue.push_back(data);
+    // PROFESSIONAL NOTE: Очередь теперь в Manager'е
+    if (terrain_manager) {
+        std::lock_guard<std::mutex> lock(terrain_manager->background_generation_queue_mutex);
+        terrain_manager->background_generation_queue.push_back(data);
+    }
     generation_state.store(DATA_READY);
-    
-    UtilityFunctions::print("[TERRAIN] Data pushed to background_queue for chunk ", 
-        chunk_coords, " vertices=", data.vertices.size());
 }
 
 // ========================================================================
 // PROFESSIONAL NOTE: ВЫЧИСЛЕНИЕ РЁБЕР ИЗ height_data_cache
-// Нужно для корректной стыковки чанков при загрузке из любого кэша
 // ========================================================================
 void VividTerrainChunk::compute_edge_heights_from_data() {
     const int full_res = (int)chunk_size + 1;
@@ -374,10 +305,6 @@ void VividTerrainChunk::compute_edge_heights_from_data() {
         edge_heights.front_edge.set(x, height_data_cache[full_res_m1 * full_res + x]);
     }
     edge_heights.valid = true;
-    
-    UtilityFunctions::print("[SEAM] Chunk ", chunk_coords, 
-        " edges computed: right[0]=", edge_heights.right_edge[0],
-        " front[0]=", edge_heights.front_edge[0]);
 }
 
 // ========================================================================
@@ -403,7 +330,6 @@ void VividTerrainChunk::finalize_chunk_mesh(const ChunkGenerationData &data) {
 
     mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
     mesh_instance->set_mesh(mesh);
-    UtilityFunctions::print("[TERRAIN] Mesh set OK for chunk ", chunk_coords);
 
     if (terrain_material_cache.is_valid()) {
         mesh_instance->set_material_override(terrain_material_cache);
@@ -411,36 +337,26 @@ void VividTerrainChunk::finalize_chunk_mesh(const ChunkGenerationData &data) {
 
     set_instance_shader_parameters();
 
-    // Сохраняем высоты всегда (для кэша и будущей коллизии)
     height_data_cache = data.height_data;
     
-    // Коллизия только для LOD 0
     if (lod_level == 0) {
         create_collision();
     } else {
         remove_collision();
     }
 
-    is_generating = false;
+    is_generating.store(false);
     generation_state.store(MESH_BUILT);
-    UtilityFunctions::print("[TERRAIN] Chunk ", chunk_coords, " -> MESH_BUILT");
     
     save_to_cache();
 }
 
 // ========================================================================
 // PROFESSIONAL NOTE: ПОСТРОЕНИЕ МЕША ИЗ КЭША
-// 
-// Исправление: Теперь читает из height_data_cache (который заполняется в
-// generate_chunk_optimized() из cached_heightmap). Раньше метод работал,
-// но не вызывался из-за бага в приоритете кэшей.
-// 
-// Поддерживает LOD, корректно вычисляет нормали и рёбра.
 // ========================================================================
 void VividTerrainChunk::build_mesh_from_cache() {
     const int full_res = (int)chunk_size + 1;
     
-    // PROFESSIONAL NOTE: Источник данных — height_data_cache (уже заполнен в generate_chunk_optimized)
     if (height_data_cache.size() != full_res * full_res) {
         UtilityFunctions::printerr("[CACHE] build_mesh_from_cache: height_data_cache size mismatch for chunk ", 
             chunk_coords, " (expected ", full_res * full_res, " got ", height_data_cache.size(), ")");
@@ -515,18 +431,14 @@ void VividTerrainChunk::build_mesh_from_cache() {
     }
     set_instance_shader_parameters();
     
-    // Создаем коллизию только для LOD 0
     if (lod_level == 0) {
         create_collision();
     } else {
         remove_collision();
     }
     
-    is_generating = false;
+    is_generating.store(false);
     generation_state.store(MESH_BUILT);
-    
-    UtilityFunctions::print("[CACHE] Mesh built from cache for chunk ", chunk_coords, 
-        " (LOD ", lod_level, ", ", vertices.size(), " verts)");
 }
 
 // ===== SHADER ПАРАМЕТРЫ =====
@@ -535,6 +447,10 @@ void VividTerrainChunk::set_instance_shader_parameters() {
 
     if (mesh_instance->get_material_override().is_null()) {
         mesh_instance->set_material_override(terrain_material_cache);
+    }
+
+    if (!is_inside_tree()) {
+        return;
     }
 
     Vector3 global_pos = get_global_position();
@@ -564,28 +480,10 @@ void VividTerrainChunk::create_collision() {
 
     CollisionShape3D *shape_node = memnew(CollisionShape3D);
     shape_node->set_shape(h_shape);
-    
-    // HeightMapShape3D центрируется автоматически относительно своего origin
-    // Ставим в центр чанка
     shape_node->set_position(Vector3(chunk_size / 2.0f, 0, chunk_size / 2.0f));
 
     body->add_child(shape_node);
     has_collision = true;
-    
-    // ===== ОТЛАДОЧНЫЙ ЛОГ: высоты углов и центра =====
-    int full_res = (int)chunk_size + 1;
-    float h_00 = height_data_cache[0 * full_res + 0];
-    float h_10 = height_data_cache[0 * full_res + (full_res-1)];
-    float h_01 = height_data_cache[(full_res-1) * full_res + 0];
-    float h_11 = height_data_cache[(full_res-1) * full_res + (full_res-1)];
-    float h_center = height_data_cache[(full_res/2) * full_res + (full_res/2)];
-    
-    UtilityFunctions::print("[COLLISION] Chunk ", chunk_coords, 
-        " corners: (0,0)=", h_00, 
-        " (1,0)=", h_10, 
-        " (0,1)=", h_01, 
-        " (1,1)=", h_11,
-        " center=", h_center);
 }
 
 // ===== УДАЛЕНИЕ КОЛЛИЗИИ =====
@@ -615,8 +513,7 @@ void VividTerrainChunk::debug_heights_summary() {
     }
 }
 
-void VividTerrainChunk::_log_mesh_ready(int surface_count) {
-}
+void VividTerrainChunk::_log_mesh_ready(int surface_count) {}
 
 // ===== LOD STRIDE =====
 int VividTerrainChunk::get_lod_stride() const {
@@ -637,11 +534,53 @@ void VividTerrainChunk::_notification(int p_what) {
             }
         }
     }
+    
+    // PROFESSIONAL NOTE: Full cleanup on exit tree — clear density_grid and mesh
+    if (p_what == NOTIFICATION_EXIT_TREE) {
+        cleanup_resources();
+    }
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE: cleanup_resources — полная очистка ресурсов при удалении чанка
+// Очищает height_data_cache, меши, коллизии и sparse_voxel_chunk
+// ========================================================================
+
+void VividTerrainChunk::cleanup_resources() {
+    UtilityFunctions::print("[CHUNK] cleanup_resources() for chunk ", chunk_coords);
+    
+    // Останавливаем генерацию
+    abort_generation = true;
+    is_generating.store(false);
+    generation_state.store(PENDING);
+    
+    // Удаляем коллизию
+    remove_collision();
+    
+    // Очищаем меш
+    if (mesh_instance) {
+        mesh_instance->set_mesh(Ref<ArrayMesh>());
+    }
+    
+    // Очищаем данные высот
+    height_data_cache.clear();
+    
+    // Очищаем sparse voxel chunk
+    if (sparse_voxel_chunk) {
+        sparse_voxel_chunk->queue_free();
+        sparse_voxel_chunk = nullptr;
+    }
+    is_voxelized = false;
+    
+    // Очищаем рёбра
+    edge_heights.right_edge.clear();
+    edge_heights.front_edge.clear();
+    edge_heights.valid = false;
 }
 
 // ===== ФИНАЛИЗАЦИЯ ГЕНЕРАЦИИ (из другого потока) =====
 void VividTerrainChunk::_finalize_chunk_generation(Ref<ArrayMesh> p_mesh) {
-    if (abort_generation || is_queued_for_deletion() || !is_inside_tree()) return;
+    if (abort_generation.load() || is_queued_for_deletion() || !is_inside_tree()) return;
     if (!p_mesh.is_valid()) return;
 
     mesh_instance->set_mesh(p_mesh);
@@ -658,13 +597,11 @@ void VividTerrainChunk::_finalize_chunk_generation(Ref<ArrayMesh> p_mesh) {
         remove_collision();
     }
 
-    is_generating = false;
+    is_generating.store(false);
 }
 
 // ========================================================================
 // PROFESSIONAL NOTE: ДИСКОВЫЙ КЭШ (индивидуальный для чанка)
-// Это fallback для случая, когда in-memory кэш недоступен.
-// Путь: user://terrain_cache/chunk_x_z.bin
 // ========================================================================
 bool VividTerrainChunk::load_from_cache() {
     if (!biome_data.is_valid()) return false;
@@ -672,28 +609,17 @@ bool VividTerrainChunk::load_from_cache() {
     String cache_dir = "user://terrain_cache/";
     String cache_file = cache_dir + "chunk_" + String::num_int64(chunk_coords.x) + "_" + String::num_int64(chunk_coords.y) + ".bin";
 
-    UtilityFunctions::print("[CACHE-DEBUG] load_from_cache(", chunk_coords, ") → checking: ", cache_file);
-
     Ref<DirAccess> dir = DirAccess::open(cache_dir);
     if (!dir.is_valid()) {
         DirAccess::make_dir_absolute(cache_dir);
         dir = DirAccess::open(cache_dir);
     }
-    if (!dir.is_valid()) {
-        UtilityFunctions::print("[CACHE-DEBUG] load_from_cache(", chunk_coords, ") → FAILED to open dir: ", cache_dir);
-        return false;
-    }
+    if (!dir.is_valid()) return false;
     
-    bool file_exists = dir->file_exists(cache_file);
-    UtilityFunctions::print("[CACHE-DEBUG] load_from_cache(", chunk_coords, ") → file exists: ", file_exists ? "YES" : "NO");
-    
-    if (!file_exists) return false;
+    if (!dir->file_exists(cache_file)) return false;
 
     Ref<FileAccess> file = FileAccess::open(cache_file, FileAccess::READ);
-    if (file.is_null() || file->get_error() != OK) {
-        UtilityFunctions::printerr("[CACHE-DEBUG] load_from_cache(", chunk_coords, ") → FAILED to open file: ", cache_file);
-        return false;
-    }
+    if (file.is_null() || file->get_error() != OK) return false;
 
     int res = (int)chunk_size + 1;
     height_data_cache.resize(res * res);
@@ -702,7 +628,6 @@ bool VividTerrainChunk::load_from_cache() {
     }
     file->close();
 
-    UtilityFunctions::print("[CACHE-DEBUG] load_from_cache(", chunk_coords, ") → LOADED OK, size=", height_data_cache.size());
     return height_data_cache.size() > 0;
 }
 
@@ -732,7 +657,7 @@ void VividTerrainChunk::_on_collision_ready() {
     emit_signal("collision_ready");
 }
 
-// ===== СОЗДАНИЕ МЕША ОПТИМИЗИРОВАННОЕ (legacy, используется в _generate_chunk_task) =====
+// ===== СОЗДАНИЕ МЕША ОПТИМИЗИРОВАННОЕ (legacy) =====
 Ref<ArrayMesh> VividTerrainChunk::create_chunk_mesh_optimized() {
     PackedVector3Array vertices;
     PackedVector3Array normals;
@@ -742,16 +667,11 @@ Ref<ArrayMesh> VividTerrainChunk::create_chunk_mesh_optimized() {
     const int stride = get_lod_stride();
     const int full_res = (int)chunk_size + 1;
 
-    height_data_cache.clear();
-    height_data_cache.resize(full_res * full_res);
-    height_data_cache.fill(0.0f);
+    if (height_data_cache.size() != full_res * full_res) {
+        height_data_cache.clear();
+        height_data_cache.resize(full_res * full_res);
+        height_data_cache.fill(0.0f);
 
-    // PROFESSIONAL NOTE: Приоритет кэшей (тот же что в generate_chunk_optimized)
-    if (cached_heightmap.size() == full_res * full_res) {
-        height_data_cache = cached_heightmap;
-        UtilityFunctions::print("[CACHE] In-memory (legacy path) for chunk ", chunk_coords);
-    } else {
-        // Генерируем высоты
         for (int z = 0; z < full_res; z++) {
             for (int x = 0; x < full_res; x++) {
                 float x_world = (float)x + world_offset_x;
@@ -762,7 +682,6 @@ Ref<ArrayMesh> VividTerrainChunk::create_chunk_mesh_optimized() {
         }
     }
 
-    // Генерируем меш с учетом stride
     int num_steps = (int)chunk_size / stride;
 
     for (int z_idx = 0; z_idx <= num_steps; z_idx++) {
@@ -820,5 +739,65 @@ Ref<ArrayMesh> VividTerrainChunk::create_chunk_mesh_optimized() {
     return mesh;
 }
 
-void VividTerrainChunk::apply_generated_data(const ChunkGenerationData &data) {
+void VividTerrainChunk::apply_generated_data(const ChunkGenerationData &data) {}
+
+// ========================================================================
+// PROFESSIONAL NOTE: VOXEL SUPPORT — Get or create sparse voxel layer
+// ========================================================================
+
+VividSparseVoxelChunk* VividTerrainChunk::get_or_create_sparse_voxel_chunk() {
+    if (sparse_voxel_chunk) {
+        return sparse_voxel_chunk;
+    }
+    
+    // PROFESSIONAL NOTE: Create new sparse voxel chunk
+    // add_child must be called on main thread only — use call_deferred
+    sparse_voxel_chunk = memnew(VividSparseVoxelChunk);
+    sparse_voxel_chunk->set_name("SparseVoxelLayer");
+    
+    // Setup basic properties (thread-safe — no SceneTree operations)
+    sparse_voxel_chunk->set_chunk_coords(chunk_coords);
+    sparse_voxel_chunk->set_chunk_size(chunk_size);
+    sparse_voxel_chunk->set_biome_data(biome_data);
+    
+    // Copy material
+    if (terrain_material_cache.is_valid()) {
+        sparse_voxel_chunk->set_material_override(terrain_material_cache);
+    }
+    
+    // PROFESSIONAL NOTE: add_child on main thread only via call_deferred
+    call_deferred("add_child", sparse_voxel_chunk);
+    
+    UtilityFunctions::print("[CHUNK] Created sparse voxel layer for chunk ", chunk_coords);
+    
+    return sparse_voxel_chunk;
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE: VOXEL SUPPORT — Upgrade chunk to voxel (seamless)
+// ========================================================================
+
+void VividTerrainChunk::upgrade_to_voxel() {
+    if (is_voxelized) return;
+    if (!biome_data.is_valid()) return;
+    
+    UtilityFunctions::print("[CHUNK] Upgrading chunk ", chunk_coords, " to voxel mode");
+    
+    // Get or create sparse voxel chunk
+    VividSparseVoxelChunk* voxel_chunk = get_or_create_sparse_voxel_chunk();
+    if (!voxel_chunk) return;
+    
+    // Pass height data to voxel chunk
+    voxel_chunk->set_heightmap_data(height_data_cache);
+    
+    // Generate sparse voxels from heightmap
+    voxel_chunk->generate_sparse_voxels_from_heightmap();
+    
+    // Generate voxel mesh
+    voxel_chunk->generate_voxel_mesh();
+    
+    // Mark as voxelized
+    is_voxelized = true;
+    
+    UtilityFunctions::print("[CHUNK] Chunk ", chunk_coords, " upgraded to voxel mode");
 }

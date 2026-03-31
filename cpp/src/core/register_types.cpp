@@ -12,8 +12,14 @@
 #include "../nodes/terrain/vivid_terrain_chunk.h"
 #include "../nodes/terrain/vivid_terrain_manager.h"
 #include "../nodes/terrain/vivid_world_save_system.h"
+#include "../nodes/terrain/vivid_marching_cubes_mesher.h"
+#include "../nodes/terrain/vivid_voxel_modification.h"
+#include "../nodes/terrain/vivid_sparse_voxel_chunk.h"
 #include "../nodes/player/vivid_inventory_component.h"
 #include "../nodes/player/vivid_player.h"
+
+// PROFESSIONAL NOTE: Voxel terrain support types
+#include "../data/resources/vivid_biome_data.h"
 
 #include <gdextension_interface.h>
 #include <godot_cpp/core/class_db.hpp> // Добавлено для ClassDB
@@ -45,9 +51,11 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     ClassDB::register_class<VividSpawner>();
     ClassDB::register_class<VividTerrain>();
     ClassDB::register_class<VividTerrainChunk>();
+    ClassDB::register_class<VividSparseVoxelChunk>();
     ClassDB::register_class<VividWorldSaveSystem>();
     ClassDB::register_class<VividTerrainManager>();
     ClassDB::register_class<VividPlayer>();
+    
 }
 
 void uninitialize_vivid_flux_module(ModuleInitializationLevel p_level) {

@@ -3,15 +3,17 @@
 
 // PROFESSIONAL NOTE: VividWorldSaveSystem — централизованная система сохранения мира.
 // Editor: res://saves/, Runtime: {executable_dir}/saves/
-// Формат: JSON metadata + binary chunks
+// Формат: JSON metadata + binary chunks + compressed voxel deltas
 
 #include <godot_cpp/classes/node.hpp>
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
 #include <godot_cpp/variant/vector3.hpp>
+#include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
 #include <mutex>
 
@@ -76,6 +78,9 @@ public:
     
     // PROFESSIONAL NOTE: Проверяет существование валидного мира
     bool world_exists(int64_t seed) const;
+    
+    // PROFESSIONAL NOTE: Возвращает chunk_size из сохранённого мира (для миграции)
+    int get_saved_chunk_size(int64_t seed) const;
     
     // PROFESSIONAL NOTE: Проверяет, полностью ли сохранён мир (metadata.json + biome_params.json + все чанки)
     // Возвращает true только если metadata.json существует, biome_params.json существует,
@@ -147,6 +152,36 @@ public:
     
     // PROFESSIONAL NOTE: Вычисляет hash параметров биома для сравнения
     String compute_biome_hash(const Ref<VividBiomeData> &biome) const;
+    
+    // ===== VOXEL SAVE/LOAD (binary + compression) =====
+    
+    // PROFESSIONAL NOTE: Сохраняет воксельные дельты (модификации) в сжатом PackedByteArray
+    // Формат: voxel_deltas/{seed}/chunk_{x}_{z}.delta (compressed)
+    // Содержит: массив VividVoxelModification (position, radius, operation)
+    bool save_voxel_deltas(int64_t seed, const Vector2i &coords, const PackedByteArray &compressed_deltas);
+    
+    // PROFESSIONAL NOTE: Загружает воксельные дельты для чанка
+    // Возвращает пустой PackedByteArray если файл не существует
+    PackedByteArray load_voxel_deltas(int64_t seed, const Vector2i &coords);
+    
+    // PROFESSIONAL NOTE: Сохраняет готовый меш в binary формате (vertices + normals + indices + colors)
+    // Формат: meshes/{seed}/chunk_{x}_{z}.mesh.bin (compressed)
+    // Позволяет мгновенно загружать воксельные меши без перегенерации
+    bool save_mesh_bin(int64_t seed, const Vector2i &coords, const PackedByteArray &mesh_data);
+    
+    // PROFESSIONAL NOTE: Загружает готовый меш из binary файла
+    // Возвращает пустой PackedByteArray если файл не существует
+    PackedByteArray load_mesh_bin(int64_t seed, const Vector2i &coords);
+    
+    // PROFESSIONAL NOTE: Проверяет наличие сохранённого меша для чанка
+    bool has_mesh_bin(int64_t seed, const Vector2i &coords) const;
+    
+    // PROFESSIONAL NOTE: Миграция старых heightmap-чанков в воксельные дельты
+    // Конвертирует heightmap данные в модификации (carve_to_height) для совместимости
+    int migrate_old_heightmaps_to_voxel_deltas(int64_t seed, const Ref<VividBiomeData> &biome);
+    
+    // PROFESSIONAL NOTE: Возвращает список чанков, которых нет в сохранении (для прегенерации)
+    Array get_missing_chunks(int64_t seed, int pregen_radius) const;
 };
 
 }
