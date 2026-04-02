@@ -120,9 +120,16 @@ private:
     bool load_world_metadata();
     void ensure_world_directory();
     
-    // Константы лимитов
-    static const int MAX_FINALIZE_PER_FRAME = 3;
-    static const int MAX_COLLISION_PER_FRAME = 4;
+    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Three-level queue system with strict throttling
+    // Level 1: instant_spawn — low LOD mesh, synchronous but very light
+    // Level 2: voxelize — density grid + Marching Cubes, MAX=1 per frame
+    // Level 3: upgrade_collision — LOD upgrade + collision, MAX=1 every 3 frames
+    static const int MAX_FINALIZE_PER_FRAME = 2;
+    static const int MAX_COLLISION_PER_FRAME = 2;  // Reduced from 4 to prevent Jolt crash
+    static const int MAX_VOXELIZE_PER_FRAME = 1;   // STRICT: Only 1 voxelize task per frame
+    static const int MAX_MESH_FINALIZE_PER_FRAME = 1;
+    static const int MAX_LOD_UPGRADE_PER_FRAME = 1; // STRICT: Only 1 upgrade per frame
+    static const int COLLISION_FRAME_INTERVAL = 3;  // Only process collision every 3 frames
     
     void set_lod_levels(int levels) { lod_levels = levels; }
     int get_lod_levels() const { return lod_levels; }
@@ -236,6 +243,15 @@ private:
     List<Vector2i> voxelization_queue;
     std::mutex voxelization_queue_mutex;
     
+    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Deduplication flags for queues
+    // Prevents the same chunk from being queued multiple times
+    HashMap<Vector2i, bool> is_queued_for_voxelize;
+    HashMap<Vector2i, bool> is_queued_for_upgrade;
+    std::mutex dedup_mutex;
+    
+    // PROFESSIONAL NOTE: Frame counter for collision throttling
+    int collision_frame_counter = 0;
+    
     // FIX #3: Передаём chunk_id для thread-safe доступа к chunk
     struct VoxelizationTaskData {
         ObjectID manager_id;
@@ -244,6 +260,30 @@ private:
     };
     
     static void _voxelize_chunk_task(void* p_userdata);
+    
+    // PROFESSIONAL NOTE (pre-alpha-0.15): Throttled per-frame voxelization dispatch
+    // Processes up to MAX_VOXELIZE_PER_FRAME items from voxelization_queue
+    void process_voxelization_queue();
+    
+    // ===== PROGRESSIVE VOXEL REFINEMENT (pre-alpha-0.15) =====
+    // Queue for LOD upgrades — chunks that have been displayed at low LOD
+    // and need to be upgraded to higher quality.
+    List<Vector2i> lod_upgrade_queue;
+    std::mutex lod_upgrade_queue_mutex;
+    
+    // PROFESSIONAL NOTE: Process LOD upgrades — throttled to MAX_LOD_UPGRADE_PER_FRAME
+    void process_lod_upgrade_queue();
+    
+    // PROFESSIONAL NOTE: Queue a chunk for LOD upgrade
+    void queue_lod_upgrade(const Vector2i &coords);
+    
+    // PROFESSIONAL NOTE: Background LOD upgrade task
+    struct LodUpgradeTaskData {
+        ObjectID manager_id;
+        ObjectID chunk_id;
+        Vector2i coords;
+    };
+    static void _lod_upgrade_task(void *p_userdata);
 };
 
 }

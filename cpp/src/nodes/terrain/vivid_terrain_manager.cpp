@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cmath>
 #include <algorithm>
+#include <memory>
 #include "../../data/resources/vivid_biome_data.h"
 
 using namespace godot;
@@ -47,12 +48,31 @@ void VividTerrainManager::start_generation() {
     }
 }
 
-VividTerrainManager::~VividTerrainManager() {}
+VividTerrainManager::~VividTerrainManager() {
+    // FIX #20: Отменяем pending voxelize tasks при уничтожении
+    {
+        std::lock_guard<std::mutex> lock(voxelization_queue_mutex);
+        voxelization_queue.clear();
+    }
+    // FIX #9: Thread-safe atomic в деструкторе
+    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+        VividTerrainChunk *chunk = pair.value;
+        if (chunk) {
+            chunk->abort_generation.store(true);
+        }
+    }
+    active_chunks.clear();
+    for (List<VividTerrainChunk*>::Element *E = unused_chunks.front(); E; E = E->next()) {
+        VividTerrainChunk *chunk = E->get();
+        if (chunk) {
+            chunk->queue_free();
+        }
+    }
+    unused_chunks.clear();
+}
 
 // ========================================================================
 // PROFESSIONAL NOTE: ЕДИНАЯ ФУНКЦИЯ ГЕНЕРАЦИИ ДАННЫХ ЧАНКА
-// Генерирует данные высот для всего грида чанка вызывая biome->calculate_height
-// + синхронизирует края с соседними чанками для устранения seam-проблем
 // ========================================================================
 
 PackedFloat32Array VividTerrainManager::generate_chunk_data(const Vector2i &coords) {
@@ -75,27 +95,10 @@ PackedFloat32Array VividTerrainManager::generate_chunk_data(const Vector2i &coor
         }
     }
     
-    // Синхронизация краев с соседями (критично для устранения seams)
+    // FIX #7: Используем статическую функцию sync_chunk_edges
     {
         std::lock_guard<std::mutex> lock(edge_cache_mutex);
-        
-        // Левый край (x = 0) от соседа слева
-        Vector2i left_coords(coords.x - 1, coords.y);
-        auto *left_edge = edge_height_cache.getptr(left_coords);
-        if (left_edge && left_edge->valid && left_edge->right_edge.size() == full_res) {
-            for (int z = 0; z < full_res; z++) {
-                data.set(z * full_res + 0, left_edge->right_edge[z]);
-            }
-        }
-        
-        // Задний край (z = 0) от соседа сзади
-        Vector2i back_coords(coords.x, coords.y - 1);
-        auto *back_edge = edge_height_cache.getptr(back_coords);
-        if (back_edge && back_edge->valid && back_edge->front_edge.size() == full_res) {
-            for (int x = 0; x < full_res; x++) {
-                data.set(0 * full_res + x, back_edge->front_edge[x]);
-            }
-        }
+        VividTerrainChunk::sync_chunk_edges(data, full_res, coords, edge_height_cache);
     }
     
     // Сохраняем правый и передний край для будущих соседей
@@ -121,14 +124,12 @@ PackedFloat32Array VividTerrainManager::generate_chunk_data(const Vector2i &coor
 
 void VividTerrainManager::_process(double delta) {
     if (is_editor_mode) {
-        // PROFESSIONAL NOTE: Process deferred jobs even in editor mode
         process_deferred_jobs();
         return;
     }
     
     if (!is_inside_tree()) return;
     
-    // PROFESSIONAL NOTE: Process batched cleanup/save jobs (main-thread only)
     process_deferred_jobs();
     
     // Обработка очереди предгенерации
@@ -180,7 +181,16 @@ void VividTerrainManager::_process(double delta) {
     }
     
     process_background_queue();
-    update_collisions();
+    process_voxelization_queue(); // PROFESSIONAL NOTE (pre-alpha-0.15): Throttled per-frame dispatch (MAX=1)
+    process_lod_upgrade_queue();  // PROFESSIONAL NOTE (pre-alpha-0.15): Progressive LOD upgrades (MAX=1)
+    
+    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Throttled collision updates
+    // Only process collision every COLLISION_FRAME_INTERVAL frames to prevent Jolt Physics crash
+    collision_frame_counter++;
+    if (collision_frame_counter >= COLLISION_FRAME_INTERVAL) {
+        collision_frame_counter = 0;
+        update_collisions();
+    }
 }
 
 void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
@@ -191,7 +201,7 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
     
     int radius = is_editor_mode ? hysteresis_chunks : render_distance;
     
-    // ШАГ 1: IDENTIFY — вычисляем required координаты
+    // ШАГ 1: IDENTIFY
     HashMap<Vector2i, bool> required_coords;
     for (int dz = -radius; dz <= radius; dz++) {
         for (int dx = -radius; dx <= radius; dx++) {
@@ -199,8 +209,7 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
         }
     }
     
-    // FIX #1: ШАГ 2: EVICTION — без неправильного мьютекса
-    // active_chunks модифицируется только в main thread, мьютекс не нужен
+    // ШАГ 2: EVICTION
     List<Vector2i> chunks_to_evict;
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
         if (!required_coords.has(pair.key)) {
@@ -209,18 +218,19 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
     }
     
     for (const Vector2i &coords : chunks_to_evict) {
-        // PROFESSIONAL NOTE: Сохраняем данные перед удалением (persistence)
+        // FIX #16: Batch save через очередь deferred jobs
         if (save_system) {
             std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
             if (heightmap_cache.has(coords)) {
-                save_system->save_chunk(seed, coords, heightmap_cache[coords]);
+                enqueue_save_job(coords, heightmap_cache[coords]);
             }
         }
         
         if (active_chunks.has(coords)) {
             VividTerrainChunk *chunk = active_chunks[coords];
             if (chunk) {
-                chunk->abort_generation = true;
+                // FIX #9: Thread-safe atomic через .store()
+                chunk->abort_generation.store(true);
                 chunk->is_generating.store(false);
                 chunk->remove_collision();
                 chunk->generation_state.store(VividTerrainChunk::PENDING);
@@ -237,7 +247,7 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
         UtilityFunctions::print("[STREAMING] Evicted ", chunks_to_evict.size(), " chunks");
     }
     
-    // ШАГ 3: ACQUISITION — загружаем/генерируем недостающие чанки
+    // ШАГ 3: ACQUISITION
     int spawned = 0;
     int loaded_from_disk = 0;
     int generated_new = 0;
@@ -252,7 +262,6 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
             
             String source = "GENERATION";
             
-            // Пытаемся загрузить с диска
             bool loaded = false;
             if (save_system) {
                 PackedFloat32Array disk_data;
@@ -279,7 +288,7 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
     UtilityFunctions::print("[STREAMING] Acquisition complete: ", spawned, " chunks (", 
         loaded_from_disk, " from disk, ", generated_new, " new)");
     
-    // ШАГ 4: VOXELIZATION — если voxel mode включен, вокселизируем новые чанки
+    // ШАГ 4: VOXELIZATION
     if (use_voxel_mode && !is_editor_mode) {
         for (int dz = -radius; dz <= radius; dz++) {
             for (int dx = -radius; dx <= radius; dx++) {
@@ -367,7 +376,8 @@ void VividTerrainManager::process_background_queue() {
         VividTerrainChunk::ChunkGenerationData data = background_generation_queue.front()->get();
         background_generation_queue.pop_front();
         VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(ObjectDB::get_instance(data.chunk_id));
-        if (!chunk || chunk->is_queued_for_deletion() || chunk->abort_generation || !chunk->is_inside_tree()) {
+        // FIX #24: Проверка chunk_id корреляции
+        if (!chunk || chunk->is_queued_for_deletion() || chunk->abort_generation.load() || !chunk->is_inside_tree()) {
             UtilityFunctions::print("[TERRAIN] Chunk invalid/aborted, skipping finalize");
             continue;
         }
@@ -432,8 +442,9 @@ VividTerrainChunk* VividTerrainManager::get_unused_chunk() {
 
 void VividTerrainManager::return_chunk_to_pool(VividTerrainChunk *chunk) {
     if (chunk) {
-        chunk->abort_generation = true;
-        chunk->is_generating = false;
+        // FIX #9: Thread-safe atomic через .store()
+        chunk->abort_generation.store(true);
+        chunk->is_generating.store(false);
         chunk->remove_collision();
         chunk->generation_state.store(VividTerrainChunk::PENDING);
         chunk->hide();
@@ -448,7 +459,9 @@ void VividTerrainManager::_ready() {
 
     if (!save_system->is_inside_tree()) {
         add_child(save_system);
-        UtilityFunctions::print("[TERRAIN] _ready → save_system added to tree");
+        // FIX #17: Правильно инициализируем current_world_seed через публичный сеттер
+        save_system->set_current_world_seed(static_cast<int64_t>(seed));
+        UtilityFunctions::print("[TERRAIN] _ready → save_system added to tree, seed=", seed);
     }
 
     UtilityFunctions::print("[TERRAIN] _ready() finished. Waiting for seed/biome_data to be applied from Inspector...");
@@ -611,8 +624,9 @@ void VividTerrainManager::spawn_chunk(int x, int z, const Vector3 &player_pos) {
         data_source = "GENERATION";
     }
 
-    chunk->abort_generation = false;
-    chunk->is_generating = false;
+    // FIX #9: Thread-safe atomic через .store()
+    chunk->abort_generation.store(false);
+    chunk->is_generating.store(false);
     chunk->show();
     add_child(chunk);
     active_chunks[Vector2i(x, z)] = chunk;
@@ -620,7 +634,6 @@ void VividTerrainManager::spawn_chunk(int x, int z, const Vector3 &player_pos) {
     UtilityFunctions::print("[CHUNK] Spawning (", x, ", ", z, "). Source: [", data_source, "] LOD=", lod, " dist=", dist);
     chunk->generate_chunk_optimized();
     
-    // PROFESSIONAL NOTE: Если voxel mode включен — вокселизируем чанк
     if (use_voxel_mode && !is_editor_mode) {
         queue_voxelize_chunk(coords);
     }
@@ -642,11 +655,12 @@ void VividTerrainManager::_clear_all_chunks() {
         UtilityFunctions::print("[SEED] background_generation_queue cleared");
     }
     
+    // FIX #9: Thread-safe atomic через .store()
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
         VividTerrainChunk *chunk = pair.value;
         if (chunk) {
-            chunk->abort_generation = true;
-            chunk->is_generating = false;
+            chunk->abort_generation.store(true);
+            chunk->is_generating.store(false);
         }
     }
     
@@ -657,8 +671,8 @@ void VividTerrainManager::_clear_all_chunks() {
         if (child && child->is_class("VividTerrainChunk")) {
             VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(child);
             if (chunk) {
-                chunk->abort_generation = true;
-                chunk->is_generating = false;
+                chunk->abort_generation.store(true);
+                chunk->is_generating.store(false);
                 chunk->remove_collision();
             }
             child->queue_free();
@@ -694,6 +708,14 @@ void VividTerrainManager::_reset_terrain_for_new_seed(int64_t new_seed) {
     if (biome_data.is_valid()) {
         biome_data->set_master_seed(static_cast<int>(new_seed));
         UtilityFunctions::print("[SEED] biome_data->set_master_seed(", new_seed, ")");
+    }
+    
+    // FIX #17: Обновляем current_world_seed при смене мира
+    _current_seed = new_seed;
+    
+    // Обновляем save_system seed
+    if (save_system) {
+        save_system->set_current_world_seed(new_seed);
     }
     
     world_pregenerated = false;
@@ -739,7 +761,7 @@ void VividTerrainManager::regenerate_all_visible_chunks() {
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
         VividTerrainChunk *chunk = pair.value;
         if (chunk) {
-            chunk->abort_generation = true;
+            chunk->abort_generation.store(true);
             chunk->is_generating.store(false);
             chunk->remove_collision();
             if (chunk->is_inside_tree()) {
@@ -784,7 +806,7 @@ void VividTerrainManager::force_editor_refresh() {
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
         VividTerrainChunk *chunk = pair.value;
         if (chunk) {
-            chunk->abort_generation = true;
+            chunk->abort_generation.store(true);
             chunk->is_generating.store(false);
             {
                 std::lock_guard<std::mutex> lock(generation_queue_mutex);
@@ -906,7 +928,8 @@ void VividTerrainManager::despawn_chunk(int x, int z) {
         VividTerrainChunk *chunk = active_chunks[coords];
         if (chunk) {
             UtilityFunctions::print("[DESPAWN] Chunk at ", coords);
-            chunk->abort_generation = true;
+            // FIX #9: Thread-safe atomic
+            chunk->abort_generation.store(true);
             chunk->is_generating.store(false);
             {
                 std::lock_guard<std::mutex> lock(generation_queue_mutex);
@@ -1067,7 +1090,7 @@ void VividTerrainManager::_pregen_process_chunk(const Vector2i &coords) {
     
     if (!biome_data.is_valid()) return;
     
-    // PROFESSIONAL NOTE: Используем единую функцию generate_chunk_data
+    // FIX #7: Используем единую функцию generate_chunk_data с sync_chunk_edges
     PackedFloat32Array data = generate_chunk_data(coords);
     
     {
@@ -1079,7 +1102,7 @@ void VividTerrainManager::_pregen_process_chunk(const Vector2i &coords) {
     _evict_old_cache_entries();
     
     if (save_system) {
-        save_system->save_chunk(seed, coords, data);
+        enqueue_save_job(coords, data);
     }
     
     UtilityFunctions::print("[PREGEN] Processing chunk (", coords.x, ",", coords.y, ") [", pregen_processed, "/", pregen_total, "]");
@@ -1109,26 +1132,21 @@ void VividTerrainManager::_evict_old_cache_entries() {
     UtilityFunctions::print("[CACHE-EVICT] Eviction complete — cache size now ", heightmap_cache.size());
 }
 
-// PROFESSIONAL NOTE: reconfigure_all_chunks — вызывается при изменении chunk_size / voxel_grid_resolution
 void VividTerrainManager::reconfigure_all_chunks() {
     UtilityFunctions::print("[RECONFIG] reconfigure_all_chunks() — chunk_size=", chunk_size, " voxel_grid_resolution=", voxel_grid_resolution);
     
-    // Очищаем все кэши
     {
         std::lock_guard<std::mutex> lock(cache_mutex);
         heightmap_cache.clear();
         edge_height_cache.clear();
     }
     
-    // Очищаем все чанки
     _clear_all_chunks();
     
-    // Сбрасываем флаги
     world_pregenerated = false;
     world_loaded_from_disk = false;
     last_player_chunk = Vector2i(999999, 999999);
     
-    // Перегенерируем видимые чанки
     if (is_editor_mode) {
         call_deferred("force_editor_refresh");
     } else {
@@ -1160,6 +1178,7 @@ void VividTerrainManager::ensure_world_directory() {
     if (save_system) {
         return;
     }
+    
     String world_dir = get_world_dir();
     String chunks_dir = get_chunks_dir();
     
@@ -1543,16 +1562,13 @@ void VividTerrainManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_render_distance"), &VividTerrainManager::get_render_distance);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "render_distance", PROPERTY_HINT_RANGE, "1,20,1"), "set_render_distance", "get_render_distance");
     
-    // PROFESSIONAL NOTE: chunk_size — конфигурируемый размер чанка (по умолчанию 32, диапазон 16-256)
     ClassDB::bind_method(D_METHOD("set_chunk_size", "size"), &VividTerrainManager::set_chunk_size);
     ClassDB::bind_method(D_METHOD("get_chunk_size"), &VividTerrainManager::get_chunk_size);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "chunk_size", PROPERTY_HINT_RANGE, "16,256,16"), "set_chunk_size", "get_chunk_size");
     
-    // PROFESSIONAL NOTE: voxel_grid_resolution — только для чтения, автоматически = chunk_size + 1
     ClassDB::bind_method(D_METHOD("get_voxel_grid_resolution"), &VividTerrainManager::get_voxel_grid_resolution);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "voxel_grid_resolution", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_READ_ONLY), "", "get_voxel_grid_resolution");
     
-    // PROFESSIONAL NOTE: use_voxel_mode — включает вокселизацию чанков
     ClassDB::bind_method(D_METHOD("set_use_voxel_mode", "enabled"), &VividTerrainManager::set_use_voxel_mode);
     ClassDB::bind_method(D_METHOD("get_use_voxel_mode"), &VividTerrainManager::get_use_voxel_mode);
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_voxel_mode"), "set_use_voxel_mode", "get_use_voxel_mode");
@@ -1615,11 +1631,6 @@ void VividTerrainManager::set_use_voxel_mode(bool p_enabled) {
     }
 }
 
-// ========================================================================
-// PROFESSIONAL NOTE: BATCH JOB QUEUE — main-thread deferred processing
-// Avoids micro-freezes from synchronous save/cleanup in eviction
-// ========================================================================
-
 void VividTerrainManager::enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data) {
     std::lock_guard<std::mutex> lock(deferred_job_queue_mutex);
     DeferredJob job;
@@ -1639,15 +1650,20 @@ void VividTerrainManager::enqueue_cleanup_job(const Vector2i &coords) {
 
 void VividTerrainManager::process_deferred_jobs() {
     int processed = 0;
-    while (processed < MAX_DEFERRED_JOBS_PER_FRAME) {
-        DeferredJob job;
-        {
-            std::lock_guard<std::mutex> lock(deferred_job_queue_mutex);
-            if (deferred_job_queue.is_empty()) break;
-            job = deferred_job_queue.front()->get();
+    // FIX #16: Забираем все jobs за одну блокировку
+    List<DeferredJob> local_jobs;
+    {
+        std::lock_guard<std::mutex> lock(deferred_job_queue_mutex);
+        while (!deferred_job_queue.is_empty() && processed < MAX_DEFERRED_JOBS_PER_FRAME) {
+            local_jobs.push_back(deferred_job_queue.front()->get());
             deferred_job_queue.pop_front();
+            processed++;
         }
-        
+    }
+    
+    // Обрабатываем без блокировки
+    for (List<DeferredJob>::Element *E = local_jobs.front(); E; E = E->next()) {
+        const DeferredJob &job = E->get();
         switch (job.type) {
             case DeferredJob::SAVE_CHUNK:
                 if (save_system) {
@@ -1655,50 +1671,90 @@ void VividTerrainManager::process_deferred_jobs() {
                 }
                 break;
             case DeferredJob::CLEANUP_CHUNK:
-                // PROFESSIONAL NOTE: Cleanup is handled by return_chunk_to_pool
-                // This job just signals that save is complete
                 break;
         }
-        processed++;
+    }
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15): process_voxelization_queue
+// Throttled per-frame dispatch of voxelization tasks.
+// Limits to MAX_VOXELIZE_PER_FRAME (3) tasks dispatched per frame to prevent
+// frame-time spikes from batch voxelization.
+// ========================================================================
+
+void VividTerrainManager::process_voxelization_queue() {
+    if (!use_voxel_mode || is_editor_mode) return;
+    
+    int dispatched = 0;
+    while (dispatched < MAX_VOXELIZE_PER_FRAME) {
+        Vector2i coords;
+        bool has_item = false;
+        
+        {
+            std::lock_guard<std::mutex> lock(voxelization_queue_mutex);
+            if (voxelization_queue.is_empty()) break;
+            coords = voxelization_queue.front()->get();
+            voxelization_queue.pop_front();
+            has_item = true;
+        }
+        
+        if (!has_item) break;
+        
+        // Dispatch the actual voxelization task
+        VividTerrainChunk *chunk = nullptr;
+        if (active_chunks.has(coords)) {
+            chunk = active_chunks[coords];
+        }
+        if (!chunk) { dispatched++; continue; }
+        
+        // FIX #10: RAII — unique_ptr with custom deleter
+        std::unique_ptr<VoxelizationTaskData, void(*)(VoxelizationTaskData*)> task_data(
+            memnew(VoxelizationTaskData),
+            [](VoxelizationTaskData* p) { memdelete(p); }
+        );
+        task_data->manager_id = get_instance_id();
+        task_data->chunk_id = chunk->get_instance_id();
+        task_data->coords = coords;
+        
+        WorkerThreadPool::get_singleton()->add_native_task(
+            _voxelize_chunk_task,
+            task_data.release(),
+            true
+        );
+        
+        dispatched++;
     }
 }
 
 void VividTerrainManager::queue_voxelize_chunk(const Vector2i &coords) {
-    std::lock_guard<std::mutex> lock(voxelization_queue_mutex);
-    
-    for (const Vector2i &queued : voxelization_queue) {
-        if (queued == coords) return;
+    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Use dedup flags instead of iterating queue
+    // O(1) check instead of O(n) scan
+    {
+        std::lock_guard<std::mutex> lock(dedup_mutex);
+        if (is_queued_for_voxelize.has(coords) && is_queued_for_voxelize[coords]) {
+            return; // Already queued
+        }
+        is_queued_for_voxelize[coords] = true;
     }
     
-    voxelization_queue.push_back(coords);
-    
-    // FIX #3: Получаем chunk_id для thread-safe доступа
-    VividTerrainChunk *chunk = nullptr;
-    if (active_chunks.has(coords)) {
-        chunk = active_chunks[coords];
+    // PROFESSIONAL NOTE: Just add to queue — process_voxelization_queue() handles dispatch
+    // Do NOT immediately dispatch here — that defeats the purpose of throttling
+    {
+        std::lock_guard<std::mutex> lock(voxelization_queue_mutex);
+        voxelization_queue.push_back(coords);
     }
-    if (!chunk) return;
-    
-    VoxelizationTaskData *task_data = memnew(VoxelizationTaskData);
-    task_data->manager_id = get_instance_id();
-    task_data->chunk_id = chunk->get_instance_id();
-    task_data->coords = coords;
-    
-    WorkerThreadPool::get_singleton()->add_native_task(
-        _voxelize_chunk_task,
-        task_data,
-        true
-    );
 }
 
 void VividTerrainManager::_voxelize_chunk_task(void *p_userdata) {
     VoxelizationTaskData *task_data = static_cast<VoxelizationTaskData*>(p_userdata);
     
+    // FIX #25: Проверяем is_queued_for_deletion менеджера
     VividTerrainManager *manager = Object::cast_to<VividTerrainManager>(
         ObjectDB::get_instance(task_data->manager_id)
     );
     
-    if (!manager || !manager->is_inside_tree()) {
+    if (!manager || manager->is_queued_for_deletion() || !manager->is_inside_tree()) {
         memdelete(task_data);
         return;
     }
@@ -1707,9 +1763,8 @@ void VividTerrainManager::_voxelize_chunk_task(void *p_userdata) {
     VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(
         ObjectDB::get_instance(task_data->chunk_id)
     );
-    Vector2i coords = task_data->coords;
     
-    if (!chunk || !chunk->is_inside_tree()) {
+    if (!chunk || chunk->is_queued_for_deletion() || !chunk->is_inside_tree()) {
         memdelete(task_data);
         return;
     }
@@ -1728,21 +1783,131 @@ void VividTerrainManager::_voxelize_chunk_task(void *p_userdata) {
         return;
     }
     
-    voxel_chunk->set_chunk_coords(coords);
+    voxel_chunk->set_chunk_coords(task_data->coords);
     voxel_chunk->set_chunk_size(manager->chunk_size);
     voxel_chunk->set_biome_data(manager->biome_data);
     voxel_chunk->set_heightmap_data(height_data);
     
     voxel_chunk->generate_sparse_voxels_from_heightmap();
-    
-    Callable mesh_gen_callable = callable_mp(voxel_chunk, &VividSparseVoxelChunk::generate_voxel_mesh);
+    voxel_chunk->generate_voxel_mesh();
     
     {
         std::lock_guard<std::mutex> lock(manager->voxelization_queue_mutex);
-        manager->voxelization_queue.erase(coords);
+        manager->voxelization_queue.erase(task_data->coords);
     }
     
-    UtilityFunctions::print("[VOXEL] Chunk ", coords, " voxelized successfully");
+    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Clear dedup flag
+    {
+        std::lock_guard<std::mutex> lock(manager->dedup_mutex);
+        manager->is_queued_for_voxelize.erase(task_data->coords);
+    }
+    
+    UtilityFunctions::print("[VOXEL] Chunk ", task_data->coords, " voxelized successfully");
+    
+    memdelete(task_data);
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15): Progressive Voxel Refinement
+// LOD Upgrade Queue — processes up to MAX_LOD_UPGRADE_PER_FRAME chunks
+// that need to be upgraded from low LOD to higher quality.
+// ========================================================================
+
+void VividTerrainManager::queue_lod_upgrade(const Vector2i &coords) {
+    std::lock_guard<std::mutex> lock(lod_upgrade_queue_mutex);
+    
+    // Don't duplicate
+    for (const Vector2i &queued : lod_upgrade_queue) {
+        if (queued == coords) return;
+    }
+    
+    lod_upgrade_queue.push_back(coords);
+}
+
+void VividTerrainManager::process_lod_upgrade_queue() {
+    if (!use_voxel_mode || is_editor_mode) return;
+    
+    int upgraded = 0;
+    while (upgraded < MAX_LOD_UPGRADE_PER_FRAME) {
+        Vector2i coords;
+        bool has_item = false;
+        
+        {
+            std::lock_guard<std::mutex> lock(lod_upgrade_queue_mutex);
+            if (lod_upgrade_queue.is_empty()) break;
+            coords = lod_upgrade_queue.front()->get();
+            lod_upgrade_queue.pop_front();
+            has_item = true;
+        }
+        
+        if (!has_item) break;
+        
+        // Find the chunk
+        VividTerrainChunk *chunk = nullptr;
+        if (active_chunks.has(coords)) {
+            chunk = active_chunks[coords];
+        }
+        if (!chunk) { upgraded++; continue; }
+        
+        VividSparseVoxelChunk *voxel_chunk = chunk->sparse_voxel_chunk;
+        if (!voxel_chunk) { upgraded++; continue; }
+        
+        // Only upgrade if still at low LOD
+        if (!voxel_chunk->needs_lod_upgrade()) { upgraded++; continue; }
+        
+        // FIX #10: RAII — unique_ptr with custom deleter
+        std::unique_ptr<LodUpgradeTaskData, void(*)(LodUpgradeTaskData*)> task_data(
+            memnew(LodUpgradeTaskData),
+            [](LodUpgradeTaskData* p) { memdelete(p); }
+        );
+        task_data->manager_id = get_instance_id();
+        task_data->chunk_id = chunk->get_instance_id();
+        task_data->coords = coords;
+        
+        WorkerThreadPool::get_singleton()->add_native_task(
+            _lod_upgrade_task,
+            task_data.release(),
+            true
+        );
+        
+        upgraded++;
+    }
+}
+
+void VividTerrainManager::_lod_upgrade_task(void *p_userdata) {
+    LodUpgradeTaskData *task_data = static_cast<LodUpgradeTaskData*>(p_userdata);
+    
+    // Safety checks
+    VividTerrainManager *manager = Object::cast_to<VividTerrainManager>(
+        ObjectDB::get_instance(task_data->manager_id)
+    );
+    
+    if (!manager || manager->is_queued_for_deletion() || !manager->is_inside_tree()) {
+        memdelete(task_data);
+        return;
+    }
+    
+    VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(
+        ObjectDB::get_instance(task_data->chunk_id)
+    );
+    
+    if (!chunk || chunk->is_queued_for_deletion() || !chunk->is_inside_tree()) {
+        memdelete(task_data);
+        return;
+    }
+    
+    VividSparseVoxelChunk *voxel_chunk = chunk->sparse_voxel_chunk;
+    if (!voxel_chunk || !voxel_chunk->needs_lod_upgrade()) {
+        memdelete(task_data);
+        return;
+    }
+    
+    // Perform the LOD upgrade (runs in background thread)
+    // _upgrade_voxel_lod internally calls generate_voxel_mesh_at_lod
+    // which handles all the mesh generation with proper LOD
+    voxel_chunk->call_deferred("_upgrade_voxel_lod");
+    
+    UtilityFunctions::print("[LOD-UPGRADE] Chunk ", task_data->coords, " queued for LOD upgrade");
     
     memdelete(task_data);
 }

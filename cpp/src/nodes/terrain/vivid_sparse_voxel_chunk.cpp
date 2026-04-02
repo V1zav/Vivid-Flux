@@ -13,15 +13,18 @@
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <cstring>
+#include <unordered_map>
+#include <vector>
 
 using namespace godot;
 
 // ===== CONSTRUCTOR / DESTRUCTOR =====
 
+// PROFESSIONAL NOTE (pre-alpha-0.15 FIX):
+//   MeshInstance3D creation moved from constructor to NOTIFICATION_ENTER_TREE
+//   to comply with Godot best practices. Constructor does minimal work only.
 VividSparseVoxelChunk::VividSparseVoxelChunk() {
-    mesh_instance = memnew(MeshInstance3D);
-    // PROFESSIONAL NOTE: add_child on main thread only — use call_deferred
-    call_deferred("add_child", mesh_instance);
+    // Minimal constructor — no SceneTree operations here
 }
 
 VividSparseVoxelChunk::~VividSparseVoxelChunk() {
@@ -29,12 +32,31 @@ VividSparseVoxelChunk::~VividSparseVoxelChunk() {
 }
 
 // ========================================================================
+// PROFESSIONAL NOTE: _notification — lifecycle management
+// ========================================================================
+
+void VividSparseVoxelChunk::_notification(int p_what) {
+    // PROFESSIONAL NOTE: Create MeshInstance3D when entering the scene tree
+    // This is the Godot-recommended place for node creation
+    if (p_what == NOTIFICATION_ENTER_TREE) {
+        if (!mesh_instance) {
+            mesh_instance = memnew(MeshInstance3D);
+            add_child(mesh_instance);
+        }
+    }
+    
+    // PROFESSIONAL NOTE: Full cleanup on exit tree
+    if (p_what == NOTIFICATION_EXIT_TREE) {
+        cleanup_voxel_data();
+    }
+}
+
+// ========================================================================
 // PROFESSIONAL NOTE: cleanup_voxel_data — очистка ресурсов вокселей
+// Protected by mutex with correct ordering.
 // ========================================================================
 
 void VividSparseVoxelChunk::cleanup_voxel_data() {
-    UtilityFunctions::print("[SPARSE-VOXEL] cleanup_voxel_data() for chunk ", chunk_coords);
-    
     abort_generation = true;
     is_generating.store(false);
     
@@ -180,10 +202,12 @@ void VividSparseVoxelChunk::generate_sparse_voxels_background() {
     WorkerThreadPool::get_singleton()->add_native_task(
         [](void *p_userdata) {
             VividSparseVoxelChunk *chunk = static_cast<VividSparseVoxelChunk*>(p_userdata);
-            if (chunk && !chunk->should_abort()) {
-                chunk->generate_sparse_voxels_from_heightmap();
+            if (chunk) {
+                if (!chunk->should_abort()) {
+                    chunk->generate_sparse_voxels_from_heightmap();
+                }
+                chunk->is_generating.store(false);
             }
-            chunk->is_generating.store(false);
         },
         this,
         true
@@ -229,89 +253,267 @@ void VividSparseVoxelChunk::apply_modification(const VividVoxelModification &mod
     edge_voxel_data.valid = false;
 }
 
-// ===== MESH GENERATION =====
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15 FINAL FIX): Vertex welding
+// Merges duplicate vertices (position tolerance 0.001) and averages normals.
+// This eliminates visible seams/gaps between voxel chunks and reduces vertex count.
+// ========================================================================
+
+static void weld_vertices(
+    const PackedVector3Array &in_verts,
+    const PackedVector3Array &in_norms,
+    const PackedVector2Array &in_uvs,
+    const PackedInt32Array &in_indices,
+    PackedVector3Array &out_verts,
+    PackedVector3Array &out_norms,
+    PackedVector2Array &out_uvs,
+    PackedInt32Array &out_indices
+) {
+    // Key: quantized position (3 ints packed). Value: index in out_verts.
+    std::unordered_map<uint64_t, int> vertex_map;
+    out_verts.clear();
+    out_norms.clear();
+    out_uvs.clear();
+    out_indices.clear();
+    
+    int in_count = in_verts.size();
+    std::vector<int> remap(in_count, -1);
+    
+    for (int i = 0; i < in_count; i++) {
+        Vector3 v = in_verts[i];
+        // Quantize to ~0.001 precision for welding
+        int ix = (int)std::round(v.x * 1000.0f);
+        int iy = (int)std::round(v.y * 1000.0f);
+        int iz = (int)std::round(v.z * 1000.0f);
+        
+        // Pack into 64-bit key
+        uint64_t key = ((uint64_t)(ix + 500000) << 40) |
+                       ((uint64_t)(iy + 500000) << 20) |
+                       (uint64_t)(iz + 500000);
+        
+        auto it = vertex_map.find(key);
+        if (it != vertex_map.end()) {
+            // Duplicate vertex — accumulate normal, keep existing position
+            int existing_idx = it->second;
+            out_norms.set(existing_idx, out_norms[existing_idx] + in_norms[i]);
+            remap[i] = existing_idx;
+        } else {
+            // New unique vertex
+            int new_idx = out_verts.size();
+            vertex_map[key] = new_idx;
+            out_verts.append(v);
+            out_norms.append(in_norms[i]);
+            if (i < in_uvs.size()) {
+                out_uvs.append(in_uvs[i]);
+            }
+            remap[i] = new_idx;
+        }
+    }
+    
+    // Normalize accumulated normals
+    for (int i = 0; i < out_norms.size(); i++) {
+        out_norms.set(i, out_norms[i].normalized());
+    }
+    
+    // Remap indices
+    for (int i = 0; i < in_indices.size(); i++) {
+        int old_idx = in_indices[i];
+        if (old_idx >= 0 && old_idx < (int)remap.size()) {
+            out_indices.append(remap[old_idx]);
+        }
+    }
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15 FINAL FIX): generate_voxel_mesh
+// 
+// Complete rewrite:
+//   1. Generates density grid via VividMarchingCubesMesher::generate_density_grid()
+//   2. Applies sparse voxel modifications to density grid
+//   3. Delegates mesh generation to VividMarchingCubesMesher::generate_mesh() with overlap=1
+//   4. Computes smooth normals via cross-product accumulation
+//   5. Welds duplicate vertices to eliminate seams/gaps
+//   6. Creates collision only for LOD 0 (ConcavePolygonShape3D)
+//   7. All SceneTree operations via call_deferred
+// ========================================================================
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15): generate_voxel_mesh
+// Entry point for first-time generation. Generates at INITIAL_VOXEL_LOD
+// for instant visual feedback, then queues LOD upgrade for nearby chunks.
+// ========================================================================
 
 void VividSparseVoxelChunk::generate_voxel_mesh() {
-    if (voxel_data.empty()) {
+    generate_voxel_mesh_at_lod(INITIAL_VOXEL_LOD);
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15): generate_voxel_mesh_at_lod
+// Progressive Voxel Refinement — generates mesh at specified LOD level.
+//
+// LOD 3 (step=8): ~5x5x5 cubes, no welding, flat normals — INSTANT
+// LOD 2 (step=4): ~9x9x9 cubes, no welding, flat normals — very fast
+// LOD 1 (step=2): ~17x17x17 cubes, welding, smooth normals — fast
+// LOD 0 (step=1): ~33x33x33 cubes, full welding, smooth normals, collision
+//
+// Low LODs skip expensive operations for maximum first-render speed.
+// ========================================================================
+
+void VividSparseVoxelChunk::generate_voxel_mesh_at_lod(int target_lod) {
+    if (!biome_data.is_valid()) {
         if (mesh_instance && mesh_instance->is_inside_tree()) {
             mesh_instance->call_deferred("set_mesh", Ref<ArrayMesh>());
         }
         return;
     }
     
-    PackedVector3Array vertices;
-    PackedVector3Array normals;
-    PackedVector2Array uvs;
-    PackedInt32Array indices;
+    // Clamp LOD
+    if (target_lod < MAX_VOXEL_LOD) target_lod = MAX_VOXEL_LOD;
+    if (target_lod > INITIAL_VOXEL_LOD) target_lod = INITIAL_VOXEL_LOD;
     
+    current_voxel_lod = target_lod;
+    is_low_lod_mesh = (target_lod > MAX_VOXEL_LOD);
+    
+    int step = 1 << target_lod;
+    
+    // Step 1: Generate full density grid for Marching Cubes
+    PackedFloat32Array density_grid = VividMarchingCubesMesher::generate_density_grid(
+        biome_data.ptr(),
+        full_res,
+        chunk_size,
+        world_offset
+    );
+    
+    if (density_grid.size() == 0) {
+        if (mesh_instance && mesh_instance->is_inside_tree()) {
+            mesh_instance->call_deferred("set_mesh", Ref<ArrayMesh>());
+        }
+        return;
+    }
+    
+    // Step 2: Apply sparse voxel modifications to density grid
     {
         std::lock_guard<std::mutex> lock(voxel_data_mutex);
-        
         for (const auto &pair : voxel_data) {
             Vector3i pos = key_to_coords(pair.first);
             uint8_t material = pair.second;
-            
-            if (material == VOXEL_AIR) continue;
-            
-            Vector3 base_pos = Vector3(pos.x, pos.y, pos.z);
-            int base_idx = vertices.size();
-            
-            // Front face
-            vertices.push_back(base_pos + Vector3(0, 0, 0));
-            vertices.push_back(base_pos + Vector3(1, 0, 0));
-            vertices.push_back(base_pos + Vector3(1, 1, 0));
-            vertices.push_back(base_pos + Vector3(0, 1, 0));
-            
-            for (int i = 0; i < 4; i++) normals.push_back(Vector3(0, 0, -1));
-            uvs.push_back(Vector2(0, 0));
-            uvs.push_back(Vector2(1, 0));
-            uvs.push_back(Vector2(1, 1));
-            uvs.push_back(Vector2(0, 1));
-            
-            indices.push_back(base_idx);
-            indices.push_back(base_idx + 1);
-            indices.push_back(base_idx + 2);
-            indices.push_back(base_idx);
-            indices.push_back(base_idx + 2);
-            indices.push_back(base_idx + 3);
-            
-            // Back face
-            base_idx = vertices.size();
-            vertices.push_back(base_pos + Vector3(0, 0, 1));
-            vertices.push_back(base_pos + Vector3(1, 1, 1));
-            vertices.push_back(base_pos + Vector3(1, 0, 1));
-            vertices.push_back(base_pos + Vector3(0, 1, 1));
-            
-            for (int i = 0; i < 4; i++) normals.push_back(Vector3(0, 0, 1));
-            uvs.push_back(Vector2(0, 0));
-            uvs.push_back(Vector2(1, 1));
-            uvs.push_back(Vector2(1, 0));
-            uvs.push_back(Vector2(0, 1));
-            
-            indices.push_back(base_idx);
-            indices.push_back(base_idx + 1);
-            indices.push_back(base_idx + 2);
-            indices.push_back(base_idx);
-            indices.push_back(base_idx + 3);
-            indices.push_back(base_idx + 1);
+            int idx = VividMarchingCubesMesher::grid_index(pos.x, pos.y, pos.z, full_res);
+            if (idx >= 0 && idx < density_grid.size()) {
+                if (material == VOXEL_AIR) {
+                    density_grid.set(idx, -1.0f);
+                } else {
+                    density_grid.set(idx, 1.0f);
+                }
+            }
         }
     }
     
-    // PROFESSIONAL NOTE: finalize_voxel_mesh uses call_deferred internally
-    finalize_voxel_mesh(vertices, normals, uvs, indices);
+    // Step 3: Generate mesh using Marching Cubes with overlap=1
+    VividMarchingCubesMesher::MeshData mesh_data = VividMarchingCubesMesher::generate_mesh(
+        density_grid.ptr(),
+        full_res,
+        chunk_size,
+        step,
+        world_offset,
+        1
+    );
+    
+    if (mesh_data.vertices.size() == 0) {
+        if (mesh_instance && mesh_instance->is_inside_tree()) {
+            mesh_instance->call_deferred("set_mesh", Ref<ArrayMesh>());
+        }
+        return;
+    }
+    
+    if (target_lod > MAX_VOXEL_LOD) {
+        // ===== FAST PATH: Low LOD — skip welding, flat normals =====
+        // PROFESSIONAL NOTE: For low LOD we use face normals directly
+        // from the Marching Cubes output without smooth accumulation.
+        // This saves significant CPU time on first generation.
+        finalize_voxel_mesh(mesh_data.vertices, mesh_data.normals, mesh_data.uvs, mesh_data.indices);
+    } else {
+        // ===== FULL PATH: LOD 0 — welding + smooth normals + collision =====
+        
+        // Compute smooth normals via cross-product accumulation
+        PackedVector3Array smooth_normals;
+        smooth_normals.resize(mesh_data.vertices.size());
+        for (int i = 0; i < smooth_normals.size(); i++) {
+            smooth_normals.set(i, Vector3(0, 0, 0));
+        }
+        
+        for (int i = 0; i < mesh_data.indices.size(); i += 3) {
+            int i0 = mesh_data.indices[i];
+            int i1 = mesh_data.indices[i + 1];
+            int i2 = mesh_data.indices[i + 2];
+            
+            Vector3 v0 = mesh_data.vertices[i0];
+            Vector3 v1 = mesh_data.vertices[i1];
+            Vector3 v2 = mesh_data.vertices[i2];
+            
+            Vector3 edge1 = v1 - v0;
+            Vector3 edge2 = v2 - v0;
+            Vector3 face_normal = edge1.cross(edge2);
+            
+            smooth_normals.set(i0, smooth_normals[i0] + face_normal);
+            smooth_normals.set(i1, smooth_normals[i1] + face_normal);
+            smooth_normals.set(i2, smooth_normals[i2] + face_normal);
+        }
+        
+        for (int i = 0; i < smooth_normals.size(); i++) {
+            smooth_normals.set(i, smooth_normals[i].normalized());
+        }
+        
+        // Weld duplicate vertices to eliminate seams/gaps
+        PackedVector3Array welded_verts;
+        PackedVector3Array welded_norms;
+        PackedVector2Array welded_uvs;
+        PackedInt32Array welded_indices;
+        
+        weld_vertices(
+            mesh_data.vertices, smooth_normals, mesh_data.uvs, mesh_data.indices,
+            welded_verts, welded_norms, welded_uvs, welded_indices
+        );
+        
+        finalize_voxel_mesh(welded_verts, welded_norms, welded_uvs, welded_indices);
+    }
 }
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15): _upgrade_voxel_lod
+// Deferred LOD upgrade — called from main thread via call_deferred.
+// Regenerates mesh at next LOD level (lower number = higher quality).
+// Only upgrades if we're not already at MAX_VOXEL_LOD.
+// ========================================================================
+
+void VividSparseVoxelChunk::_upgrade_voxel_lod() {
+    if (!is_inside_tree() || abort_generation.load()) return;
+    if (current_voxel_lod <= MAX_VOXEL_LOD) return;
+    
+    int next_lod = current_voxel_lod - 1;
+    if (next_lod < MAX_VOXEL_LOD) next_lod = MAX_VOXEL_LOD;
+    
+    generate_voxel_mesh_at_lod(next_lod);
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15 FIX): finalize_voxel_mesh
+// Creates ArrayMesh, applies material. NO SceneTree queries here — this
+// may be called from a background thread via _voxelize_chunk_task.
+// Collision is handled separately via deferred _setup_voxel_collision().
+// ========================================================================
 
 void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertices,
                                                  const PackedVector3Array &normals,
                                                  const PackedVector2Array &uvs,
                                                  const PackedInt32Array &indices) {
-    if (vertices.size() == 0) {
+    if (vertices.size() == 0 || !mesh_instance) {
         if (mesh_instance && mesh_instance->is_inside_tree()) {
             mesh_instance->call_deferred("set_mesh", Ref<ArrayMesh>());
         }
         return;
     }
     
+    // Build ArrayMesh
     Array arrays;
     arrays.resize(Mesh::ARRAY_MAX);
     arrays[Mesh::ARRAY_VERTEX] = vertices;
@@ -324,8 +526,71 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
     mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
     
     // PROFESSIONAL NOTE: set_mesh on main thread only via call_deferred
-    if (mesh_instance && mesh_instance->is_inside_tree()) {
+    if (mesh_instance->is_inside_tree()) {
         mesh_instance->call_deferred("set_mesh", mesh);
+    }
+    
+    // PROFESSIONAL NOTE: Collision deferred to main thread — get_children()
+    // is NOT safe to call from background threads.
+    if (lod_level == 0 && vertices.size() > 0) {
+        Ref<ArrayMesh> collision_mesh = mesh;
+        call_deferred("_setup_voxel_collision", collision_mesh);
+    } else if (lod_level > 0) {
+        call_deferred("_cleanup_voxel_collision");
+    }
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15): _setup_voxel_collision
+// Runs on MAIN THREAD ONLY (via call_deferred from finalize_voxel_mesh).
+// Creates ConcavePolygonShape3D from mesh faces for LOD 0.
+// ========================================================================
+
+void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh) {
+    if (!p_mesh.is_valid() || !is_inside_tree()) return;
+    
+    // Remove old collision bodies
+    TypedArray<Node> children = get_children();
+    for (int i = 0; i < children.size(); i++) {
+        StaticBody3D *old_body = Object::cast_to<StaticBody3D>(children[i]);
+        if (old_body) {
+            remove_child(old_body);
+            old_body->queue_free();
+        }
+    }
+    
+    // Create new collision from mesh faces
+    Ref<ConcavePolygonShape3D> shape;
+    shape.instantiate();
+    shape->set_faces(p_mesh->get_faces());
+    
+    StaticBody3D *body = memnew(StaticBody3D);
+    body->set_collision_layer(2);
+    body->set_collision_mask(1);
+    
+    CollisionShape3D *col_shape = memnew(CollisionShape3D);
+    col_shape->set_shape(shape);
+    body->add_child(col_shape);
+    
+    add_child(body);
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE (pre-alpha-0.15): _cleanup_voxel_collision
+// Runs on MAIN THREAD ONLY (via call_deferred from finalize_voxel_mesh).
+// Removes all StaticBody3D collision children for non-LOD-0 chunks.
+// ========================================================================
+
+void VividSparseVoxelChunk::_cleanup_voxel_collision() {
+    if (!is_inside_tree()) return;
+    
+    TypedArray<Node> children = get_children();
+    for (int i = 0; i < children.size(); i++) {
+        StaticBody3D *old_body = Object::cast_to<StaticBody3D>(children[i]);
+        if (old_body) {
+            remove_child(old_body);
+            old_body->queue_free();
+        }
     }
 }
 
@@ -370,12 +635,42 @@ void VividSparseVoxelChunk::set_edge_voxel_data_from_neighbor(const EdgeVoxelDat
     
     std::lock_guard<std::mutex> lock(voxel_data_mutex);
     
-    for (int y = 0; y < full_res; y++) {
+    // PROFESSIONAL NOTE: Sync all three edge faces from neighbor
+    // Right edge of neighbor → left face of this chunk (x=0)
+    if (edge_data.right_edge.size() == full_res * full_res) {
+        for (int y = 0; y < full_res; y++) {
+            for (int z = 0; z < full_res; z++) {
+                uint8_t material = edge_data.right_edge[z * full_res + y];
+                if (material != VOXEL_AIR) {
+                    uint32_t key = coords_to_key(0, y, z);
+                    voxel_data[key] = material;
+                }
+            }
+        }
+    }
+    
+    // Front edge of neighbor → back face of this chunk (z=0)
+    if (edge_data.front_edge.size() == full_res * full_res) {
+        for (int y = 0; y < full_res; y++) {
+            for (int x = 0; x < full_res; x++) {
+                uint8_t material = edge_data.front_edge[y * full_res + x];
+                if (material != VOXEL_AIR) {
+                    uint32_t key = coords_to_key(x, y, 0);
+                    voxel_data[key] = material;
+                }
+            }
+        }
+    }
+    
+    // Top edge of neighbor → bottom face of this chunk (y=0)
+    if (edge_data.top_edge.size() == full_res * full_res) {
         for (int z = 0; z < full_res; z++) {
-            uint8_t material = edge_data.right_edge[z * full_res + y];
-            if (material != VOXEL_AIR) {
-                uint32_t key = coords_to_key(0, y, z);
-                voxel_data[key] = material;
+            for (int x = 0; x < full_res; x++) {
+                uint8_t material = edge_data.top_edge[z * full_res + x];
+                if (material != VOXEL_AIR) {
+                    uint32_t key = coords_to_key(x, 0, z);
+                    voxel_data[key] = material;
+                }
             }
         }
     }
@@ -427,4 +722,8 @@ void VividSparseVoxelChunk::_bind_methods() {
     ClassDB::bind_method(D_METHOD("print_voxel_stats"), &VividSparseVoxelChunk::print_voxel_stats);
     
     ClassDB::bind_method(D_METHOD("set_material_override", "material"), &VividSparseVoxelChunk::set_material_override);
+    
+    // PROFESSIONAL NOTE (pre-alpha-0.15): Deferred collision methods (main-thread only)
+    ClassDB::bind_method(D_METHOD("_setup_voxel_collision", "mesh"), &VividSparseVoxelChunk::_setup_voxel_collision);
+    ClassDB::bind_method(D_METHOD("_cleanup_voxel_collision"), &VividSparseVoxelChunk::_cleanup_voxel_collision);
 }

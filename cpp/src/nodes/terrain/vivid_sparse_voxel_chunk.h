@@ -80,6 +80,25 @@ private:
     // PROFESSIONAL NOTE: LOD support
     int lod_level = 0;
     
+    // PROFESSIONAL NOTE (pre-alpha-0.15): Progressive Voxel Refinement
+    // Tracks the LOD of the currently displayed voxel mesh.
+    // Initially generates at low LOD (fast), then upgrades to full quality.
+    int current_voxel_lod = 3; // Start at lowest LOD (will be upgraded)
+    bool is_low_lod_mesh = true;
+    
+    static const int INITIAL_VOXEL_LOD = 3; // step=8, ~5x5x5 cubes — instant
+    static const int MAX_VOXEL_LOD = 0;     // step=1, full quality
+    
+    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Lazy sparse voxel data
+    // Only create the full sparse voxel structure when actually needed (in voxelize task)
+    // For initial low-LOD, we use a simplified path without full sparse structure
+    bool has_sparse_data = false;
+    
+    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Deduplication flags
+    // Prevents the same chunk from being queued for voxelize/upgrade multiple times
+    bool is_queued_for_voxelize_flag = false;
+    bool is_queued_for_upgrade_flag = false;
+    
     // PROFESSIONAL NOTE: Edge data for seamless chunk boundaries
     struct EdgeVoxelData {
         std::vector<uint8_t> right_edge;  // x = chunk_size
@@ -94,6 +113,7 @@ private:
 
 protected:
     static void _bind_methods();
+    void _notification(int p_what);
 
 public:
     VividSparseVoxelChunk();
@@ -148,11 +168,22 @@ public:
     // PROFESSIONAL NOTE: Generate mesh from sparse voxels using Marching Cubes
     void generate_voxel_mesh();
     
+    // PROFESSIONAL NOTE (pre-alpha-0.15): Progressive Voxel Refinement
+    // Generate mesh at specific LOD level. Low LODs skip welding/normals for speed.
+    void generate_voxel_mesh_at_lod(int target_lod);
+    
+    // PROFESSIONAL NOTE: Check if this chunk needs LOD upgrade
+    bool needs_lod_upgrade() const { return current_voxel_lod > MAX_VOXEL_LOD && is_low_lod_mesh; }
+    int get_current_voxel_lod() const { return current_voxel_lod; }
+    
     // PROFESSIONAL NOTE: Finalize mesh in main thread
     void finalize_voxel_mesh(const PackedVector3Array &vertices,
                             const PackedVector3Array &normals,
                             const PackedVector2Array &uvs,
                             const PackedInt32Array &indices);
+    
+    // PROFESSIONAL NOTE: Deferred LOD upgrade (main thread)
+    void _upgrade_voxel_lod();
     
     // ===== EDGE SYNCHRONIZATION =====
     // PROFESSIONAL NOTE: Compute edge data for seamless boundaries
@@ -180,6 +211,13 @@ public:
     
     // ===== MATERIAL =====
     void set_material_override(const Ref<Material> p_material);
+    
+    // ===== COLLISION (deferred, main-thread only) =====
+    // PROFESSIONAL NOTE (pre-alpha-0.15): These are called via call_deferred
+    // from finalize_voxel_mesh() which may run on a background thread.
+    // get_children() and add_child() are NOT thread-safe — must be main thread.
+    void _setup_voxel_collision(Ref<ArrayMesh> p_mesh);
+    void _cleanup_voxel_collision();
     
     // ===== DEBUG =====
     int get_voxel_count() const;

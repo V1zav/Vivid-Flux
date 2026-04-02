@@ -13,6 +13,7 @@
 namespace godot {
 class VividBiomeData;
 class VividWorldSaveSystem;
+class VividTerrainManager;
 
 class VividPlayer : public CharacterBody3D {
     GDCLASS(VividPlayer, CharacterBody3D)
@@ -69,9 +70,9 @@ public:
     void spawn_at_safe_height(const Ref<VividBiomeData> &biome_data);
     void update_camera(double delta);
     
-    // PROFESSIONAL NOTE: Сохранение/загрузка данных игрока
-    void save_player_data() const;
-    void load_player_data();
+    // FIX #17: Сохранение/загрузка данных игрока — seed через terrain_manager
+    void save_player_data(VividTerrainManager *terrain_manager) const;
+    void load_player_data(VividTerrainManager *terrain_manager);
     
     // PROFESSIONAL NOTE: Установка ссылки на систему сохранения
     void set_save_system(VividWorldSaveSystem *p_system);

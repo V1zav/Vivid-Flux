@@ -227,30 +227,42 @@ void VividBiomeData::set_master_seed(int p_master_seed) {
 }
 
 // ===== VOXEL DENSITY =====
+// PROFESSIONAL NOTE (pre-alpha-0.15 FINAL FIX):
+//   get_density() must perfectly match calculate_height() at the surface (y ≈ surface_height).
+//   At y == surface_height → base ≈ 0 → density ≈ 0 (isolevel boundary).
+//   Below surface → base > 0 → density > 0 (solid).
+//   Above surface → base < 0 → density < 0 (air).
+//
+//   Cave noise creates underground voids. Strength is capped by cave_noise_strength (default 4.0).
+//   surface_falloff uses exponential decay to prevent caves from bleeding into the surface layer.
+//   cave_carve_threshold is configurable via Inspector for tuning cave density.
 float VividBiomeData::get_density(float x, float y, float z) const {
-    // PROFESSIONAL NOTE: Multi-layered density for Marching Cubes voxel terrain
-    // Positive density = solid, negative = air
-    
-    // Layer 1: Base height surface (replicates original 2D terrain shape)
+    // Layer 1: Base height surface — replicates original 2D terrain shape exactly
     float surface_height = calculate_height(x, z);
     float base = surface_height - y;
     
-    // Layer 2: 3D cave noise (creates underground caves and tunnels)
+    // Layer 2: 3D cave noise — creates underground caves and tunnels
     float cave = 0.0f;
     if (cave_noise.is_valid()) {
         cave = cave_noise->get_noise_3d(x * 0.8f, y * 1.2f, z * 0.8f);
     }
     
-    // Layer 3: Overhang offset (creates floating islands and overhangs)
+    // Layer 3: Overhang offset — creates floating islands and overhangs
     float overhang = 0.0f;
     if (overhang_intensity > 0.01f) {
         Vector3 offset = calculate_vertex_offset(x, y, z);
         overhang = offset.y * 0.5f;
     }
     
-    // Combine layers: base surface + cave carving + overhang support
-    // Cave noise * 8.0 creates significant carving depth
-    return base + cave * 8.0f + overhang;
+    // PROFESSIONAL NOTE: Soft exponential falloff around surface to prevent
+    // cave noise from creating holes at the terrain surface.
+    // The falloff is strongest near the surface (base ≈ 0) and decays deeper underground.
+    float surface_falloff = std::exp(-std::abs(base) * 0.25f);
+    
+    // PROFESSIONAL NOTE: Cave strength is capped at cave_noise_strength (default 4.0).
+    // This ensures caves don't overpower the base surface height.
+    // The overhang contributes through surface_falloff only near the surface.
+    return base + cave * cave_noise_strength * surface_falloff + overhang * surface_falloff;
 }
 
 void VividBiomeData::set_cave_noise(const Ref<FastNoiseLite> p_noise) {

@@ -175,6 +175,12 @@ public:
     
     // PROFESSIONAL NOTE: Проверяет наличие сохранённого меша для чанка
     bool has_mesh_bin(int64_t seed, const Vector2i &coords) const;
+
+    // PROFESSIONAL NOTE: Возвращает seed текущего загруженного мира
+    int64_t get_current_world_seed() const { return current_world_seed; }
+    
+    // FIX #17: Публичный сеттер для обновления seed текущего мира (вызывается из VividTerrainManager)
+    void set_current_world_seed(int64_t p_seed) { current_world_seed = p_seed; }
     
     // PROFESSIONAL NOTE: Миграция старых heightmap-чанков в воксельные дельты
     // Конвертирует heightmap данные в модификации (carve_to_height) для совместимости

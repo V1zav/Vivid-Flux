@@ -1,6 +1,7 @@
 #include "vivid_player.h"
 #include "data/resources/vivid_biome_data.h"
 #include "../terrain/vivid_world_save_system.h"
+#include "../terrain/vivid_terrain_manager.h"
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -155,40 +156,56 @@ void VividPlayer::spawn_at_safe_height(const Ref<VividBiomeData> &biome_data) {
 
 // ========================================================================
 // PROFESSIONAL NOTE: Сохранение данных игрока
+// FIX #17: Получаем seed от terrain_manager вместо save_system->get_current_world_seed()
 // ========================================================================
 
-void VividPlayer::save_player_data() const {
+void VividPlayer::save_player_data(VividTerrainManager *terrain_manager) const {
     if (!save_system) {
         UtilityFunctions::print("[PLAYER] Save system is null, cannot save player data");
         return;
     }
     
-    if (Engine::get_singleton()->is_editor_hint()) return;
-    
-    Vector3 pos = get_global_position();
-    save_system->save_player_data(0, pos, current_spectrum);
-    UtilityFunctions::print("[PLAYER] Data saved: pos=", pos, " spectrum=", current_spectrum);
-}
-
-// ========================================================================
-// PROFESSIONAL NOTE: Загрузка данных игрока
-// ========================================================================
-
-void VividPlayer::load_player_data() {
-    if (!save_system) {
-        UtilityFunctions::print("[PLAYER] Save system is null, cannot load player data");
+    if (!terrain_manager) {
+        UtilityFunctions::print("[PLAYER] TerrainManager is null, cannot save player data");
         return;
     }
     
     if (Engine::get_singleton()->is_editor_hint()) return;
     
+    // FIX #17: Получаем seed напрямую от terrain_manager
+    int64_t seed = static_cast<int64_t>(terrain_manager->get_seed());
+    Vector3 pos = get_global_position();
+    save_system->save_player_data(seed, pos, current_spectrum);
+    UtilityFunctions::print("[PLAYER] Data saved: pos=", pos, " spectrum=", current_spectrum, " seed=", seed);
+}
+
+// ========================================================================
+// PROFESSIONAL NOTE: Загрузка данных игрока
+// FIX #17: Получаем seed от terrain_manager вместо save_system->get_current_world_seed()
+// ========================================================================
+
+void VividPlayer::load_player_data(VividTerrainManager *terrain_manager) {
+    if (!save_system) {
+        UtilityFunctions::print("[PLAYER] Save system is null, cannot load player data");
+        return;
+    }
+    
+    if (!terrain_manager) {
+        UtilityFunctions::print("[PLAYER] TerrainManager is null, cannot load player data");
+        return;
+    }
+    
+    if (Engine::get_singleton()->is_editor_hint()) return;
+    
+    // FIX #17: Получаем seed напрямую от terrain_manager
+    int64_t seed = static_cast<int64_t>(terrain_manager->get_seed());
     Vector3 pos;
     int spectrum = 0;
     
-    if (save_system->load_player_data(0, pos, spectrum)) {
+    if (save_system->load_player_data(seed, pos, spectrum)) {
         set_global_position(pos);
         current_spectrum = spectrum;
-        UtilityFunctions::print("[PLAYER] Data loaded: pos=", pos, " spectrum=", spectrum);
+        UtilityFunctions::print("[PLAYER] Data loaded: pos=", pos, " spectrum=", spectrum, " seed=", seed);
     } else {
         UtilityFunctions::print("[PLAYER] No saved data found, using defaults");
     }

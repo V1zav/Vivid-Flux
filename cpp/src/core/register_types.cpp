@@ -18,8 +18,6 @@
 #include "../nodes/player/vivid_inventory_component.h"
 #include "../nodes/player/vivid_player.h"
 
-// PROFESSIONAL NOTE: Voxel terrain support types
-#include "../data/resources/vivid_biome_data.h"
 
 #include <gdextension_interface.h>
 #include <godot_cpp/core/class_db.hpp> // Добавлено для ClassDB

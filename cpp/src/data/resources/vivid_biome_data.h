@@ -150,6 +150,10 @@ private:
     int voxel_max_depth = 32; // Maximum depth below surface to check for voxels
     float cave_carve_threshold = -0.25f; // Density threshold for cave carving
     bool use_sparse_voxel_mode = false; // Default false - full backward compatibility
+    // PROFESSIONAL NOTE (pre-alpha-0.15): Cave noise multiplier in density field.
+    // Capped at 4.0 to prevent caves from overwhelming surface terrain.
+    // Exposed to Inspector for tuning. Formula: density = base + cave * cave_noise_strength * surface_falloff
+    float cave_noise_strength = 4.0f;
 };
 
 }

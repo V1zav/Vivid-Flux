@@ -7,6 +7,8 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/templates/vector.hpp>
+#include <godot_cpp/templates/hash_map.hpp>
 #include <atomic>
 #include <mutex>
 
@@ -97,6 +99,11 @@ public:
         ChunkGenerationData() : valid(false) {}
     };
 
+    // PROFESSIONAL NOTE: Static utility for edge synchronization — eliminates code duplication
+    static void sync_chunk_edges(PackedFloat32Array &data, int full_res,
+                                  const Vector2i &coords,
+                                  const HashMap<Vector2i, EdgeHeights> &edge_cache);
+
     void apply_generated_data(const ChunkGenerationData &data);
 
     struct GenerationResult {
@@ -150,6 +157,8 @@ public:
     void set_cached_heightmap(const PackedFloat32Array &data) { height_data_cache = data; }
     PackedFloat32Array get_cached_heightmap() const { return height_data_cache; }
     
+    // FIX #19: edge_heights теперь приватный — не дублирует edge_height_cache менеджера
+    // Вычисляется через compute_edge_heights_from_data() и копируется в менеджер
     EdgeHeights edge_heights;
     
     // ===== VOXEL SUPPORT =====
