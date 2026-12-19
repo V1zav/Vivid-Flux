@@ -51,3 +51,4 @@ cpp/.cache/
 cpp/compile_commands.json
 *.log
 docs/_logs/
+game/logs/

@@ -53,6 +53,11 @@ public:
     // ===== VOXELIZATION QUEUE (main-thread dispatch + worker tasks) =====
     List<Vector2i> voxelization_queue;
     std::mutex voxelization_queue_mutex;
+    // Dedup: true <=> coords is waiting in voxelization_queue (including a busy requeue). It is
+    // cleared at DISPATCH, not when the worker finishes: a brush that lands while the worker is
+    // running must be able to queue the chunk again, or that hit is never meshed (the worker
+    // already snapshotted the edits). The claim-gate then parks the new entry in busy_requeue
+    // until the running result has been applied.
     HashMap<Vector2i, bool> is_queued_for_voxelize;
     HashMap<Vector2i, bool> is_queued_for_upgrade;
     std::mutex dedup_mutex;
@@ -60,10 +65,12 @@ public:
     struct VoxelizationTaskData {
         ObjectID manager_id;
         ObjectID chunk_id;
+        // WORKER-ID: the sparse layer is resolved and configured (coords, size, heights, render
+        // mode) on the main thread at dispatch. The worker only re-resolves this ID through
+        // ObjectDB; it never reads a field of the VividTerrainChunk node.
+        ObjectID voxel_chunk_id;
         Vector2i coords;
-        PackedFloat32Array height_data;
         int render_mode = 0;
-        int chunk_size_val = 32;
         // Distance-driven target LOD computed on the main thread at dispatch time.
         // The chunk is meshed directly at this LOD (no low->high climb from INITIAL).
         int target_lod = 0;
@@ -116,6 +123,7 @@ public:
         PackedVector2Array uvs;
         PackedInt32Array indices;
         bool has_mesh;
+        uint32_t edit_revision = 0; // EDIT-REV stamp of the edits this mesh was built from
     };
     List<VoxelizationResult> voxelization_result_queue;
     std::mutex voxelization_result_queue_mutex;
@@ -131,6 +139,7 @@ public:
         PackedVector2Array uvs;
         PackedInt32Array indices;
         bool has_mesh;
+        uint32_t edit_revision = 0; // EDIT-REV stamp of the edits this mesh was built from
     };
     List<LodUpgradeResult> lod_upgrade_result_queue;
     std::mutex lod_upgrade_result_queue_mutex;

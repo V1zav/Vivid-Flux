@@ -7,6 +7,8 @@
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 
+#include <cstring>
+
 using namespace godot;
 
 VividTerrainPersistence::VividTerrainPersistence() {}
@@ -99,4 +101,54 @@ bool VividTerrainPersistence::load_world_metadata(VividWorldSaveSystem *save_sys
 void VividTerrainPersistence::ensure_world_directory(VividWorldSaveSystem *save_system, int seed) {
     if (!save_system) return;
     // World directory creation is handled by VividWorldSaveSystem internally
+}
+
+// ===== VOXEL EDITS (EDIT-PERSIST) =====
+
+namespace {
+// Upper bound on a decompressed edit blob, so a corrupt header cannot make decompress allocate
+// gigabytes. 64 MB is ~5.5M edited samples in one chunk — far past anything a player digs.
+constexpr uint32_t MAX_EDIT_BLOB = 64u * 1024u * 1024u;
+} // namespace
+
+bool VividTerrainPersistence::save_voxel_edits(int seed, const Vector2i &coords,
+                                               const std::vector<uint8_t> &raw) {
+    if (!save_system_ref || raw.empty() || raw.size() > MAX_EDIT_BLOB) return false;
+
+    PackedByteArray plain;
+    plain.resize((int64_t)raw.size());
+    std::memcpy(plain.ptrw(), raw.data(), raw.size());
+    const PackedByteArray packed = plain.compress(FileAccess::COMPRESSION_ZSTD);
+
+    PackedByteArray file;
+    file.resize(4 + packed.size());
+    const uint32_t raw_size = (uint32_t)raw.size();
+    std::memcpy(file.ptrw(), &raw_size, 4);
+    std::memcpy(file.ptrw() + 4, packed.ptr(), (size_t)packed.size());
+
+    const bool ok = save_system_ref->save_voxel_deltas(seed, coords, file);
+    VIVID_LOG("[EDIT-PERSIST] save chunk ", coords, ok ? " ok " : " FAILED ", (int64_t)raw.size(),
+              " -> ", file.size(), " bytes");
+    return ok;
+}
+
+bool VividTerrainPersistence::load_voxel_edits(int seed, const Vector2i &coords,
+                                               std::vector<uint8_t> &out_raw) {
+    out_raw.clear();
+    if (!save_system_ref) return false;
+
+    const PackedByteArray file = save_system_ref->load_voxel_deltas(seed, coords);
+    if (file.size() < 4) return false;
+
+    uint32_t raw_size = 0;
+    std::memcpy(&raw_size, file.ptr(), 4);
+    if (raw_size == 0 || raw_size > MAX_EDIT_BLOB) return false;
+
+    const PackedByteArray packed = file.slice(4);
+    const PackedByteArray plain = packed.decompress((int64_t)raw_size, FileAccess::COMPRESSION_ZSTD);
+    if ((uint32_t)plain.size() != raw_size) return false;
+
+    out_raw.resize(raw_size);
+    std::memcpy(out_raw.data(), plain.ptr(), raw_size);
+    return true;
 }

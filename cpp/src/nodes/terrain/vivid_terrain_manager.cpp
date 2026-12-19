@@ -613,6 +613,10 @@ void VividTerrainManager::set_seed(int p_seed) {
 
     VIVID_LOG("[SEED] Switching seed (", old_seed, " → ", new_seed, ") — old world stays on disk forever");
 
+    // Flush cuts under the OLD seed: the reset below tears the chunks down after `seed` has
+    // already changed, and they would otherwise be written into the new world's folder.
+    persist_all_voxel_edits();
+
     seed = p_seed;
     _current_seed = new_seed;
 
@@ -1077,6 +1081,14 @@ void VividTerrainManager::process_deferred_jobs() {
 //
 // Bounded: a stuck counter must not hang the process on quit. In-flight meshing is tens of
 // milliseconds, so the deadline is never reached in practice.
+void VividTerrainManager::persist_all_voxel_edits() {
+    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+        if (pair.value && pair.value->sparse_voxel_chunk) {
+            pair.value->sparse_voxel_chunk->persist_edits();
+        }
+    }
+}
+
 void VividTerrainManager::begin_shutdown() {
     bool expected = false;
     if (!shutting_down.compare_exchange_strong(expected, true)) return; // already done
@@ -1120,6 +1132,10 @@ void VividTerrainManager::begin_shutdown() {
     // After this loop neither side holds a usable pointer to the other, so no destruction order
     // can dangle: chunks see terrain_manager == nullptr and skip every call back into it, and
     // the manager holds no chunk pointers at all.
+    // EDIT-PERSIST: last moment the chunks can still reach the manager. On a window close this
+    // runs before any chunk leaves the tree, so their own EXIT_TREE save would find no manager.
+    persist_all_voxel_edits();
+
     int detached = 0;
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
         if (VividTerrainChunk *chunk = pair.value) {

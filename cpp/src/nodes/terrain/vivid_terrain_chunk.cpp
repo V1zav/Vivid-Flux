@@ -672,6 +672,10 @@ VividSparseVoxelChunk* VividTerrainChunk::get_or_create_sparse_voxel_chunk() {
     sparse_voxel_chunk->set_chunk_coords(chunk_coords);
     sparse_voxel_chunk->set_chunk_size(chunk_size);
     sparse_voxel_chunk->set_biome_data(biome_data);
+    // The layer needs the manager for the EXIT_TREE worker guard and for edit persistence. It
+    // used to be left null, which silently disabled that guard.
+    sparse_voxel_chunk->set_terrain_manager(terrain_manager);
+    sparse_voxel_chunk->restore_edits(); // EDIT-PERSIST: cuts survive unload and restart
     
     // Copy material
     if (terrain_material_cache.is_valid()) {

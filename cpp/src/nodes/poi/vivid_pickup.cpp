@@ -5,6 +5,7 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
+#include "../../core/vivid_log.h"
 
 using namespace godot;
 
@@ -52,7 +53,7 @@ void VividPickup::on_player_interact(Object *player) {
     if (player->has_method("pickup_run_item")) {
         player->call("pickup_run_item", item_id);
         emit_signal("picked_up", item_id);
-        UtilityFunctions::print("[PICKUP] '", item_id, "' collected.");
+        VIVID_LOG("[PICKUP] '", item_id, "' collected.");
         if (consume_on_pickup) {
             queue_free();
         }

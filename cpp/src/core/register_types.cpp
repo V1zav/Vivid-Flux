@@ -28,6 +28,7 @@
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/godot.hpp>
 #include <godot_cpp/variant/utility_functions.hpp> // Для print
+#include "vivid_log.h"
 
 using namespace godot;
 
@@ -36,7 +37,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
         return;
     }
 
-    UtilityFunctions::print("Vivid Flux Module: Registering Classes..."); 
+    VIVID_LOG("Vivid Flux Module: Registering Classes..."); 
     
     // ПРАВИЛЬНЫЙ СПОСОБ РЕГИСТРАЦИИ (Godot 4.x)
     
@@ -74,7 +75,8 @@ void uninitialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
         return;
     }
-    // Здесь обычно ничего не нужно для простых классов
+    // Flush and stop the log writer thread while the module is still loaded.
+    vivid_log::shutdown();
 }
 
 extern "C" {

@@ -333,6 +333,9 @@ public:
     // save_system-> or persistence-> directly. Disk layout is VividWorldSaveSystem's business;
     // the manager had no reason to know a path exists.
 
+    // EDIT-PERSIST: saves every active chunk's unsaved cuts. Before a seed switch and at shutdown.
+    void persist_all_voxel_edits();
+
     void enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data);
     void enqueue_cleanup_job(const Vector2i &coords);
     void process_deferred_jobs();

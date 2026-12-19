@@ -19,7 +19,6 @@
 #include <mutex>
 #include <vector>
 #include <unordered_map>
-#include <unordered_set>
 #include "vivid_voxel_edits.h"
 
 namespace godot {
@@ -83,10 +82,20 @@ private:
     // the nodes lets a deformation touch only the shapes whose brick actually changed.
     StaticBody3D *collision_body = nullptr;
     std::unordered_map<int64_t, CollisionShape3D *> brick_shapes;
-    // Bricks a brush has written since the last collision update. Main-thread only: brushes are
-    // applied from gameplay and consumed in _setup_voxel_collision, both on the main thread, so
-    // this needs no lock (unlike `edits`, which a worker reads).
-    std::unordered_set<int64_t> dirty_bricks;
+    // Bricks a brush has written that the collider does not reflect yet, each mapped to the
+    // edit revision that last dirtied it. Main-thread only: brushes are applied from gameplay
+    // and consumed in _setup_voxel_collision, both on the main thread, so this needs no lock
+    // (unlike `edits`, which a worker reads).
+    //
+    // EDIT-REV: a collider rebuild from a mesh stamped with revision R retires only the entries
+    // with revision <= R. It used to be a plain set cleared by ANY result, so a mesh snapshotted
+    // before a brush landed would wipe that brush's dirty bricks and the mesh that did contain
+    // the cut found nothing to rebuild incrementally.
+    std::unordered_map<int64_t, uint32_t> dirty_bricks;
+
+    // Edit revision last written to (or read from) disk. edits.revision() != this means the
+    // chunk has cuts that would be lost on unload.
+    uint32_t persisted_edit_revision = 0;
     
     // PROFESSIONAL NOTE: Heightmap cache (from parent class compatibility)
     PackedFloat32Array height_data_cache;
@@ -176,6 +185,17 @@ public:
     VividEditBounds carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
                               const Basis &p_basis = Basis());
     bool has_edits() const { return !edits.is_empty(); }
+    uint32_t get_edit_revision() const { return edits.revision(); }
+
+    // ===== EDIT PERSISTENCE (EDIT-PERSIST, main thread) =====
+    // True when the edit store changed since it was last saved or loaded.
+    bool has_unsaved_edits() const { return edits.revision() != persisted_edit_revision; }
+    // Writes the edits through terrain_manager->persistence if they changed since the last
+    // save/load. Called on EXIT_TREE (before cleanup clears the store), and by the manager
+    // before a seed switch or shutdown detaches the chunks. No-op without a manager.
+    void persist_edits();
+    // Loads this chunk's saved edits, if any. Called once, right after creation.
+    void restore_edits();
 
     // CROSS-CHUNK FLOOR. Lowers the depth this chunk's density slab must reach, WITHOUT
     // carving anything. The manager calls it on every chunk a brush is coupled to, which is a
@@ -220,10 +240,12 @@ public:
     int get_current_voxel_lod() const { return current_voxel_lod; }
     
     // PROFESSIONAL NOTE: Finalize mesh in main thread
+    // p_edit_revision: the stamp generate_voxel_mesh_data returned for this mesh.
     void finalize_voxel_mesh(const PackedVector3Array &vertices,
                             const PackedVector3Array &normals,
                             const PackedVector2Array &uvs,
-                            const PackedInt32Array &indices);
+                            const PackedInt32Array &indices,
+                            uint32_t p_edit_revision);
     
     // ===== P0.4: CPU-ONLY MESH GENERATION (worker thread safe) =====
     // PROFESSIONAL NOTE: This is the CPU-only version of generate_voxel_mesh_at_lod().
@@ -239,6 +261,7 @@ public:
     //   sharpness — Surface Nets feature snap, 0..1. Ignored by the Marching-Cubes path.
     //   out_vertices, out_normals, out_uvs, out_indices — output mesh data
     //   out_has_mesh — true if mesh was generated, false if empty
+    //   out_edit_revision — edits.revision() read BEFORE any edit was sampled (EDIT-REV)
     void generate_voxel_mesh_data(
         int target_lod,
         int render_mode,
@@ -248,7 +271,8 @@ public:
         PackedVector3Array &out_normals,
         PackedVector2Array &out_uvs,
         PackedInt32Array &out_indices,
-        bool &out_has_mesh
+        bool &out_has_mesh,
+        uint32_t &out_edit_revision
     );
     
     // PROFESSIONAL NOTE: Get world position from local coords
@@ -268,10 +292,14 @@ public:
     // PROFESSIONAL NOTE (pre-alpha-0.15): These are called via call_deferred
     // from finalize_voxel_mesh() which may run on a background thread.
     // get_children() and add_child() are NOT thread-safe — must be main thread.
-    void _setup_voxel_collision(Ref<ArrayMesh> p_mesh);
+    // p_edit_revision is int64 only because it crosses call_deferred as a Variant.
+    void _setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_t p_edit_revision);
 private:
-    // Converts a brush's world-voxel AABB into brick keys and records them as dirty.
+    // Converts a brush's world-voxel AABB into brick keys and records them as dirty at the
+    // store's current revision.
     void _mark_dirty_bricks(const VividEditBounds &p_bounds);
+    // Drops dirty entries that a collider built from a revision-p_revision mesh now covers.
+    void _retire_dirty_bricks(uint32_t p_revision);
     // Brick size in world units, derived from chunk_size — no magic number at the call sites.
     float _brick_world_size() const;
 public:

@@ -5,6 +5,7 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
+#include "../../core/vivid_log.h"
 
 using namespace godot;
 
@@ -40,7 +41,7 @@ void VividExtractionPoint::on_player_interact(Object *player) {
     if (!player) return;
     if (player->has_method("extract_run")) {
         emit_signal("extraction_used");
-        UtilityFunctions::print("[EXTRACT] Player used the extraction point.");
+        VIVID_LOG("[EXTRACT] Player used the extraction point.");
         player->call("extract_run");
     }
 }

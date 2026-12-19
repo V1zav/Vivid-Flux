@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace godot {
 
@@ -122,6 +123,25 @@ public:
 
     void clear();
 
+    // ===== REVISION (EDIT-REV) =====
+    // Bumped by every change to the stored state: a carve that wrote anything, a floor that
+    // actually moved, clear(), deserialize(). A mesh built from this store is stamped with the
+    // revision read at the START of meshing (see generate_voxel_mesh_data). Edits only ever
+    // deepen (min), so a mesh labelled with an older revision than it actually saw is merely
+    // re-done, never wrong; a mesh labelled newer than it saw is impossible by that ordering.
+    // Consumers: brick collision bookkeeping (which dirty bricks a mesh has covered) and
+    // persistence (whether the chunk has unsaved edits).
+    uint32_t revision() const;
+
+    // ===== PERSISTENCE (EDIT-PERSIST) =====
+    // Flat little-endian blob: magic 'VFE1', u32 version, f32 floor_y, u32 count, then count x
+    // (i64 packed key, f32 value). World-space keys make it valid for any later grid placement.
+    // Godot-free on purpose: compression and file I/O belong to the caller.
+    std::vector<uint8_t> serialize() const;
+    // Replaces the whole store. Rejects anything that is not a well-formed version-1 blob and
+    // leaves the store untouched in that case.
+    bool deserialize(const uint8_t *p_data, size_t p_size);
+
 private:
     // Packs a world voxel coordinate into one key. 21 bits per axis, signed, biased — covers
     // +/-1,048,576 world units per axis, far past any streamed range.
@@ -140,6 +160,7 @@ private:
     // the sampler asks for this on every remesh. Lowered both by this chunk's own carves and by
     // require_floor_y() for a neighbour's -- see the GRID FLOOR note above.
     float floor_y = 3.4028235e38f; // FLT_MAX
+    uint32_t revision_counter = 0;
     mutable std::mutex mutex;
 };
 

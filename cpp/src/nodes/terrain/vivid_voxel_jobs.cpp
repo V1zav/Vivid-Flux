@@ -216,31 +216,53 @@ void VividVoxelJobs::process_voxelization_queue() {
             continue;
         }
 
+        // Claim held. coords has left the queue, so drop the dedup flag now (see the header
+        // note on is_queued_for_voxelize: a brush during this worker must be able to requeue).
+        {
+            std::lock_guard<std::mutex> lock(dedup_mutex);
+            is_queued_for_voxelize.erase(coords);
+        }
+
+        PackedFloat32Array height_data;
+        {
+            std::lock_guard<std::mutex> lock(manager->chunk_data_mutex);
+            height_data = chunk->get_cached_heightmap();
+        }
+        const int full_res = manager->chunk_size + 1;
+        if (height_data.size() != full_res * full_res) {
+            // Heightmap not ready. Dropped, as before: the chunk is re-queued when its
+            // heightmap lands. P0-LIFE-2: no worker was spawned, so release the claim here.
+            chunk->worker_task_count.fetch_sub(1);
+            continue;
+        }
+
+        const int render_mode = (int)manager->_compute_render_mode_for_chunk(coords);
+
+        // WORKER-ID: resolve and configure the sparse layer HERE, on the main thread, while the
+        // claim guarantees no worker is touching it. The worker gets only its ObjectID.
+        VividSparseVoxelChunk *voxel_chunk = chunk->get_or_create_sparse_voxel_chunk();
+        voxel_chunk->set_chunk_coords(coords);
+        voxel_chunk->set_chunk_size(manager->chunk_size);
+        voxel_chunk->set_heightmap_data(height_data);
+        voxel_chunk->set_voxel_render_mode(render_mode);
+
         std::unique_ptr<VoxelizationTaskData, void(*)(VoxelizationTaskData*)> task_data(
             memnew(VoxelizationTaskData),
             [](VoxelizationTaskData* p) { memdelete(p); }
         );
         task_data->manager_id = manager->get_instance_id();
         task_data->chunk_id = chunk->get_instance_id();
+        task_data->voxel_chunk_id = voxel_chunk->get_instance_id();
         task_data->coords = coords;
-        task_data->render_mode = (int)manager->_compute_render_mode_for_chunk(coords);
-        task_data->chunk_size_val = manager->chunk_size;
+        task_data->render_mode = render_mode;
         // Mesh directly at the distance-appropriate LOD (no coarse->fine climb).
         task_data->target_lod = manager->_compute_target_voxel_lod(coords);
         task_data->mesh_algorithm = manager->voxel_mesh_algorithm;
         task_data->sharpness = manager->surface_nets_sharpness;
 
-        {
-            std::lock_guard<std::mutex> lock(manager->chunk_data_mutex);
-            task_data->height_data = chunk->get_cached_heightmap();
-        }
-
-        if (!chunk->sparse_voxel_chunk) {
-            chunk->get_or_create_sparse_voxel_chunk();
-        }
-
         VIVID_LOG_HOT("[VOX-DISPATCH] Chunk ", coords, " dist²=", candidates[idx].distance,
-            " height_size=", task_data->height_data.size());
+            " lod=", task_data->target_lod, " mode=", render_mode,
+            " edit_rev=", (int64_t)voxel_chunk->get_edit_revision());
 
         // Claim already taken (CAS 0->1 above). Released by process_voxelization_results,
         // or by any early-invalid path in _voxelize_chunk_task (fetch_sub back to 0).
@@ -323,33 +345,11 @@ void VividVoxelJobs::_voxelize_chunk_task(void *p_userdata) {
         return;
     }
 
-    PackedFloat32Array height_data = task_data->height_data;
-    int full_res = task_data->chunk_size_val + 1;
-
-    if (height_data.size() != full_res * full_res) {
-        {
-            std::lock_guard<std::mutex> lock(manager->jobs.dedup_mutex);
-            manager->jobs.is_queued_for_voxelize.erase(task_data->coords);
-        }
-        // P0-LIFE-2: Worker aborted before producing a result — no result will reach
-        // process_voxelization_results, so balance the dispatch counter here.
-        chunk->worker_task_count.fetch_sub(1);
-        memdelete(task_data);
-        return;
-    }
-
-    // PROFESSIONAL NOTE (Phase 1 UAF fix): Use ObjectID for sparse_voxel_chunk
-    // The sparse_voxel_chunk pointer can be invalidated by the main thread
-    // (e.g., queue_free() during LOD switch). We capture its instance ID and
-    // re-validate before each use.
-    // Note: manager->get_instance_id() returns uint64_t, ObjectDB::get_instance accepts it directly.
-    uint64_t voxel_chunk_id = chunk->sparse_voxel_chunk ? 
-        chunk->sparse_voxel_chunk->get_instance_id() : 0;
-    
+    // WORKER-ID: the sparse layer was resolved and configured on the main thread at dispatch;
+    // here it is only re-validated through ObjectDB. No VividTerrainChunk field is read.
     VividSparseVoxelChunk *voxel_chunk = Object::cast_to<VividSparseVoxelChunk>(
-        ObjectDB::get_instance(voxel_chunk_id)
+        ObjectDB::get_instance(task_data->voxel_chunk_id)
     );
-    
     if (!voxel_chunk) {
         // P0-LIFE-2: Sparse chunk vanished — no result will reach process_voxelization_results.
         // The owning chunk is alive (validated above), so balance the dispatch counter here.
@@ -358,24 +358,9 @@ void VividVoxelJobs::_voxelize_chunk_task(void *p_userdata) {
         return;
     }
 
-    // Set chunk parameters (these are thread-safe operations on POD data)
-    voxel_chunk->set_chunk_coords(task_data->coords);
-    voxel_chunk->set_chunk_size(task_data->chunk_size_val);
-    voxel_chunk->set_heightmap_data(height_data);
-    voxel_chunk->set_voxel_render_mode(task_data->render_mode);
-
-    // DEAD-WORK REMOVAL (2026-08-12): generate_sparse_voxels_from_heightmap() used to fill
-    // voxel_data with the whole base subsurface, but since the SURFACE AUTHORITY fix the mesh
-    // path only applies AIR carves from voxel_data — the base solids were meshed from the
-    // smooth density field, never from voxel_data. So that call was a full subsurface density
-    // evaluation whose result nothing read; the edge-voxel-sync it fed was itself callerless and
-    // was deleted 2026-09-06. Removed. voxel_data now holds only actual modifications
-    // (future digging via apply_modification).
-
-    // Prepare result struct
     VoxelizationResult result;
     result.chunk_id = task_data->chunk_id;
-    result.voxel_chunk_id = voxel_chunk_id; // Use captured ObjectID
+    result.voxel_chunk_id = task_data->voxel_chunk_id;
     result.render_mode = task_data->render_mode;
     result.has_mesh = false;
 
@@ -389,24 +374,17 @@ void VividVoxelJobs::_voxelize_chunk_task(void *p_userdata) {
         result.normals,
         result.uvs,
         result.indices,
-        result.has_mesh
+        result.has_mesh,
+        result.edit_revision
     );
 
-    // Push result to queue for main thread processing
+    // Push result to queue for main thread processing. The dedup flag was already cleared at
+    // dispatch, and the queue no longer holds these coords unless a producer re-added them on
+    // purpose — so nothing is erased here (it used to erase both, which would now delete a
+    // brush's legitimate re-queue).
     {
         std::lock_guard<std::mutex> lock(manager->jobs.voxelization_result_queue_mutex);
         manager->jobs.voxelization_result_queue.push_back(result);
-    }
-
-    // Cleanup dedup tracking
-    {
-        std::lock_guard<std::mutex> lock(manager->jobs.voxelization_queue_mutex);
-        manager->jobs.voxelization_queue.erase(task_data->coords);
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(manager->jobs.dedup_mutex);
-        manager->jobs.is_queued_for_voxelize.erase(task_data->coords);
     }
 
     memdelete(task_data);
@@ -457,7 +435,8 @@ void VividVoxelJobs::process_voxelization_results() {
                 result.vertices,
                 result.normals,
                 result.uvs,
-                result.indices
+                result.indices,
+                result.edit_revision
             );
             VIVID_LOG_HOT("[VOX-MESH] Applied voxel mesh for chunk ", chunk->get_chunk_coords(),
                 " verts=", result.vertices.size(), " indices=", result.indices.size(),
@@ -472,7 +451,8 @@ void VividVoxelJobs::process_voxelization_results() {
                 PackedVector3Array(),
                 PackedVector3Array(),
                 PackedVector2Array(),
-                PackedInt32Array()
+                PackedInt32Array(),
+                result.edit_revision
             );
             VIVID_LOG_HOT("[VOX-MESH] NO MESH generated for chunk ", chunk->get_chunk_coords());
         }
@@ -632,12 +612,13 @@ void VividVoxelJobs::_lod_upgrade_task(void *p_userdata) {
     PackedVector2Array uvs;
     PackedInt32Array indices;
     bool has_mesh = false;
+    uint32_t edit_revision = 0;
 
     voxel_chunk->generate_voxel_mesh_data(
         task_data->target_lod, task_data->render_mode,
         task_data->mesh_algorithm, task_data->sharpness,
         vertices, normals, uvs, indices,
-        has_mesh
+        has_mesh, edit_revision
     );
 
     // ===== PUSH RESULT TO MAIN THREAD =====
@@ -651,6 +632,7 @@ void VividVoxelJobs::_lod_upgrade_task(void *p_userdata) {
     result.uvs = uvs;
     result.indices = indices;
     result.has_mesh = has_mesh;
+    result.edit_revision = edit_revision;
 
     {
         std::lock_guard<std::mutex> lock(manager->jobs.lod_upgrade_result_queue_mutex);
@@ -699,10 +681,12 @@ void VividVoxelJobs::process_lod_upgrade_results() {
         // (handled centrally by finalize_voxel_mesh). We do NOT build a duplicate heightmap
         // mesh on the sparse layer here — that produced two overlapping surfaces (z-fighting).
         if (result.has_mesh) {
-            voxel_chunk->finalize_voxel_mesh(result.vertices, result.normals, result.uvs, result.indices);
+            voxel_chunk->finalize_voxel_mesh(result.vertices, result.normals, result.uvs, result.indices,
+                                             result.edit_revision);
         } else {
             voxel_chunk->finalize_voxel_mesh(
-                PackedVector3Array(), PackedVector3Array(), PackedVector2Array(), PackedInt32Array());
+                PackedVector3Array(), PackedVector3Array(), PackedVector2Array(), PackedInt32Array(),
+                result.edit_revision);
         }
 
         finalized++;

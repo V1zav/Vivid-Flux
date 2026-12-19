@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 using namespace godot;
 
@@ -90,6 +91,7 @@ VividEditBounds VividVoxelEdits::carve_sphere(const Vector3 &p_center, float p_r
             }
         }
     }
+    revision_counter++;
     return b;
 }
 
@@ -133,6 +135,7 @@ VividEditBounds VividVoxelEdits::carve_box(const Vector3 &p_center, const Vector
             }
         }
     }
+    revision_counter++;
     return b;
 }
 
@@ -150,6 +153,72 @@ void VividVoxelEdits::clear() {
     std::lock_guard<std::mutex> lock(mutex);
     overrides.clear();
     floor_y = 3.4028235e38f;
+    revision_counter++;
+}
+
+uint32_t VividVoxelEdits::revision() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return revision_counter;
+}
+
+namespace {
+constexpr uint32_t EDITS_MAGIC = 0x31454656u; // "VFE1" little-endian
+constexpr uint32_t EDITS_VERSION = 1;
+constexpr size_t EDITS_HEADER = 4 + 4 + 4 + 4;
+constexpr size_t EDITS_RECORD = 8 + 4;
+
+template <typename T>
+inline void put(uint8_t *&p, T v) {
+    std::memcpy(p, &v, sizeof(T));
+    p += sizeof(T);
+}
+template <typename T>
+inline T get(const uint8_t *&p) {
+    T v;
+    std::memcpy(&v, p, sizeof(T));
+    p += sizeof(T);
+    return v;
+}
+} // namespace
+
+std::vector<uint8_t> VividVoxelEdits::serialize() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<uint8_t> out(EDITS_HEADER + overrides.size() * EDITS_RECORD);
+    uint8_t *p = out.data();
+    put<uint32_t>(p, EDITS_MAGIC);
+    put<uint32_t>(p, EDITS_VERSION);
+    put<float>(p, floor_y);
+    put<uint32_t>(p, (uint32_t)overrides.size());
+    for (const auto &kv : overrides) {
+        put<int64_t>(p, kv.first);
+        put<float>(p, kv.second);
+    }
+    return out;
+}
+
+bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size) {
+    if (!p_data || p_size < EDITS_HEADER) return false;
+    const uint8_t *p = p_data;
+    if (get<uint32_t>(p) != EDITS_MAGIC) return false;
+    if (get<uint32_t>(p) != EDITS_VERSION) return false;
+    const float floor = get<float>(p);
+    const uint32_t count = get<uint32_t>(p);
+    if (p_size != EDITS_HEADER + (size_t)count * EDITS_RECORD) return false;
+
+    std::unordered_map<int64_t, float> loaded;
+    loaded.reserve(count);
+    for (uint32_t i = 0; i < count; i++) {
+        const int64_t key = get<int64_t>(p);
+        const float v = get<float>(p);
+        if (!std::isfinite(v)) return false;
+        loaded[key] = v;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+    overrides.swap(loaded);
+    floor_y = floor;
+    revision_counter++;
+    return true;
 }
 
 float VividVoxelEdits::required_floor_y() const {
@@ -163,7 +232,10 @@ float VividVoxelEdits::required_floor_y() const {
 // slab than its own relief asks for.
 void VividVoxelEdits::require_floor_y(float p_world_y) {
     std::lock_guard<std::mutex> lock(mutex);
-    if (p_world_y < floor_y) floor_y = p_world_y;
+    if (p_world_y < floor_y) {
+        floor_y = p_world_y;
+        revision_counter++;
+    }
 }
 
 void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_y,

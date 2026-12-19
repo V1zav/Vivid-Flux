@@ -1053,82 +1053,6 @@ PackedByteArray VividWorldSaveSystem::load_voxel_deltas(int64_t seed, const Vect
 }
 
 // ========================================================================
-// PROFESSIONAL NOTE: MIGRATION — конвертация старых heightmap в воксельные дельты
-// ========================================================================
-
-int VividWorldSaveSystem::migrate_old_heightmaps_to_voxel_deltas(int64_t seed, const Ref<VividBiomeData> &biome) {
-    VIVID_LOG("[MIGRATE] Starting migration of old heightmaps to voxel deltas for seed: ", seed);
-    
-    if (!biome.is_valid()) {
-        VIVID_ERR("[MIGRATE] biome is INVALID — cannot migrate");
-        return 0;
-    }
-    
-    String chunks_dir = get_chunks_dir(seed);
-    if (!DirAccess::dir_exists_absolute(chunks_dir)) {
-        VIVID_LOG("[MIGRATE] No chunks directory found — nothing to migrate");
-        return 0;
-    }
-    
-    Ref<DirAccess> dir = DirAccess::open(chunks_dir);
-    if (dir.is_null()) {
-        VIVID_ERR("[MIGRATE] FAILED to open chunks dir: ", chunks_dir);
-        return 0;
-    }
-    
-    int migrated = 0;
-    dir->list_dir_begin();
-    String file_name = dir->get_next();
-    
-    while (!file_name.is_empty()) {
-        if (!dir->current_is_dir() && file_name.ends_with(".bin")) {
-            // Парсим координаты из имени файла
-                String coords_str = file_name.replace("chunk_", String("")).replace(".bin", String(""));
-            int underscore = coords_str.find("_");
-            if (underscore > 0) {
-                int cx = coords_str.substr(0, underscore).to_int();
-                int cz = coords_str.substr(underscore + 1).to_int();
-                Vector2i coords(cx, cz);
-                
-                // Загружаем heightmap
-                PackedFloat32Array height_data;
-                if (load_chunk(seed, coords, height_data)) {
-                    // Конвертируем в воксельные дельты (упрощённая миграция)
-                    // Создаём модификацию "carve_to_surface" для каждого блока выше поверхности
-                    Dictionary migration_delta;
-                    migration_delta["type"] = "migration";
-                    migration_delta["coords_x"] = cx;
-                    migration_delta["coords_z"] = cz;
-                    migration_delta["heightmap_size"] = height_data.size();
-                    
-                    String json = JSON::stringify(migration_delta);
-                    PackedByteArray compressed = json.to_utf8_buffer();
-                    
-                    if (save_voxel_deltas(seed, coords, compressed)) {
-                        migrated++;
-                        VIVID_LOG("[MIGRATE] Migrated chunk (", cx, ",", cz, ")");
-                    }
-                }
-            }
-        }
-        file_name = dir->get_next();
-    }
-    
-    dir->list_dir_end();
-    
-    // Создаём маркер миграции
-    String marker_path = get_world_dir(seed) + String(".migration_complete");
-    Ref<FileAccess> marker = FileAccess::open(marker_path, FileAccess::WRITE);
-    if (marker.is_valid()) {
-        marker->store_string("Migration completed: " + get_timestamp());
-        marker->close();
-    }
-    
-    VIVID_LOG("[MIGRATE] Migration complete! Migrated ", migrated, " chunks");
-    return migrated;
-}
-
-// ========================================================================
 // PROFESSIONAL NOTE: Bindings для GDScript
 // ========================================================================
 
@@ -1147,5 +1071,4 @@ void VividWorldSaveSystem::_bind_methods() {
     // PROFESSIONAL NOTE: Voxel save/load bindings
     ClassDB::bind_method(D_METHOD("save_voxel_deltas", "seed", "coords", "compressed_deltas"), &VividWorldSaveSystem::save_voxel_deltas);
     ClassDB::bind_method(D_METHOD("load_voxel_deltas", "seed", "coords"), &VividWorldSaveSystem::load_voxel_deltas);
-    ClassDB::bind_method(D_METHOD("migrate_old_heightmaps_to_voxel_deltas", "seed", "biome"), &VividWorldSaveSystem::migrate_old_heightmaps_to_voxel_deltas);
 }

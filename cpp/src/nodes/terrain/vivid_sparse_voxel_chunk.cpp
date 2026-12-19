@@ -74,6 +74,9 @@ void VividSparseVoxelChunk::_notification(int p_what) {
                 terrain_manager->wait_for_workers();
             }
         }
+        // EDIT-PERSIST: before cleanup_voxel_data() clears the store. This node exits the tree
+        // BEFORE its parent chunk (Godot notifies children first), so the owner cannot do it.
+        persist_edits();
         cleanup_voxel_data();
     }
 }
@@ -88,6 +91,9 @@ void VividSparseVoxelChunk::cleanup_voxel_data() {
     is_generating.store(false);
 
     edits.clear();
+    // A cleared store is not "unsaved": it must never be persisted over the chunk's real file.
+    // (Persisting is the owner's job and happens BEFORE this, in VividTerrainChunk.)
+    persisted_edit_revision = edits.revision();
 
     // Chunks come from a pool, so a recycled node must not carry the previous life's collider
     // handles. The nodes themselves are owned by the scene tree; only the cached pointers are
@@ -176,6 +182,9 @@ void VividSparseVoxelChunk::_mark_dirty_bricks(const VividEditBounds &p_bounds) 
     if (!p_bounds.valid) return;
     const float bw = _brick_world_size();
     if (bw <= 0.0f) return;
+    // Called right after the carve, on the main thread (the only writer), so this is the
+    // revision that carve produced.
+    const uint32_t revision = edits.revision();
 
     const int64_t lo_x = (int64_t)std::floor((p_bounds.min_voxel.x - world_offset.x) / bw);
     const int64_t hi_x = (int64_t)std::floor((p_bounds.max_voxel.x - world_offset.x) / bw);
@@ -190,9 +199,41 @@ void VividSparseVoxelChunk::_mark_dirty_bricks(const VividEditBounds &p_bounds) 
     for (int64_t bz = lo_z - 1; bz <= hi_z + 1; bz++) {
         for (int64_t by = lo_y - 1; by <= hi_y + 1; by++) {
             for (int64_t bx = lo_x - 1; bx <= hi_x + 1; bx++) {
-                dirty_bricks.insert(brick_key(bx, by, bz));
+                dirty_bricks[brick_key(bx, by, bz)] = revision;
             }
         }
+    }
+}
+
+void VividSparseVoxelChunk::_retire_dirty_bricks(uint32_t p_revision) {
+    for (auto it = dirty_bricks.begin(); it != dirty_bricks.end();) {
+        // Wrap-safe "entry <= mesh": the counter is uint32 and only ever moves forward.
+        if ((int32_t)(it->second - p_revision) <= 0) {
+            it = dirty_bricks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void VividSparseVoxelChunk::persist_edits() {
+    if (!terrain_manager || !has_unsaved_edits()) return;
+    const uint32_t revision = edits.revision();
+    if (terrain_manager->persistence.save_voxel_edits(terrain_manager->seed, chunk_coords,
+                                                      edits.serialize())) {
+        persisted_edit_revision = revision;
+    }
+}
+
+void VividSparseVoxelChunk::restore_edits() {
+    if (!terrain_manager) return;
+    std::vector<uint8_t> raw;
+    if (!terrain_manager->persistence.load_voxel_edits(terrain_manager->seed, chunk_coords, raw)) return;
+    if (edits.deserialize(raw.data(), raw.size())) {
+        persisted_edit_revision = edits.revision();
+        VIVID_LOG("[EDIT-PERSIST] restored chunk ", chunk_coords, " edits=", edits.edit_count());
+    } else {
+        VIVID_ERR("[EDIT-PERSIST] chunk ", chunk_coords, ": saved edit file is not a valid edit store; ignored");
     }
 }
 
@@ -348,9 +389,13 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     PackedVector3Array &out_normals,
     PackedVector2Array &out_uvs,
     PackedInt32Array &out_indices,
-    bool &out_has_mesh
+    bool &out_has_mesh,
+    uint32_t &out_edit_revision
 ) {
     out_has_mesh = false;
+    // EDIT-REV: read before anything below samples the edit store (floor or overrides). A brush
+    // landing mid-mesh then makes this stamp older than the store, never newer.
+    out_edit_revision = edits.revision();
     out_vertices.clear();
     out_normals.clear();
     out_uvs.clear();
@@ -554,7 +599,8 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
 void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertices,
                                                  const PackedVector3Array &normals,
                                                  const PackedVector2Array &uvs,
-                                                 const PackedInt32Array &indices) {
+                                                 const PackedInt32Array &indices,
+                                                 uint32_t p_edit_revision) {
     if (vertices.size() == 0 || !mesh_instance) {
         if (mesh_instance && mesh_instance->is_inside_tree()) {
             mesh_instance->call_deferred("set_mesh", Ref<ArrayMesh>());
@@ -600,7 +646,7 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
     if (vertices.size() > 0) {
         if (voxel_render_mode == (int)FULL_VOXEL) {
             Ref<ArrayMesh> collision_mesh = mesh;
-            call_deferred("_setup_voxel_collision", collision_mesh);
+            call_deferred("_setup_voxel_collision", collision_mesh, (int64_t)p_edit_revision);
         } else {
             // DEPTH_AWARE / HEIGHTMAP_ONLY: no voxel collision needed
             call_deferred("_cleanup_voxel_collision");
@@ -620,8 +666,9 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
 // Voxel collision is created for FULL_VOXEL chunks (closest to player) regardless of the
 // heightmap collision flag. The generate_heightmap_collisions flag only controls heightmap
 // collisions (StaticBody3D on VividTerrainChunk), NOT voxel collisions.
-void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh) {
+void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_t p_edit_revision) {
     if (!p_mesh.is_valid() || !is_inside_tree()) return;
+    const uint32_t mesh_revision = (uint32_t)p_edit_revision;
 
     // Only FULL_VOXEL chunks carry voxel collision; the rest have no collider to update.
     if (voxel_render_mode != (int)FULL_VOXEL) {
@@ -691,7 +738,11 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh) {
         // that never leaves the tree, so there is no frame in which this chunk has no collider.
         // This is a strictly stronger guarantee than the old build-new-then-free-old dance,
         // which briefly had two bodies and relied on ordering.
-        for (const int64_t key : dirty_bricks) {
+        // Every dirty brick is rebuilt, including ones dirtied AFTER this mesh was snapshotted:
+        // their geometry here is merely unchanged, so rebuilding is harmless, and their entries
+        // survive _retire_dirty_bricks for the mesh that does contain the cut.
+        for (const auto &dirty : dirty_bricks) {
+            const int64_t key = dirty.first;
             auto bucket = buckets.find(key);
             auto existing = brick_shapes.find(key);
 
@@ -719,7 +770,7 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh) {
                 brick_shapes[key] = cs;
             }
         }
-        dirty_bricks.clear();
+        _retire_dirty_bricks(mesh_revision);
     } else {
         // FULL rebuild. Build the populated body first, attach it, and only then retire the old
         // one — the chunk is never without a collider at any point in the frame.
@@ -756,7 +807,7 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh) {
 
         collision_body = body;
         brick_shapes.swap(fresh);
-        dirty_bricks.clear();
+        _retire_dirty_bricks(mesh_revision);
     }
 
     const uint64_t bvh_usec = Time::get_singleton()->get_ticks_usec() - bvh_t0;
@@ -849,6 +900,6 @@ void VividSparseVoxelChunk::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_material_override", "material"), &VividSparseVoxelChunk::set_material_override);
     
     // PROFESSIONAL NOTE (pre-alpha-0.15): Deferred collision methods (main-thread only)
-    ClassDB::bind_method(D_METHOD("_setup_voxel_collision", "mesh"), &VividSparseVoxelChunk::_setup_voxel_collision);
+    ClassDB::bind_method(D_METHOD("_setup_voxel_collision", "mesh", "edit_revision"), &VividSparseVoxelChunk::_setup_voxel_collision);
     ClassDB::bind_method(D_METHOD("_cleanup_voxel_collision"), &VividSparseVoxelChunk::_cleanup_voxel_collision);
 }

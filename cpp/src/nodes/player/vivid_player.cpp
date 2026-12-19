@@ -19,6 +19,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <cmath>
+#include "../../core/vivid_log.h"
 
 using namespace godot;
 
@@ -326,13 +327,13 @@ bool VividPlayer::_aim_terrain_point(Vector3 &r_point) const {
 void VividPlayer::_debug_deform(bool p_box) {
     _ensure_terrain_manager();
     if (!terrain_manager) {
-        UtilityFunctions::print("[DEFORM] no VividTerrainManager in scene");
+        VIVID_LOG("[DEFORM] no VividTerrainManager in scene");
         return;
     }
 
     Vector3 point;
     if (!_aim_terrain_point(point)) {
-        UtilityFunctions::print("[DEFORM] no aim point (no collider hit and no biome data)");
+        VIVID_LOG("[DEFORM] no aim point (no collider hit and no biome data)");
         return;
     }
 
@@ -343,10 +344,10 @@ void VividPlayer::_debug_deform(bool p_box) {
         // face, which is the whole point of the test.
         Basis basis = camera ? camera->get_global_transform().basis : get_global_transform().basis;
         terrain_manager->deform_box(point, DEBUG_SLAB_HALF_EXTENTS, basis);
-        UtilityFunctions::print("[DEFORM] slab cut at ", point);
+        VIVID_LOG("[DEFORM] slab cut at ", point);
     } else {
         terrain_manager->deform_sphere(point, DEBUG_SPHERE_RADIUS);
-        UtilityFunctions::print("[DEFORM] sphere carve r=", DEBUG_SPHERE_RADIUS, " at ", point);
+        VIVID_LOG("[DEFORM] sphere carve r=", DEBUG_SPHERE_RADIUS, " at ", point);
     }
 }
 
@@ -558,14 +559,14 @@ void VividPlayer::take_damage(float amount, Object *source) {
     if (amount <= 0.0f) return;
     hp -= amount;
     emit_signal("player_damaged", amount, hp);
-    UtilityFunctions::print("[PLAYER] Took ", amount, " dmg → HP ", hp);
+    VIVID_LOG("[PLAYER] Took ", amount, " dmg → HP ", hp);
     if (hp <= 0.0f) _die();
 }
 
 void VividPlayer::_die() {
     // Death == failed run: run loot is lost (meta untouched). For testing we reset HP and pop to a
     // safe spot so the loop keeps going; a real death flow lands with the Hub.
-    UtilityFunctions::print("[PLAYER] Died — failing run.");
+    VIVID_LOG("[PLAYER] Died — failing run.");
     emit_signal("player_died");
     abort_run();
     hp = max_hp;
@@ -631,10 +632,10 @@ void VividPlayer::cast_magic() {
         overload = overload_max;
         overheat_timer = overheat_lockout;
         emit_signal("overheated");
-        UtilityFunctions::print("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
+        VIVID_LOG("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
     }
     emit_signal("magic_beam", from, beam_end, cast_element);
-    UtilityFunctions::print("[MAGIC] Refraction beam — ", hits, " hit(s). Overload ",
+    VIVID_LOG("[MAGIC] Refraction beam — ", hits, " hit(s). Overload ",
         (int)overload, "/", (int)overload_max);
 }
 
@@ -696,9 +697,9 @@ void VividPlayer::cast_wall() {
         overload = overload_max;
         overheat_timer = overheat_lockout;
         emit_signal("overheated");
-        UtilityFunctions::print("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
+        VIVID_LOG("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
     }
-    UtilityFunctions::print("[MAGIC] Conjured wall. Overload ", (int)overload, "/", (int)overload_max);
+    VIVID_LOG("[MAGIC] Conjured wall. Overload ", (int)overload, "/", (int)overload_max);
 }
 
 // ========================================================================
@@ -709,20 +710,20 @@ void VividPlayer::cast_wall() {
 void VividPlayer::pickup_run_item(const String &item_id) {
     run_loot.push_back(item_id);
     emit_signal("run_item_picked", item_id);
-    UtilityFunctions::print("[RUN] Picked up '", item_id, "' — carrying ", run_loot.size());
+    VIVID_LOG("[RUN] Picked up '", item_id, "' — carrying ", run_loot.size());
 }
 
 void VividPlayer::extract_run() {
     // Commit: hand the run loot off (a future Hub connects to run_extracted to bank it into meta),
     // then clear the run carry. Stub: we just announce + clear; meta storage lands with the Hub.
-    UtilityFunctions::print("[RUN] Extracted — ", run_loot.size(), " item(s) secured.");
+    VIVID_LOG("[RUN] Extracted — ", run_loot.size(), " item(s) secured.");
     emit_signal("run_extracted", run_loot);
     run_loot.clear();
 }
 
 void VividPlayer::abort_run() {
     // Fail / no-extract: run loot is LOST. Meta (runes/progress) is untouched.
-    UtilityFunctions::print("[RUN] Failed — ", run_loot.size(), " item(s) lost.");
+    VIVID_LOG("[RUN] Failed — ", run_loot.size(), " item(s) lost.");
     emit_signal("run_failed", run_loot);
     run_loot.clear();
 }
@@ -775,12 +776,12 @@ void VividPlayer::spawn_at_safe_height(const Ref<VividBiomeData> &biome_data) {
 
 void VividPlayer::save_player_data(VividTerrainManager *terrain_manager) const {
     if (!save_system) {
-        UtilityFunctions::print("[PLAYER] Save system is null, cannot save player data");
+        VIVID_LOG("[PLAYER] Save system is null, cannot save player data");
         return;
     }
     
     if (!terrain_manager) {
-        UtilityFunctions::print("[PLAYER] TerrainManager is null, cannot save player data");
+        VIVID_LOG("[PLAYER] TerrainManager is null, cannot save player data");
         return;
     }
     
@@ -790,7 +791,7 @@ void VividPlayer::save_player_data(VividTerrainManager *terrain_manager) const {
     int64_t seed = static_cast<int64_t>(terrain_manager->get_seed());
     Vector3 pos = get_global_position();
     save_system->save_player_data(seed, pos, current_spectrum);
-    UtilityFunctions::print("[PLAYER] Data saved: pos=", pos, " spectrum=", current_spectrum, " seed=", seed);
+    VIVID_LOG("[PLAYER] Data saved: pos=", pos, " spectrum=", current_spectrum, " seed=", seed);
 }
 
 // ========================================================================
@@ -800,12 +801,12 @@ void VividPlayer::save_player_data(VividTerrainManager *terrain_manager) const {
 
 void VividPlayer::load_player_data(VividTerrainManager *terrain_manager) {
     if (!save_system) {
-        UtilityFunctions::print("[PLAYER] Save system is null, cannot load player data");
+        VIVID_LOG("[PLAYER] Save system is null, cannot load player data");
         return;
     }
     
     if (!terrain_manager) {
-        UtilityFunctions::print("[PLAYER] TerrainManager is null, cannot load player data");
+        VIVID_LOG("[PLAYER] TerrainManager is null, cannot load player data");
         return;
     }
     
@@ -819,9 +820,9 @@ void VividPlayer::load_player_data(VividTerrainManager *terrain_manager) {
     if (save_system->load_player_data(seed, pos, spectrum)) {
         set_global_position(pos);
         current_spectrum = spectrum;
-        UtilityFunctions::print("[PLAYER] Data loaded: pos=", pos, " spectrum=", spectrum, " seed=", seed);
+        VIVID_LOG("[PLAYER] Data loaded: pos=", pos, " spectrum=", spectrum, " seed=", seed);
     } else {
-        UtilityFunctions::print("[PLAYER] No saved data found, using defaults");
+        VIVID_LOG("[PLAYER] No saved data found, using defaults");
     }
 }
 

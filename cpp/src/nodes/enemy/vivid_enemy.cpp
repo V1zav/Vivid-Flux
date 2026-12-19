@@ -10,6 +10,7 @@
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <cmath>
+#include "../../core/vivid_log.h"
 
 using namespace godot;
 
@@ -154,7 +155,7 @@ void VividEnemy::_physics_process(double delta) {
         case E_IDLE:
             if (_planar_dist_to_player() <= attack_range) {
                 state = E_TELEGRAPH; state_timer = telegraph_time;
-                UtilityFunctions::print("[ENEMY] Telegraph — winding up.");
+                VIVID_LOG("[ENEMY] Telegraph — winding up.");
             }
             break;
         case E_TELEGRAPH:
@@ -167,7 +168,7 @@ void VividEnemy::_physics_process(double delta) {
                 if (!invuln && _planar_dist_to_player() <= attack_range * 1.25f && player->has_method("take_damage")) {
                     player->call("take_damage", attack_damage, this);
                 } else {
-                    UtilityFunctions::print("[ENEMY] Attack whiffed (dodged / out of range).");
+                    VIVID_LOG("[ENEMY] Attack whiffed (dodged / out of range).");
                 }
             }
             if (state_timer <= 0.0f) { state = E_COOLDOWN; state_timer = cooldown_time; }
@@ -184,10 +185,10 @@ void VividEnemy::take_damage(float amount, Object *source) {
     if (amount <= 0.0f) return;
     hp -= amount;
     emit_signal("damaged", amount, hp);
-    UtilityFunctions::print("[ENEMY] Took ", amount, " dmg → HP ", hp);
+    VIVID_LOG("[ENEMY] Took ", amount, " dmg → HP ", hp);
     if (hp <= 0.0f) {
         emit_signal("died");
-        UtilityFunctions::print("[ENEMY] Died.");
+        VIVID_LOG("[ENEMY] Died.");
         queue_free();
     }
 }

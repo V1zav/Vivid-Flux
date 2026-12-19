@@ -434,9 +434,11 @@ Fix: memoize the resolved position per process frame inside `get_player_position
 
 Порядок; по одному пункту, каждый — отдельный проверяемый шаг. Детали и места в коде — `TECH_STATUS.md` §5.
 
-1. **EDIT-REV** — счётчик ревизий правок в `VividSparseVoxelChunk`; задача воркера фиксирует ревизию, результат несёт её; устаревший результат → forced-requeue; брик-коллизия пересобирается частично только если результат = ремеш этих правок. Закрывает потерю ударов и рассинхрон коллизии (TECH_STATUS §5 п.1–2). Claim-gate не меняется. Проверка: серия ударов по одному чанку и удар во время смены LOD.
-2. **WORKER-ID** — voxelize-путь берёт ID sparse-чанка при отправке, как lod-путь (п.4).
-3. **EDIT-PERSIST** — правки переживают выгрузку чанка и перезапуск: сериализация `VividVoxelEdits` в существующие `save_voxel_deltas` / `load_voxel_deltas` (не новый путь сохранения) (п.3).
+0. ✅ **LOG-FILE** (2026-12-19) — все `VIVID_*` макросы пишут в `game/logs/vividflux.log` фоновым потоком; в консоль Godot — только `VIVID_ERR`. Сырые `UtilityFunctions::print` в C++ убраны.
+1. ✅ **EDIT-REV** (2026-12-19) — ревизия живёт в `VividVoxelEdits` (растёт при любом изменении); мешер читает её *до* сэмплинга и отдаёт в результат; `dirty_bricks` = карта брик → ревизия, пересборка коллизии снимает только записи ≤ ревизии меша. Потеря ударов закрыта иначе, чем планировалось: флаг дедупа снимается при **отправке**, поэтому удар во время воркера ставит чанк в очередь заново (claim-gate держит его в `busy_requeue`) — forced-requeue по ревизии не понадобился. Claim-gate не менялся.
+2. ✅ **WORKER-ID** (2026-12-19) — sparse-слой создаётся, настраивается (coords/size/heights/mode) и его `ObjectID` фиксируется на главном потоке при отправке; воркер узел чанка не читает. Попутно: sparse-слою теперь проставляется `terrain_manager` (раньше null → защита EXIT_TREE `wait_for_workers` была мёртвой).
+3. ✅ **EDIT-PERSIST** (2026-12-19) — `VividVoxelEdits::serialize/deserialize` (блоб `VFE1`), zstd в `VividTerrainPersistence::save/load_voxel_edits` → существующие `save_voxel_deltas` / `load_voxel_deltas`. Сохранение: EXIT_TREE sparse-слоя, перед сменой seed, в `begin_shutdown`; только при изменившейся ревизии. Загрузка: при создании sparse-слоя. Мёртвая миграция (писала JSON в те же `.delta`) и `voxel_migration.gd` удалены.
+   Проверка (headless, `game/tests/edit_persist_smoke.gd`): carve → 4 чанка сохранены, verify → 4 восстановлены, игрок стоит в кратере; teleport ±300 ×10 с ударом перед каждым прыжком → 50 ударов, 60 сохранений, 52 восстановления, 0 `[E]`, чистый выход.
 4. **PERF-HUD** — тайминги кадра по частям; бюджеты `MAX_*_PER_FRAME` → в мс.
 5. **TESTS** — doctest для мешеров и `VividVoxelEdits` (численные модели из ADR_TERRAFORM §1, §5).
 6. Далее — план производительности TECH_STATUS §4 (воксели только где нужно → occluder'ы/тени/visibility_range → GPU-срез → брики меша).

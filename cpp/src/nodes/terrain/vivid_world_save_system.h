@@ -166,9 +166,8 @@ public:
     
     // ===== VOXEL SAVE/LOAD (binary + compression) =====
     
-    // PROFESSIONAL NOTE: Сохраняет воксельные дельты (модификации) в сжатом PackedByteArray
-    // Формат: voxel_deltas/{seed}/chunk_{x}_{z}.delta (compressed)
-    // Содержит: массив VividVoxelModification (position, radius, operation)
+    // Правки игрока (EDIT-PERSIST): world_dir/voxel_deltas/chunk_{x}_{z}.delta.
+    // Байты непрозрачны для save system: формат и сжатие — VividTerrainPersistence::save_voxel_edits.
     bool save_voxel_deltas(int64_t seed, const Vector2i &coords, const PackedByteArray &compressed_deltas);
     
     // PROFESSIONAL NOTE: Загружает воксельные дельты для чанка
@@ -180,11 +179,6 @@ public:
     
     // FIX #17: Публичный сеттер для обновления seed текущего мира (вызывается из VividTerrainManager)
     void set_current_world_seed(int64_t p_seed) { current_world_seed = p_seed; }
-    
-    // PROFESSIONAL NOTE: Миграция старых heightmap-чанков в воксельные дельты
-    // Конвертирует heightmap данные в модификации (carve_to_height) для совместимости
-    int migrate_old_heightmaps_to_voxel_deltas(int64_t seed, const Ref<VividBiomeData> &biome);
-    
 };
 
 }
