@@ -1,9 +1,11 @@
 # Terrain Repair Plan — Sequential Work Queue
 
+> **Актуальная очередь — §12 (2026-12-19).** Разделы ниже — история раундов 4–5 и day logs. Сводка состояния — `TECH_STATUS.md`.
+
 **Дата:** 2026-08-20 (audit round 5)
 **Статус:** Рабочий документ. Код НЕ изменён в этом проходе.
 **Предыдущие раунды:** P0-round1 (thread safety), P0-round2 (collision hardening), P0-round3 (Y-space unification), Seam Fix (edge-synced heights), round-4 P0-Y/STRIDE/LIFE/COL (all ☑ done 2026-08-10).
-**Текущий аудит:** round-5 — co-dev review живого репо (`cpp/src`), не устаревшего дампа. Диагноз: главные проблемы terrain core — **не «мало классов»**, а (1) гонка voxelize ∥ lod-upgrade на одном `VividSparseVoxelChunk` (`worker_task_count` = lifetime, не exclusive access), (2) мёртвый sync voxel pipeline + часть dead API chunk/save, (3) ложное расщепление streamer/generator (мешки функций над `manager->*`, не владение). Порядок: **DEAD-PIPE → RACE-EXCL** (см. `docs/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`).
+**Текущий аудит:** round-5 — co-dev review живого репо (`cpp/src`), не устаревшего дампа. Диагноз: главные проблемы terrain core — **не «мало классов»**, а (1) гонка voxelize ∥ lod-upgrade на одном `VividSparseVoxelChunk` (`worker_task_count` = lifetime, не exclusive access), (2) мёртвый sync voxel pipeline + часть dead API chunk/save, (3) ложное расщепление streamer/generator (мешки функций над `manager->*`, не владение). Порядок: **DEAD-PIPE → RACE-EXCL** (см. `docs/tech/adr/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`).
 
 ---
 
@@ -379,10 +381,10 @@ All items below are **not for near-term coding sessions**. For long-term plannin
 
 ## 9. Cross-Reference
 
-- **`docs/BASELINE_BEHAVIOR.md`** — current behavior, known broken, architecture rules (contracts).
-- **`docs/VIVID_FLUX_CURRENT_VISION.md`** — product intent, terrain canon, non-goals.
-- **`docs/organization/CODE_AUDIT_2026-08-05.md`** — detailed data race analysis.
-- **`docs/ADR_VOXEL_Y_ORIGIN_AND_FLAT_TERRAIN.md`** — flat-zero degeneracy finding + decision options (when created).
+- **`docs/tech/BASELINE_BEHAVIOR.md`** — current behavior, known broken, architecture rules (contracts).
+- **`docs/design/VISION.md`** — product intent, terrain canon, non-goals.
+- **`docs/archive/CODE_AUDIT_2026-08-05.md`** — detailed data race analysis.
+- **`docs/tech/adr/ADR_VOXEL_Y_ORIGIN_AND_FLAT_TERRAIN.md`** — flat-zero degeneracy finding + decision options (when created).
 
 ---
 
@@ -428,4 +430,17 @@ Fix: memoize the resolved position per process frame inside `get_player_position
 
 ---
 
-*This document is the single source of truth for terrain repair work order. Update status markers when items land.*
+## 12. Очередь 2026-12-19 (после ревизии кода)
+
+Порядок; по одному пункту, каждый — отдельный проверяемый шаг. Детали и места в коде — `TECH_STATUS.md` §5.
+
+1. **EDIT-REV** — счётчик ревизий правок в `VividSparseVoxelChunk`; задача воркера фиксирует ревизию, результат несёт её; устаревший результат → forced-requeue; брик-коллизия пересобирается частично только если результат = ремеш этих правок. Закрывает потерю ударов и рассинхрон коллизии (TECH_STATUS §5 п.1–2). Claim-gate не меняется. Проверка: серия ударов по одному чанку и удар во время смены LOD.
+2. **WORKER-ID** — voxelize-путь берёт ID sparse-чанка при отправке, как lod-путь (п.4).
+3. **EDIT-PERSIST** — правки переживают выгрузку чанка и перезапуск: сериализация `VividVoxelEdits` в существующие `save_voxel_deltas` / `load_voxel_deltas` (не новый путь сохранения) (п.3).
+4. **PERF-HUD** — тайминги кадра по частям; бюджеты `MAX_*_PER_FRAME` → в мс.
+5. **TESTS** — doctest для мешеров и `VividVoxelEdits` (численные модели из ADR_TERRAFORM §1, §5).
+6. Далее — план производительности TECH_STATUS §4 (воксели только где нужно → occluder'ы/тени/visibility_range → GPU-срез → брики меша).
+
+---
+
+*Единственный источник порядка работ по ландшафту. Отмечать статус по мере закрытия пунктов.*

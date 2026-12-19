@@ -1,12 +1,14 @@
 # Baseline Behavior — Vivid Flux (pre-stabilization-audit)
 
+> **Как читать (2026-12-19):** живая часть — §6 (архитектурные правила/контракты). §0–§5 — снимок поведения на август 2026; часть упомянутых функций удалена DEAD-PIPE, claim-gate переехал в `vivid_voxel_jobs.cpp`. Текущее состояние — `TECH_STATUS.md`.
+
 **Дата:** 2026-08-05  
 **Коммит:** d1b7d5d10e84325b03e9b9c1779a3a8c6d7c2e24  
 **Git tag:** `pre-stabilization-audit`
 
 Это baseline: «известное дно», от которого меряем улучшение. Не баг-лист, а фиксация текущего поведения.
 
-> **ОБНОВЛЕНИЕ 2026-08-05 (после code audit):** Многие проблемы из секции "Data Races" **УЖЕ ИСПРАВЛЕНЫ** в текущей версии кода. См. детальный анализ в `docs/organization/CODE_AUDIT_2026-08-05.md`.
+> **ОБНОВЛЕНИЕ 2026-08-05 (после code audit):** Многие проблемы из секции "Data Races" **УЖЕ ИСПРАВЛЕНЫ** в текущей версии кода. См. детальный анализ в `docs/archive/CODE_AUDIT_2026-08-05.md`.
 
 > **ОБНОВЛЕНИЕ 2026-08-09 (P0/P1 Repair — финальный раунд):**
 > - **P0-1 (Collision holes):** УБРАНА зависимость `lod_level == 0` для heightmap collision.
@@ -33,7 +35,7 @@
 > Документ зафиксирован по состоянию аудита Claude round-4.
 > Добавлены: текущая реальность гибридного пайплайна, known broken / degraded,
 > superseded claims, architecture rules (contracts).
-> См. также: `docs/TERRAIN_REPAIR_PLAN.md` (рабочий план), `docs/VIVID_FLUX_CURRENT_VISION.md` (видение).
+> См. также: `docs/tech/TERRAIN_REPAIR_PLAN.md` (рабочий план), `docs/design/VISION.md` (видение).
 
 ---
 
@@ -102,7 +104,7 @@
 
 ## 1. Data Races (подтверждены)
 
-> **СТАТУС ИСПРАВЛЕНИЙ:** См. детальный анализ в `docs/organization/CODE_AUDIT_2026-08-05.md`.
+> **СТАТУС ИСПРАВЛЕНИЙ:** См. детальный анализ в `docs/archive/CODE_AUDIT_2026-08-05.md`.
 
 ### 1.1. `active_chunks` data race — **ИСПРАВЛЕНО ✅**
 - **Где (оригинал):** `VividTerrainManager::_voxelize_chunk_task` читал `manager->active_chunks.has(coords)` без блокировки.
@@ -209,7 +211,7 @@ if (is_full_voxel && chunk->has_voxel_collision() && chunk->has_collision_node()
 
 ## 1.8. Known Broken / Degraded (2026-08-09 Audit Round 4 · updated round 5)
 
-> **RC-1..RC-4 ниже — CLOSED (2026-08-10).** Активный P0 после round 5 — **RC-5** (exclusive-access race) + мёртвый sync pipeline (§2.4). Порядок работ: `docs/TERRAIN_REPAIR_PLAN.md` (DEAD-PIPE → RACE-EXCL).
+> **RC-1..RC-4 ниже — CLOSED (2026-08-10).** Активный P0 после round 5 — **RC-5** (exclusive-access race) + мёртвый sync pipeline (§2.4). Порядок работ: `docs/tech/TERRAIN_REPAIR_PLAN.md` (DEAD-PIPE → RACE-EXCL).
 
 ### RC-5 — voxelize ∥ lod-upgrade on the SAME sparse chunk (exclusive-access race) — ☑ FIXED 2026-08-20 · user soak OK (behaves as before, no signal 11)
 
@@ -220,7 +222,7 @@ if (is_full_voxel && chunk->has_voxel_collision() && chunk->has_collision_node()
 
 **Достижимость (трасса по коду, не TSan):** чанк вокселизован → passive-scan диспатчит lod-upgrade (тяжёлый LOD0 weld) → игрок подошёл, следующий scan видит смену режима → `queue_voxelize_chunk` → второй воркер на том же чанке. Итог: одновременные read/write `height_data_cache` (гонка рефкаунта) + torn-write `world_offset.y` → UB → интермиттентный signal 11. Это тот же класс, что «RC-3 P0-LIFE» латал через lifetime; здесь — корневая причина (exclusive access), не teardown-only.
 
-**Fix (RACE-EXCL):** claim-gate — `worker_task_count.compare_exchange_strong(0→1)` на обоих диспатч-сайтах; при неудаче coords возвращаются в очередь. Один meshing-воркер на чанк. Release без изменений; `process_pending_sparse_free` (count==0 = safe) не трогается. ADR: `docs/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`. Делать **после** удаления dead sync pipeline (сначала убрать второй мешер из тех же файлов).
+**Fix (RACE-EXCL):** claim-gate — `worker_task_count.compare_exchange_strong(0→1)` на обоих диспатч-сайтах; при неудаче coords возвращаются в очередь. Один meshing-воркер на чанк. Release без изменений; `process_pending_sparse_free` (count==0 = safe) не трогается. ADR: `docs/tech/adr/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`. Делать **после** удаления dead sync pipeline (сначала убрать второй мешер из тех же файлов).
 
 **Файлы:** `vivid_terrain_manager.cpp` (`_voxelize_chunk_task`, `_lod_upgrade_task`, `process_voxelization_queue`, `process_lod_upgrade_queue`), `vivid_sparse_voxel_chunk.cpp` (`generate_voxel_mesh_data`, `set_heightmap_data`).
 
@@ -466,7 +468,7 @@ Before adding ANY new member, constant, helper, queue, flag, or parameter:
 
 ## 7. Следующие Шаги
 
-> **См. также:** `docs/TERRAIN_REPAIR_PLAN.md` — полный рабочий план  
+> **См. также:** `docs/tech/TERRAIN_REPAIR_PLAN.md` — полный рабочий план  
 > с sequential implementation order (P0-Y → P0-STRIDE → P0-LIFE → P0-COL → ...).
 
 1. **P0-Y (Vertical slack / flat-zero origin):** Исправить RC-2 — lowland holes на flat terrain. **☑ DONE 2026-08-10**
@@ -477,6 +479,6 @@ Before adding ANY new member, constant, helper, queue, flag, or parameter:
 
 ---
 
-*Для детального анализа исправлений см. `docs/organization/CODE_AUDIT_2026-08-05.md`.*
-*Для рабочего плана см. `docs/TERRAIN_REPAIR_PLAN.md`.*
-*Для видения проекта см. `docs/VIVID_FLUX_CURRENT_VISION.md`.*
+*Для детального анализа исправлений см. `docs/archive/CODE_AUDIT_2026-08-05.md`.*
+*Для рабочего плана см. `docs/tech/TERRAIN_REPAIR_PLAN.md`.*
+*Для видения проекта см. `docs/design/VISION.md`.*

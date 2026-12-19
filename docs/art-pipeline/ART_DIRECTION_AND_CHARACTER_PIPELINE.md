@@ -1,8 +1,8 @@
 # Vivid Flux — Art Direction & Character Pipeline
 
 Дата: 2026-08-21
-Статус: **канон asset-трека** (design + how-to). Отвечает Open Question #9 из `VIVID_FLUX_CURRENT_VISION.md`.
-Связано: `VIVID_FLUX_CURRENT_VISION.md` (§1 тон/визуал, §9 три потока), `VFX_COMBAT_ATTACK_TRAILS.md` (стихии в бою), `LORE_CANON.md`, `../../style/lora/bad born blood/PRESET.md` (первая лора).
+Статус: **канон asset-трека** (design + how-to). Отвечает Open Question #9 из `VISION.md`.
+Связано: `VISION.md` (§1 тон/визуал, §9 три потока), `VFX_COMBAT_ATTACK_TRAILS.md` (стихии в бою), `LORE_CANON.md`, `../../style/lora/bad born blood/PRESET.md` (первая лора).
 Аудитория: **новичок в 3D.** Термины объясняются в §14 (глоссарий). Сложные слова помечены (→глоссарий).
 
 ---
@@ -455,4 +455,4 @@ Godot-часть VFX проекта уже работает как «C++ лог�
 
 ---
 
-*Канон asset-трека. Состояние проекта в целом — `VIVID_FLUX_CURRENT_VISION.md`. Реализация 3D/боёвки в коде — после terrain-safety (Part C).*
+*Канон asset-трека. Состояние проекта в целом — `VISION.md`. Реализация 3D/боёвки в коде — после terrain-safety (Part C).*

@@ -126,6 +126,6 @@ If `water_level > 0`: grid origin shifts up, surface sits above grid bottom.
 - `vivid_biome_data.cpp::calculate_height()` — `return std::max(0.0f, final_y)`
 - `vivid_sparse_voxel_chunk.cpp` — `world_offset.y = floor(min_height)`
 - `vivid_marching_cubes_mesher.cpp` — `generate_density_grid()` surface band scan
-- `docs/TERRAIN_REPAIR_PLAN.md` — P0-Y template
-- `docs/BASELINE_BEHAVIOR.md` — RC-2 description
-- `docs/VIVID_FLUX_CURRENT_VISION.md` — §5.6 "What is still broken"
+- `docs/tech/TERRAIN_REPAIR_PLAN.md` — P0-Y template
+- `docs/tech/BASELINE_BEHAVIOR.md` — RC-2 description
+- `docs/design/VISION.md` — §5.6 "What is still broken"

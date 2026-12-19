@@ -1,0 +1,94 @@
+# Tech Status — состояние кода
+
+Сверено с живым `cpp/src` 2026-12-19. Обновлять при каждом крупном изменении; если док противоречит коду — прав код, чинить док.
+История до 2026-09: `../archive/VISION_tech_sections_2026-09.md` (старые §5–§12 VISION), `TERRAIN_REPAIR_PLAN.md` §3–§11 (day logs).
+
+---
+
+## 1. Стек и сборка
+
+- Godot **4.6** (проект `game/project.godot`, `config/features = 4.6`; редактор `C:\games\pypipy\Godot_v4.6.1-stable_mono_win64`). GDExtension `compatibility_minimum = 4.3`.
+- C++17, godot-cpp (сабмодуль `cpp/godot-cpp`, ветка 4.3). ~13.5k строк в `cpp/src`.
+- Сборка: `cd cpp && scons platform=windows target=template_debug -j8` → `game/bin/libvividflux.dll`.
+- ⚠ debug, release и editor пишут **один и тот же** `libvividflux.dll` (`game/vividflux.gdextension`) — сборка release молча затирает debug.
+- Тестов: **0**.
+
+## 2. Карта кода (кто чем владеет)
+
+`cpp/src/nodes/terrain/` — ландшафт:
+
+| Файл | Владеет |
+|---|---|
+| `vivid_terrain_manager` | фасад: свойства инспектора, `active_chunks`, кэши высот, вход терраформинга (`_apply_brush`, `deform_sphere/box`), `get_player_position` (мемо на кадр) |
+| `vivid_voxel_jobs` | **конвейер мешинга**: очереди voxelize / lod-upgrade, их мьютексы и дедуп, **claim-gate** (CAS 0→1 на `worker_task_count`), воркер-задачи, обработка результатов, барьер `workers_in_flight`, отложенное освобождение sparse-чанков |
+| `vivid_terrain_chunk` | чанк: heightmap-меш, `worker_task_count` (claim), владение sparse-слоем |
+| `vivid_sparse_voxel_chunk` | воксельный слой чанка: `generate_voxel_mesh_data` (воркер), `finalize_voxel_mesh` (main), правки (`edits`), брик-коллизия `_setup_voxel_collision` |
+| `vivid_voxel_sampler` | heightmap → 3D density grid (гало, Y-размещение грида) |
+| `vivid_voxel_edits` | правки игрока как разреженные signed distance поверх аналитической плотности; CSG-кисти, габариты в решётке, общее дно (`require_floor_y`) |
+| `vivid_brick_grid` | разбиение грида чанка на брики 8³ (ключи, габариты) |
+| `vivid_surface_nets_mesher` / `vivid_marching_cubes_mesher` | два мешера, переключатель `voxel_mesh_algorithm` (по умолчанию MC) |
+| `vivid_chunk_streamer` / `vivid_terrain_generator` | стриминг, генерация heightmap — **ложное расщепление** (функции над `manager->*`), не углублять |
+| `vivid_collision_manager` | heightmap-коллизия (своё состояние — образец владения) |
+| `vivid_terrain_persistence` / `vivid_world_save_system` | отложенные save-джобы / диск |
+| `vivid_world_lifecycle` | смена сида/размера, полная пересборка мира |
+| `vivid_terrain` | **DEPRECATED** одномешевый ландшафт, только для старых сцен |
+
+Остальное: `nodes/player` (`VividPlayer`: движение, рывок+i-frames, ближний бой, луч, стена, Overload, вынос/abort, debug HUD+телепорт+debug-деформация), `nodes/enemy` (`VividEnemy`: аггро, телеграф, атака), `nodes/poi` (`VividPickup`, `VividExtractionPoint`), `nodes/magic` (`VividMagicWall`), `data/` (`VividBiomeData`, `VividRune`, `VividElementData`), `core/` (регистрация, `vivid_log.h`).
+
+Правила потоков и claim-gate — `../../../CLAUDE.md` §2 и `adr/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`.
+
+## 3. Состояние подсистем
+
+| Подсистема | Статус |
+|---|---|
+| Terrain: генерация / стриминг / LOD / persistence высот | работает; самая зрелая часть |
+| Terrain: мешинг | async-воркеры, MC + Surface Nets (QEF-резкость), швы чанков SN закрыты; швы между LOD — открыто |
+| Terrain: терраформинг | **работает частично**: CSG-кисти, общее дно на стыках, брик-коллизия (пересборка только изменённых бриков). Меш при этом пересчитывается **целиком** (брики для меша — не сделаны). Есть баги — §5 |
+| Боёвка | примитивы: удар startup/active/recovery, рывок, HP + abort_run, враг с телеграфом, луч, стена, Overload |
+| Индекс Отклонения, набеги, детали заклинаний, ввод-комбинации | не начато (дизайн — `../design/SPELLCRAFT_AND_PROGRESSION.md`) |
+| VFX | луч на GPU-частицах (GDScript + шейдер), пула нет |
+| Слепки / сеть | нет (сеть — non-goal) |
+
+## 4. Канон представления ландшафта и принципы производительности
+
+**Цель:** 144 FPS на RTX 4050 6 ГБ (6.9 мс/кадр), без FG/DLSS. Экономим там, где глаз не видит.
+
+Канон (из VISION §5, сохраняется):
+1. Дешёвая основа — heightmap (2D). 2. Density volume — heightmap + cave noise. 3. Полная детализация — на видимой оболочке и в зоне боя. 4. Вглубь/невидимое — грубее вплоть до пропуска меша и коллизии.
+- Near/combat ring: step=1, полная оболочка + коллизия. Mid ring: огрубление всего чанка. Far ring: heightmap-прокси.
+- Главный визуальный враг — швы LOD, а не низкополи (skirts / Transvoxel + density-halo).
+
+**План производительности (2026-12-19, по приоритету; код ещё не начат):**
+0. **Замер:** время кадра по частям в debug HUD (финализация мешей, коллизия, draw calls, тени); бюджеты **в мс**, а не в штуках (`MAX_*_PER_FRAME`).
+1. **Не рисовать невидимое:** воксели только там, где heightmap не справится (правки / пещеры у поверхности), остальное — сетка высот; `ArrayOccluder3D` из heightmap (горы закрывают долины); тени выключены у дальних чанков; `visibility_range` с fade для LOD-переходов. Сейчас в коде нет ни `visibility_range`, ни occluder'ов, ни настройки теней.
+2. **Прятать вычисления за магией:** мгновенный срез на GPU (SDF кисти в шейдере, светящийся край, настоящий меш догоняет через 50–150 мс); отваливающийся кусок горы как RigidBody с пулом; мерцание при появлении меша.
+3. **Правки по стоимости удара:** брики для меша (ADR_TERRAFORM §2.2), раскладка треугольников по брикам на воркере, `finalize_voxel_mesh` без лишнего `call_deferred`, бюджет на `process_voxelization_results`.
+4. **Массовка/набеги:** полная физика только у ближних, дальние — по аналитической высоте + пространственный хэш, рендер через `MultiMesh` + vertex animation textures.
+
+## 5. Открытый техдолг (проверено по коду 2026-12-19)
+
+| # | Пункт | Где | Суть |
+|---|---|---|---|
+| 1 | **Теряются удары по чанку в работе** | `vivid_voxel_jobs.cpp` `queue_voxelize` | флаг дедупа снимается только по окончании воркера → forced-ремеш от второго удара отбрасывается, меш без него. Фикс: счётчик ревизий правок (`edit_revision`), результат несёт ревизию, устаревший → в очередь |
+| 2 | **Частичная пересборка коллизии не по тому мешу** | `vivid_sparse_voxel_chunk.cpp` `_setup_voxel_collision` | решение `incremental = body && !dirty_bricks.empty()` не знает, к какому мешу относится результат; результат смены LOD при непустом списке пересобирает только «грязные» брики → временное расхождение коллизии с мешем, затем полная пересборка. Тот же фикс ревизий |
+| 3 | **Правки не сохраняются** | `vivid_sparse_voxel_chunk` (`edits`), `vivid_world_save_system` | правки живут в sparse-слое и очищаются при его выгрузке (`edits.clear()`); `save_voxel_deltas` зовётся только из миграции, `load_voxel_deltas` — 0 вызовов. Уход от среза и возврат = срез исчез (по коду; в игре не проверено) |
+| 4 | Воркер читает поле узла | `_voxelize_chunk_task` | `chunk->sparse_voxel_chunk` читается в воркере; брать ID при отправке, как в lod-пути |
+| 5 | `VividBiomeData::heightmap_cache` без лимита | `vivid_biome_data.cpp` | заполняется из воркеров, ключ без `grid_size`. Фикс — свести 4 владельцев кэша высот в один, не второй LRU |
+| 6 | 14 `std::mutex` в заголовках terrain | — | многие охраняют состояние только главного потока; сжимать по одному, отдельным ADR |
+| 7 | Ложное расщепление streamer/generator | — | не углублять; отдать им данные или свернуть обратно |
+| 8 | Швы между LOD | мешеры | Transvoxel / skirts |
+| 9 | Один DLL для debug/release | `game/vividflux.gdextension` | разнести имена |
+| 10 | 0 тестов | — | мешеры, плотность, `VividVoxelEdits` — чистые функции; ADR-«численные модели» превратить в тесты (doctest, без Godot) |
+| 11 | `water_level` не используется | `VividBiomeData` | мёртвая ручка инспектора |
+
+## 6. Технические non-goals
+
+GPU compute для density/мешинга, SVO, DLSS3/FSR3 motion vectors, прямой `RenderingServer`/RID вместо нодовых чанков, переписывание иерархии мьютексов одним проходом, новые подсистемы поверх terrain-ядра без удаления старого. Не трогать до реального профайла.
+
+## 7. Definition of Ready для роста среза
+
+- [ ] 0 крашей за 30-минутный прогон; быстрый телепорт ×10 за 5 с через границу LOD — без signal 11.
+- [ ] Серия ударов по одному чанку: каждый удар виден и проходим (пункты 1–2).
+- [ ] Срез переживает уход и возврат (пункт 3).
+- [ ] Профайл-HUD: главный поток на ландшафт ≤ 1 мс/кадр в бою.
+- [ ] Unit-тесты мешера/правок проходят за < 5 с.

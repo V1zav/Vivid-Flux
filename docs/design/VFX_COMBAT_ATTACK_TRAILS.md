@@ -2,7 +2,7 @@
 
 Дата: 2026-08-20
 Статус: **design / proposal** (0% реализации — melee-логика есть, следа удара нет)
-Связанные доки: `docs/VIVID_FLUX_CURRENT_VISION.md` (§6 VFX = stub), `docs/LORE_CANON.md` (§2 Магия как Рефракция, §10 Визуальный дизайн)
+Связанные доки: `docs/design/VISION.md` (§6 VFX = stub), `docs/design/LORE_CANON.md` (§2 Магия как Рефракция, §10 Визуальный дизайн)
 Аудитория: программисты **и** аниматоры/VFX-художники (раздел §6 и §9 — для художников).
 
 ---
@@ -304,7 +304,7 @@ void fragment() {
 Уже есть (`albedo_color`, `emission_strength`, `rotation_speed`). `TrailProfile` — его расширение/сосед: добавить `color_ramp` (Gradient), `width_curve` (Curve), `flow_speed`, `chromatic_spread`, `drift`, `spark_*`. Можно сделать `TrailProfile` наследником/агрегатом `VividElementData`, чтобы один ресурс стихии кормил и меши мира, и следы. Решение — за co-dev (§11).
 
 ### 9.4. Что НЕ трогаем
-Террейн-ядро (P0: claim-gate/dead-pipe — `docs/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`), biome math/MC, потоки. Следы — чистый презентационный слой поверх готовой мили-логики; они не лезут в worker-threads и не аллоцируют в физическом шаге террейна.
+Террейн-ядро (P0: claim-gate/dead-pipe — `docs/tech/adr/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`), biome math/MC, потоки. Следы — чистый презентационный слой поверх готовой мили-логики; они не лезут в worker-threads и не аллоцируют в физическом шаге террейна.
 
 ---
 
@@ -345,4 +345,4 @@ void fragment() {
 
 ---
 
-*Дизайн-предложение. Реализация — после «go» co-dev и решений по §11. Источник истины по состоянию проекта — `docs/VIVID_FLUX_CURRENT_VISION.md`.*
+*Дизайн-предложение. Реализация — после «go» co-dev и решений по §11. Источник истины по состоянию проекта — `docs/design/VISION.md`.*

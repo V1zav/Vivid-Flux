@@ -117,6 +117,6 @@ Delete the dead synchronous pipeline **and its `_bind_methods` bindings**, in a 
 - `vivid_terrain_manager.cpp` — `_voxelize_chunk_task` (~1300), `_lod_upgrade_task` (~1574), `process_voxelization_queue`, `queue_voxelize_chunk`, `process_pending_sparse_free`
 - `vivid_sparse_voxel_chunk.cpp` — `generate_voxel_mesh_data` (~710), `set_heightmap_data`, dead `generate_voxel_mesh*` / `generate_sparse_voxels*`
 - `vivid_terrain_chunk.{h,cpp}` — `worker_task_count`, dead `upgrade_to_voxel` / `create_chunk_mesh_optimized` / `apply_generated_data`
-- `docs/TERRAIN_REPAIR_PLAN.md` — current work order (DEAD-PIPE → RACE-EXCL)
-- `docs/BASELINE_BEHAVIOR.md` — §1.8 RC-5, §1.9 superseded claims, §6 contracts 9–10
-- `docs/VIVID_FLUX_CURRENT_VISION.md` — §0 audit verdict, §7 tech-debt
+- `docs/tech/TERRAIN_REPAIR_PLAN.md` — current work order (DEAD-PIPE → RACE-EXCL)
+- `docs/tech/BASELINE_BEHAVIOR.md` — §1.8 RC-5, §1.9 superseded claims, §6 contracts 9–10
+- `docs/design/VISION.md` — §0 audit verdict, §7 tech-debt

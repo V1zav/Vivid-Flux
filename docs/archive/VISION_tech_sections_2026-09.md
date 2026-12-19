@@ -1,170 +1,6 @@
-# Vivid Flux — Current Vision & State of the Project
+# АРХИВ — техразделы VISION (§5–§10, §12) на 2026-09-06
 
-Дата: 2026-08-05  
-Обновлено: 2026-08-09 (documentation freeze, audit round 4)  
-Обновлено: 2026-09-06 (design-canon merge: Индекс Отклонения §3.4, баланс стилей §3.5, боевые контракты §3.6, бесшовные переходы §4.1, принципы оптимизации §5.7; влиты и удалены `update_manifest.md` + `godot_voxel_optimization_guidelines.md`)
-
----
-
-## 0. Executive summary
-
-**Vivid Flux** — 3D Action-RPG / Bullet Hell / Rogue-lite, где магия — это физика преломления света сквозь кристалл «Великая Линза». Игрок собирает уникальные боевые конфигурации из оружий и заклинаний-преломлений, отправляется в долгие забеги под давлением нарастающего «таймера», и через метапрогрессию очищает Призму Истока по спектру от Пепельного до Белого.
-
-> **Продуктовая рамка (2026-08-13, важно для приоритетов terrain):** Vivid Flux — **не** voxel-копалка и **не** бесконечный survival. Это action / extraction-ish **забеги** в Арках: мрачная база, яркое преломление света как магия, оружие равноправно магии, вынос добычи в Хаб (руны, прогресс стихий/оружия), длина забега гибкая (короткий вынос ↔ дольше под растущим риском). Арка проходима за 1–2 попытки навыком/везением/сонастройкой, реиграбельна до сытости — не wall на 40 смертей. **Воксели — ради выразительного рельефа** (уступы, каньоны, позже пещеры/нависания) и точечных магических следов, **не ради Minecraft-loop**. Terrain обслуживает забеги, а не становится второй игрой.
-
-**Где мы технически (обновлено 2026-08-13):** terrain — самая зрелая часть. Гибридный пайплайн (heightmap → density grid → Marching Cubes), стриминг/пул/LOD/persistence. За последние сессии закрыто: Y-рассинхрон воксель/heightmap (surface authority), z-fighting DEPTH_AWARE, тёмный near-mesh (материал+нормали), LOD-thrash (детерминированный target-LOD), **горные пустоты и вертикальные щели** (высокий Y-грид при scale=1). Добавлено: региональный fantasy-рельеф (террасы/плато/каньоны как связные регионы с ratio-долями), debug-HUD+телепорт. **Открыто:** шов освещения на границах чанков (нужен density-halo для градиентных нормалей), foundation воксель-правок (`apply_modification` off-by-one + координаты под `grid_h`), heightmap-прокси из воксель-поля (для динамики). Боёвка/оружие/руны/Призма/Слепки — **0% gameplay** (только data-классы/enum).
-
-**Главный риск:** утонуть в бесконечном polish генератора вместо vertical slice. Terrain уже «достаточно хорош» для арены — следующий крупный рубеж после foundation правок должен быть геймплейный срез (движение + один боевой/магический пульс + вынос), не новый виток рельефа.
-
-**Главный шанс:** пайплайн концептуально правильный (surface shell + material fill). Осталось: закрыть foundation под правки, вывести прокси из вокселей, затем переключиться на геймплей.
-
-> **Устаревшие RC-статусы (RC-1..RC-4) ниже по документу — исторические;** актуальное состояние см. в таблице техдолга §7 (обновляется по датам). RC-3 (UAF) закрыт; RC-2 (flat-zero) в значительной мере снят высоким Y-гридом; RC-1 (DEPTH_AWARE step) и RC-4 (collision flag) — см. §7.
-
-> **Аудит round 5 (2026-08-20) — co-dev verdict (по живому `cpp/src`, не по устаревшему дампу):** pre-alpha база **живая**; gameplay-слой (`player`/`enemy`/`poi`) относительно чистый и самодостаточный; данные (`biome_data`) — правильный богатый Resource. Главные проблемы **terrain core — не «мало классов», а:**
-> 1. **Гонка (RC-5):** `_voxelize_chunk_task` ∥ `_lod_upgrade_task` на **одном** `VividSparseVoxelChunk`. `worker_task_count` = lifetime, **не** exclusive access → интермиттентный signal 11 (тот же класс, что латал P0-LIFE). Fix: claim-gate (CAS 0→1).
-> 2. **Мёртвый sync voxel pipeline** (`upgrade_to_voxel` → `generate_voxel_mesh*` → `generate_sparse_voxels*`, 0 callers) + часть dead API chunk/save. Второй мешер в тех же файлах мешает рассуждать о потоках.
-> 3. **Ложное расщепление `streamer`/`generator`** — мешки функций над `manager->*` (8-арг вызовы, «caller holds the lock»), без владения. `collision_mgr`/`persistence` — образец владения.
-> 4. **Перезалочено vs недозалочено:** ~10 мьютексов вокруг main-thread-состояния, при этом на chunk-worker нет claim.
->
-> **Порядок:** DEAD-PIPE (0 behaviour change) → RACE-EXCL (claim-gate) → позже: player_pos раз/кадр, `load_voxel_deltas` если save уже пишет, схлопывание height-cache owners. **Не:** доизвлекать streamer/generator, rewrite lock hierarchy пачкой, трогать biome math/MC, data-drive статов игрока до второй оси билда. Детали: `docs/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`, `docs/TERRAIN_REPAIR_PLAN.md`.
-
----
-
-## 1. Идентичность игры
-
-### Pitch
-Мрачный Souls-like базовый мир внутри бесконечного кристалла «Великая Линза», сквозь который пульсирует Белый Поток (White Flux). Масштаб окружения грандиозен: огромные подавляющие процедурные массивы на горизонте сочетаются с глубоко проработанными тактическими низинами. Магия = физика преломления света, не mana из ниоткуда. Яркие refractive / prismatic VFX поверх grim-базы.
-
-### Тон / визуал
-«Vivid Flux style: dark souls-like grim base world combined with extremely vivid, refractive, prismatic, painful-beauty magical effects». База — тёмная, монументальная, подавляющая. Магия — ослепительная, преломляющая, болезненно-красивая. Контраст — суть эстетики.
-
-### Что должно ощущаться в бою и исследовании
-- **Исследование:** грандиозность масштаба (горизонты гор), тактическая глубина низин (пещеры, уступы, нависания). Мир живой и реагирует на присутствие игрока.
-- **Бой:** «это мой уникальный билд» — не +10% damage, а характер поведения: траектории, триггеры, преломления, статусы, паттерны bullet-hell, оружейные «личности». Давление таймера заставляет балансировать между жадностью и выживанием.
-
-### Чем игра НЕ является
-- Не чистый Mage-only roguelite. Оружие = равноправный столп билда.
-- Не копия референсов 1:1 (Echoes of Mystralia, Hell Clock — по духу, не механике).
-- Не перегруженный node-graph ценой интуитивности. Сборка проста на входе, глубока на мастерстве.
-- Не voxel-sandbox. Воксели ради выразительного фэнтезийного мира, не ради копания.
-
----
-
-## 2. Лор-канон
-
-> **Полный лор-документ:** `docs/LORE_CANON.md` (на основе `lore.txt`, `1.txt`, `py.txt`).
-
-### Линза / White Flux / Призма / спектр / пути / Слепки
-
-**Великая Линза** — бесконечный кристалл, сквозь который пульсирует **Белый Поток** (White Flux). Чистый Поток смертелен для живого; жизнь возможна только в «тенях» Линзы.
-
-**Арки (The Facets)** — гигантские слои-грани, каждая со своим индексом преломления, формирующим биомы (базальтовые пустоши Огня, застывшие ледники, парящие архипелаги Вектора).
-
-**Эфир** — не ресурс для сбора, а среда, определяющая правила существования в Арке (Время, Пространство, Жизненная энергия).
-
-**Призма Истока** — внутренний артефакт Проводника, эволюционирующий по спектру: Пепельный → Лазурный → Янтарный → Киноварь → Ультрамарин → Белый. Чем выше чистота, тем больше Потока можно пропустить без «треска» (перегрузки).
-
-**4 Стихийных Пути** (Инферно, Прилив, Шквал, Монолит) + **3 Высших Пути Эфира** (Континуум, Вектор, Эссенция). Высшие Пути — «взлом» реальности, изменение правил Эфира.
-
-**Асуры** — существа с идеальным спектром, принимают формы мистических зверей (Драконы, Кирины).
-
-**Слепки / Light Echo** — при завершении экспедиции (победа или смерть) создаётся Слепок билда. Отправляется в миры других игроков как «Искажённый Проводник», охраняет рунные жилы и входы в Арки. Эволюция Эхо: больше побед = выше ранг в Архиве = бонусы основному персонажу.
-
-**Парадокс Проводника:** каждое использование Эфира навсегда тратит частицу Потока. Линза тускнеет. Главная угроза — тепловая смерть света. Игрок — спаситель (очищает Арки от Искажённых) и паразит (ускоряет угасание).
-
-**Core loop (задумка):** Сонастройка → Экспедиция (долгие забеги с давлением «таймера») → Поиск Рун → Очистка Призмы (метапрогрессия) → Формирование Слепка.
-
-### Что уже намечено в data/code, что пока только дизайн
-
-| Лор-система | Статус в коде | Доказательство |
-|---|---|---|
-| Призма Истока / спектр | **partial** | `VividSpectrum` enum: `SPECTRUM_INFERNO`...`SPECTRUM_ESSENCE` (7 путей). `RuneFrequencyColor` enum: `RUNE_COLOR_ASH`...`RUNE_COLOR_WHITE` (5 частот). Нет логики эволюции. |
-| 4 Стихийных Пути | **partial** | `SPECTRUM_INFERNO`, `SPECTRUM_TIDE`, `SPECTRUM_SQUALL`, `SPECTRUM_MONOLITH` в `VividSpectrum` enum. `get_spectrum_at()` в `VividBiomeData`. Нет gameplay-логики. |
-| 3 Высших Пути Эфира | **partial** | `SPECTRUM_CONTINUUM`, `SPECTRUM_VECTOR`, `SPECTRUM_ESSENCE` в enum. Нет gameplay-логики. |
-| Руны | **partial** | `VividRune` — Resource с `RuneType` (Passive/Elemental), `RuneFrequencyColor` (Ash...White), `power_multiplier`. Нет системы применения. |
-| Слепки / Light Echo | **missing** | Нет класса, нет сетевого кода |
-| White Flux / преломление | **missing** | Нет системы преломления света как gameplay-механики |
-| Великая Линза / Арки / Эфир | **missing** | Только в лоре, нет в коде |
-| Таймер забега | **missing** | Нет системы нарастающего давления |
-| Метапрогрессия | **stub** | `VividInventoryComponent` хранит массив `Ref<VividRune>`. Нет логики прокачки. |
-| Сонастройка (The Alignment) | **partial** | `RefractionMode` enum: `REFRACTION_ORIGIN`/`CHAOS`/`HARMONY`/`ANOMALY`. Свойство `refraction_mode` в `VividBiomeData`. Нет pre-expedition UI. |
-| Биомы (Distribution) | **confirmed** | `plains_ratio=60`, `hills_ratio=30`, `mountains_ratio=10` в `VividBiomeData`. Smoothstep переходы. |
-| Асуры / Искажённые | **missing** | Нет классов врагов/боссов |
-
----
-
-## 3. Combat Fantasy & Meta-Progression (критично)
-
-### 3.1. Референсы
-
-Кратко (по духу, не копия):
-- **Echoes of Mystralia:** модульная магия — базовые spell archetypes + Memories/Runes, triggers/materializations запускают вложенные эффекты. Свобода сборки, интуитивность.
-- **Hell Clock (по духу):** глубокая метапрогрессия, открывающая новые слои возможностей с каждым возвращением в хаб. Таймер забега, заставляющий балансировать между выживанием и жадностью.
-
-### 3.2. Как Vivid Flux похож
-- Свобода создания боевых конфигураций: интуитивно на входе, глубоко на мастерстве.
-- Синергии между оружием и заклинаниями-преломлениями.
-- Давление таймера: забег не бесконечен, нахождение в Арке становится опаснее со временем.
-- Рост между забегами: метапрогрессия решающая, каждый забег — вклад в макро-билд.
-
-### 3.3. Как Vivid Flux отличается
-- **Не mage-only.** Оружие = равноправный столп билда, не вторичный к магии.
-- **Deep craft в хабе, limited craft в забеге.** Спокойная сборка между забегами, ограниченные слоты/модули/импровизация под давлением времени внутри забега.
-
-### 3.4. Две шкалы + отказ от плоских HP (Индекс Отклонения) — canon 2026-09-06
-
-Плоских полосок HP нет ни у игрока, ни у врагов (диегетический UI, см. `LORE_CANON` §13). Урон и давление сведены в **две раздельные шкалы** — не путать:
-
-| Шкала | Что | Растёт от | Падает от | Роль | Статус |
-|---|---|---|---|---|---|
-| **Overload** | жар магии в бою | каст преломления | самовентиляция /сек | greed-риск внутри боя: пробил cap → **OVERHEAT lockout** | **реализовано** (метр в `VividPlayer`) |
-| **Индекс Отклонения** | замена HP + давление забега + мета | пропущенный урон, падение, **время в Арке**, глубина | точный агрессивный бой + парирование | пробил порог (напр. `5.000000%`) → **Сверхновая**: линия аннигилирует, вылет в Хаб, лут забега кристаллизуется в Слепок | **to build** (сейчас в коде сырой HP + `abort_run`) |
-
-Отклонение — это заимствование механики мировых линий из *Steins;Gate*, переложенное на канон (`LORE_CANON` §5, §15 guardrails: термин **«Отклонение»**, не «дивергенция»). Оно закрывает три ранее флагнутых пробела разом: HP→смерть, **run-pressure нарастающий со временем/глубиной**, «оставаться дольше = дороже». Экстракшн снижает глобальное Отклонение в Хабе; гибель — повышает (детали цикла удача/неудача — `LORE_CANON` §5).
-
-**Визуализация:** наручный Рефракционный Хронометр (лампы Nixie) на предплечье. Рост Отклонения → лампы лихорадочно перещёлкиваются, по краям экрана — шейдер хроматического расщепления (двоение, деградация обзора). См. `LORE_CANON` §13.
-
-### 3.5. Баланс стилей: любой билд жизнеспособен — canon 2026-09-06
-
-Лечение = не только агрессивное комбо (иначе оборонительные/дальние билды мертвы by design). Пути стабилизации Отклонения, интегрированные в единую систему (Отклонение ↔ здоровье ↔ комбо/навыки/удары):
-
-- **Парирование** — точный блок в окне снижает Отклонение (награда за навык, доступна всем стилям).
-- **Заклинатели (дальний магический):** щиты/барьеры преломления как активная защита (уже есть примитив — `cast_wall`, layer 2 space-control; расширить в персональный щит).
-- **Стрелки / дальнее оружие:** мобильность как выживание (кайт, рывки, позиционирование) — компенсирует отсутствие лечения-в-упор.
-- **Доп. пути лечения** — точечные, чтобы каждый стиль имел хотя бы один надёжный способ держать Отклонение в норме (не только «бей в упор»).
-
-Правило интеграции: любой новый способ лечения/защиты **обязан** влиять на Отклонение через тот же метр (не вводить параллельную шкалу), и иметь читаемый риск/стоимость (Overload, кулдаун, окно). Гармония systemс важнее числа механик.
-
-### 3.6. Контракты боевых/движковых подсистем — canon 2026-09-06
-
-Из нарративного манифеста (влито). Стандартные, здравые; часть уже в коде. Это код-контракты боевого слоя (терейн-контракты — в `BASELINE_BEHAVIOR` §6):
-
-1. **Буфер ввода (Input Buffer):** опрос атак/преломлений — кольцевой буфер 10–15 кадров. Команда, нажатая в фазе Recovery текущей анимации, сохраняется и активируется в первый доступный кадр следующего окна. Отзывчивость боевых искусств. **to build.**
-2. **Физические слои (Collision Layers):** жёсткая изоляция. Игрок=1, Террейн=2, Хитбоксы=3, Враги=4, Временные барьеры=5. При Dash C++ на время i-frames отключает коллизию **Слой1↔Слой4** (нет урона), сохраняя опору на Слой2. **Частично реализовано** (layers 1/2/4 есть, dash i-frames есть; 3/5 + toggle доформить).
-3. **Камера-манипулятор:** `SpringArm3D` + динамическая коллизия со слоем террейна (мягкое прижатие к Vela, без скачков). Camera Shake, амплитуда ∝ текущему Индексу Отклонения и силе критов. **to build.**
-4. **Пул VFX (Particle Pool):** вспышки преломления, следы ударов, искры ламп — из предсозданных эмиттеров. **Запрещено** `instance()`/`queue_free()` нод частиц в горячем пути боя; переиспользовать из пула, перемещая по координатам. **to build** (сейчас beam VFX = one-shot GPUParticles, см. §7).
-
----
-
-## 4. Core Loop
-
-| Phase | Описание | Code status | Что нужно для vertical slice |
-|---|---|---|---|
-| **Сонастройка** | Выбор оружия + рун + носителей перед забегом | **partial** | `RefractionMode` enum есть, UI нет |
-| **Экспедиция** | Долгий забег в процедурном мире под давлением таймера | **partial** (terrain only) | Terrain stabilization, enemy AI, timer, VFX, evacuation |
-| **Поиск Рун** | Нахождение рун в мире | **partial** | `VividRune` data-структура, нет спавна/лута/применения |
-| **Очистка Призмы** | Метапрогрессия: эволюция Призмы по спектру | **partial** | Enum'ы есть, gameplay-логики нет |
-| **Формирование Слепка** | Асинхронный PvP-след | **missing** | Net code, snapshot serialization |
-
-### 4.1. Бесшовные переходы (нет экранов загрузки) — canon 2026-09-06
-
-Экранов загрузки нет. Вместо них — стильные диегетические переходы:
-- **Гибель:** мир вокруг физически разрушается (Сверхновая, аннигиляция линии) → игрок появляется в Хабе. Без чёрного экрана.
-- **Старт рана:** физический шаг во Врата Арки → игрок плавно оказывается в мире.
-
-**Технический контракт (параллельная предгенерация):** первый кадр мира не ждёт вокселей. Порядок — сначала быстрый **heightmap** (дешёвая 2D-основа) для мгновенного появления, затем **воксели обретаются в параллельных потоках от ближних чанков к дальним** (near→far), поверх уже видимого heightmap-прокси. Это ложится на существующий async-пайплайн (worker meshing, LOD-ринги) — см. §5.7. Переход маскирует догрузку вокселей, экран загрузки не нужен.
-
----
+Вынесено из `design/VISION.md` при чистке 2026-12-19. Историческая версия; актуальное состояние — `tech/TECH_STATUS.md`.
 
 ## 5. Terrain Representation Canon
 
@@ -314,15 +150,6 @@
 | Stale §7 rows (RC-1/RC-2/RC-4) | **☑ FIXED 2026-09-06** | This table claimed OPEN for three RCs that `TERRAIN_REPAIR_PLAN` §3/§4 and `BASELINE_BEHAVIOR` §1.8 both recorded as closed 2026-08-10. Rows synced to the two code-facing docs. Remaining doc drift, not fixed here: `BASELINE_BEHAVIOR` still describes functions DEAD-PIPE deleted (e.g. the `effective_step` note naming `generate_voxel_mesh_at_lod`) — own doc-sync session. |
 | 0 tests | **OPEN** | Every refactor = roulette |
 
-### Gameplay direction lock (2026-08-13)
-Vivid Flux = **extraction-ish забеги**: build-crafting × dynamic combat × greed-vs-extract, on an expressive Arca. Two build axes: **weapon** (attack patterns / skill) ⟂ **magic = refraction** (forms/params, not a mana bar). **Runes** = a run-luck layer (one element + one readable mod). **Enemies** = one AI contract (idle → detect → **telegraph** → attack → recovery/punish-window); spectrum attribute is a *skin* (damage type + VFX colour + weakness/resist), not a per-enemy game.
-
-**Combat scope guardrail (avoid overreach):** the first slice ships **one** of each — one dodge (dash i-frames, done), one attack with startup/active/recovery windows, one enemy with one telegraph, one magic form. Parry, cancel-into-cast, multi-element combos come only after the base read→punish loop feels good. Magic resource stays a single meter (e.g. heat/overload) until proven.
-
-**Missing tension knobs (flagged, not built):** player **health/death → `abort_run()`**; **run pressure** that escalates with time/depth; **loot value tied to danger** (canyon/mountain-edge = better runes). Without these, "stay longer" has no cost. Build these with the combat slice.
-
-**Enemy spawn scheme (lean target):** spawn points as data, tagged by region affinity + threat weight + role (**guardian** near loot POIs = risk gate on reward; **patrol** roams a region; **ambush** at canyon chokepoints). Per-run **threat budget** scaled by seed+region+run-pressure: plains = low (arena), hills = medium, canyon/mountain-edge = high. Budget grows the longer you stay (the greed cost); extraction resets it.
-
 
 > **Doc cleanup TODO:** fold the historical RC-1..RC-4 narrative + "surface shell / deep merge" voxel-sandbox phrasing in §5 into the current framing (material-fill scene serving extraction runs, not a digging sim). Not urgent.
 
@@ -371,23 +198,7 @@ Vivid Flux = **extraction-ish забеги**: build-crafting × dynamic combat �
 3. **Позже (по одному, не пачкой):** `player_pos` раз/кадр через passive scan; `load_voxel_deltas` если save уже пишет дельты (недоделанный persist); схлопнуть 4 owners height-cache в один.
 4. **НЕ сейчас:** доизвлекать streamer/generator (ложное расщепление); rewrite lock hierarchy пачкой; biome math/MC; data-drive статов игрока до второй оси билда; tests остаются желательны, но не блокируют DEAD-PIPE.
 
-Подробнее — `docs/TERRAIN_REPAIR_PLAN.md`, `docs/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`.
-
----
-
-## 11. Non-goals сейчас
-
-- **Полноценная боёвка / AI как main focus до safety.**
-- **Сеть Light Echo.**
-- **1:1 копия референсов.**
-- **Сложный node-graph ценой интуитивности.**
-- **Контент-пачка биомов до стабильного фундамента.**
-- **GPU compute shaders для density grid.**
-- **Sparse Voxel Octree (SVO).**
-- **Рефакторинг `calculate_height` / генератора биомов** (без принятия решения по water_level).
-- **Новые throttling константы.**
-- **Full Part C rewrite** (SVO, GPU density, spatial index service).
-- **Создание нового terrain API** до закрытия P0.
+Подробнее — `docs/tech/TERRAIN_REPAIR_PLAN.md`, `docs/tech/adr/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`.
 
 ---
 
@@ -412,21 +223,3 @@ Vivid Flux = **extraction-ish забеги**: build-crafting × dynamic combat �
 
 ---
 
-## 13. Open questions
-
-1. **Как именно работает «таймер»?** Реальное время? Количество убитых? Глубина погружения?
-2. **Что заставляет игрока уйти из Арки?** Шкала сложности? Босс? Истощение ресурсов?
-3. **Как руны взаимодействуют с оружием?** Слоты? Модификаторы? Триггеры?
-4. **Как Призма Истока эволюционирует по спектру?** Триггер перехода?
-5. **Что такое «Сонастройка»?** UI в хабе? Выбор оружия + рун?
-6. **Как Слепки работают технически?** Replay? Ghost player? Env modification?
-7. **Какой масштаб чанка и render_distance?** Текущие: chunk_size=64, render_distance=5.
-8. **Как воксельные модификации интегрируются в боёвку?** Разрушаемое окружение?
-9. **Какой art-style для «grim base»?** PBR? Stylized? → **РЕШЕНО:** Stylized / NPR (тун-шейдер), не PBR; альбедо плоское, стиль рисует шейдер. Полный ответ + конвейер «лора → 3D → Godot» — `docs/ART_DIRECTION_AND_CHARACTER_PIPELINE.md`.
-10. **Как балансировать «простота на входе» и «глубина на мастерстве»?**
-11. **Is `max(0)` height clamp intentional?** Should `water_level` drive clamp/density/shading? **(NEW — blocks P0-Y decision)**
-12. **Target DEPTH_AWARE surface step?** Always step=1 vs progressive LOD? **(NEW — blocks P0-STRIDE decision)**
-
----
-
-*Source of truth. Все остальные доки в `docs/organization/` — архив или производные.*
