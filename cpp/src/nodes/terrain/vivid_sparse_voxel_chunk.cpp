@@ -645,8 +645,7 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
     // to decide whether to create collision. Independent of heightmap collision flag.
     if (vertices.size() > 0) {
         if (voxel_render_mode == (int)FULL_VOXEL) {
-            Ref<ArrayMesh> collision_mesh = mesh;
-            call_deferred("_setup_voxel_collision", collision_mesh, (int64_t)p_edit_revision);
+            call_deferred("_setup_voxel_collision", vertices, indices, (int64_t)p_edit_revision);
         } else {
             // DEPTH_AWARE / HEIGHTMAP_ONLY: no voxel collision needed
             call_deferred("_cleanup_voxel_collision");
@@ -666,8 +665,10 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
 // Voxel collision is created for FULL_VOXEL chunks (closest to player) regardless of the
 // heightmap collision flag. The generate_heightmap_collisions flag only controls heightmap
 // collisions (StaticBody3D on VividTerrainChunk), NOT voxel collisions.
-void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_t p_edit_revision) {
-    if (!p_mesh.is_valid() || !is_inside_tree()) return;
+void VividSparseVoxelChunk::_setup_voxel_collision(const PackedVector3Array &p_vertices,
+                                                   const PackedInt32Array &p_indices,
+                                                   int64_t p_edit_revision) {
+    if (p_indices.size() < 3 || !is_inside_tree()) return;
     const uint32_t mesh_revision = (uint32_t)p_edit_revision;
 
     // Only FULL_VOXEL chunks carry voxel collision; the rest have no collider to update.
@@ -691,9 +692,19 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_
     //
     // Underground and air bricks are free either way: solid rock and open air have no sign
     // change, Surface Nets emits no cells, so those buckets never exist.
+    // Nothing changed since the collider was built: same revision, no dirty bricks. Results
+    // are applied in dispatch order (one claim per chunk), so the revision never goes backwards.
+    if (collision_body != nullptr && dirty_bricks.empty() && mesh_revision == collider_edit_revision) {
+        VIVID_LOG_HOT("[BRICK-COL] chunk ", chunk_coords, " SKIP (unchanged, rev ",
+                      (int64_t)mesh_revision, ")");
+        return;
+    }
+
     const uint64_t bvh_t0 = Time::get_singleton()->get_ticks_usec();
-    const PackedVector3Array faces = p_mesh->get_faces();
-    const int face_count = faces.size() / 3;
+    const Vector3 *verts = p_vertices.ptr();
+    const int32_t *idx = p_indices.ptr();
+    const int vert_count = p_vertices.size();
+    const int face_count = p_indices.size() / 3;
 
     const float brick_world = _brick_world_size();
     if (brick_world <= 0.0f) return;
@@ -704,11 +715,15 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_
     // converts into.
     std::unordered_map<int64_t, std::vector<Vector3>> buckets;
     {
-        const Vector3 *fp = faces.ptr();
         for (int t = 0; t < face_count; t++) {
-            const Vector3 &a = fp[t * 3 + 0];
-            const Vector3 &b = fp[t * 3 + 1];
-            const Vector3 &c = fp[t * 3 + 2];
+            const int32_t i0 = idx[t * 3 + 0], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
+            if ((uint32_t)i0 >= (uint32_t)vert_count || (uint32_t)i1 >= (uint32_t)vert_count ||
+                (uint32_t)i2 >= (uint32_t)vert_count) {
+                continue; // malformed index; never expected from our meshers
+            }
+            const Vector3 &a = verts[i0];
+            const Vector3 &b = verts[i1];
+            const Vector3 &c = verts[i2];
             // Centroid decides the owner: every triangle lands in exactly one brick, so the
             // union of the buckets is the original soup — none duplicated, none dropped.
             const Vector3 mid = (a + b + c) / 3.0f;
@@ -720,13 +735,17 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_
         }
     }
 
-    auto make_shape = [](const std::vector<Vector3> &tris) {
+    // set_faces time is accumulated separately so the log tells BVH cost from our own overhead.
+    uint64_t set_faces_usec = 0;
+    auto make_shape = [&set_faces_usec](const std::vector<Vector3> &tris) {
         PackedVector3Array pf;
         pf.resize((int)tris.size());
         std::memcpy(pf.ptrw(), tris.data(), sizeof(Vector3) * tris.size());
         Ref<ConcavePolygonShape3D> shape;
         shape.instantiate();
+        const uint64_t t0 = Time::get_singleton()->get_ticks_usec();
         shape->set_faces(pf); // <- the BVH build
+        set_faces_usec += Time::get_singleton()->get_ticks_usec() - t0;
         return shape;
     };
 
@@ -771,6 +790,7 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_
             }
         }
         _retire_dirty_bricks(mesh_revision);
+        collider_edit_revision = mesh_revision;
     } else {
         // FULL rebuild. Build the populated body first, attach it, and only then retire the old
         // one — the chunk is never without a collider at any point in the frame.
@@ -808,6 +828,7 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_
         collision_body = body;
         brick_shapes.swap(fresh);
         _retire_dirty_bricks(mesh_revision);
+        collider_edit_revision = mesh_revision;
     }
 
     const uint64_t bvh_usec = Time::get_singleton()->get_ticks_usec() - bvh_t0;
@@ -816,7 +837,7 @@ void VividSparseVoxelChunk::_setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_
     }
     VIVID_LOG_HOT("[BRICK-COL] chunk ", chunk_coords, incremental ? " INCREMENTAL " : " FULL ",
                   rebuilt, "/", (int)buckets.size(), " brick BVH(s), ", face_count, " faces, ",
-                  (double)bvh_usec / 1000.0, " ms");
+                  (double)bvh_usec / 1000.0, " ms (set_faces ", (double)set_faces_usec / 1000.0, " ms)");
 
     // P0-round2: heightmap collision may now be retired for this chunk.
     if (VividTerrainChunk *parent_chunk = Object::cast_to<VividTerrainChunk>(get_parent())) {
@@ -900,6 +921,6 @@ void VividSparseVoxelChunk::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_material_override", "material"), &VividSparseVoxelChunk::set_material_override);
     
     // PROFESSIONAL NOTE (pre-alpha-0.15): Deferred collision methods (main-thread only)
-    ClassDB::bind_method(D_METHOD("_setup_voxel_collision", "mesh", "edit_revision"), &VividSparseVoxelChunk::_setup_voxel_collision);
+    ClassDB::bind_method(D_METHOD("_setup_voxel_collision", "vertices", "indices", "edit_revision"), &VividSparseVoxelChunk::_setup_voxel_collision);
     ClassDB::bind_method(D_METHOD("_cleanup_voxel_collision"), &VividSparseVoxelChunk::_cleanup_voxel_collision);
 }

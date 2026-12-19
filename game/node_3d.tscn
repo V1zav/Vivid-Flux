@@ -4,7 +4,7 @@
 [ext_resource type="Script" uid="uid://b5l674m0drbih" path="res://vfx/magic_beam_vfx.gd" id="3_a0tk4"]
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_a202f"]
-seed = 3714
+seed = 3716
 frequency = 0.008
 fractal_lacunarity = 2.5
 fractal_weighted_strength = 0.5
@@ -16,21 +16,21 @@ domain_warp_fractal_lacunarity = 2.0
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_noarx"]
 noise_type = 0
-seed = 3720
+seed = 3722
 frequency = 0.015
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_detail"]
-seed = 3715
+seed = 3717
 frequency = 0.35
 fractal_octaves = 3
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_erosion"]
-seed = 3716
+seed = 3718
 frequency = 1.0
 fractal_octaves = 1
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_overhang"]
-seed = 3717
+seed = 3719
 frequency = 0.022
 fractal_octaves = 2
 
@@ -43,7 +43,7 @@ erosion_noise = SubResource("FastNoiseLite_erosion")
 erosion_weight = 8.0
 overhang_noise = SubResource("FastNoiseLite_overhang")
 overhang_intensity = 0.09
-seed = 3714
+seed = 3716
 plains_ratio = 5.0
 hills_ratio = 2.0
 mountains_ratio = 3.0
@@ -74,7 +74,7 @@ use_sparse_voxel_mode = true
 biome_data = SubResource("VividBiomeData_noarx")
 render_distance = 4
 terrain_material = ExtResource("2_noarx")
-seed = 3714
+seed = 3716
 player_node_path = NodePath("../VividPlayer")
 collision_radius_chunks = 3
 hysteresis_chunks = 10

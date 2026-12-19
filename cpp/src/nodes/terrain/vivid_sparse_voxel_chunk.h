@@ -96,6 +96,13 @@ private:
     // Edit revision last written to (or read from) disk. edits.revision() != this means the
     // chunk has cuts that would be lost on unload.
     uint32_t persisted_edit_revision = 0;
+
+    // Edit revision the live collider was last built from. In FULL_VOXEL (the only mode with a
+    // voxel collider) the mesh is always step 1, so a remesh with no dirty bricks and the same
+    // revision is geometrically identical and the collider is kept as is. Streaming / LOD
+    // results used to rebuild every brick of the chunk anyway — the single biggest main-thread
+    // cost in a play session (287 full rebuilds, avg 25 ms, in 133 s).
+    uint32_t collider_edit_revision = 0;
     
     // PROFESSIONAL NOTE: Heightmap cache (from parent class compatibility)
     PackedFloat32Array height_data_cache;
@@ -292,8 +299,12 @@ public:
     // PROFESSIONAL NOTE (pre-alpha-0.15): These are called via call_deferred
     // from finalize_voxel_mesh() which may run on a background thread.
     // get_children() and add_child() are NOT thread-safe — must be main thread.
+    // Takes the mesh's CPU arrays, not the ArrayMesh: ArrayMesh::get_faces() reads the surface
+    // back through the RenderingServer, which in a rendered (non-headless) run cost ~4x the
+    // whole bucketing + BVH build (measured 2026-12-19: 25 ms vs 5 ms for the same 2.6k faces).
     // p_edit_revision is int64 only because it crosses call_deferred as a Variant.
-    void _setup_voxel_collision(Ref<ArrayMesh> p_mesh, int64_t p_edit_revision);
+    void _setup_voxel_collision(const PackedVector3Array &p_vertices, const PackedInt32Array &p_indices,
+                                int64_t p_edit_revision);
 private:
     // Converts a brush's world-voxel AABB into brick keys and records them as dirty at the
     // store's current revision.
