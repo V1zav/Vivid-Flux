@@ -8,28 +8,69 @@
 #include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
 #include <godot_cpp/templates/list.hpp>
+#include <godot_cpp/variant/basis.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <atomic>
 #include <mutex>
+#include <cstdint>
 #include "vivid_terrain_chunk.h"
 #include "vivid_world_save_system.h"
 #include "vivid_sparse_voxel_chunk.h"
 #include "vivid_voxel_modification.h"
 
+#include "vivid_collision_manager.h"
+#include "vivid_terrain_persistence.h"
+#include "vivid_chunk_streamer.h"
+#include "vivid_terrain_generator.h"
+#include "vivid_world_lifecycle.h"
+#include "vivid_voxel_jobs.h"
+
 namespace godot {
 
-// PROFESSIONAL NOTE: Forward declarations
+// PROFESSIONAL NOTE: VoxelRenderMode is defined in vivid_terrain_chunk.h
+// (included above) to avoid duplicate definitions.
+
 class VividBiomeData;
+
+// ========================================================================
+// PROFESSIONAL NOTE (decomposition): VividTerrainManager is now a thin facade.
+//
+// Responsibilities retained on facade:
+//   - GDCLASS binding, exported properties, _ready/_process/_notification
+//   - Shared state ownership (active_chunks, caches, mutexes)
+//   - Orchestration: calls into subsystems each frame
+//   - Voxel worker-thread dispatch & result queues (cannot easily separate
+//     without massive interface changes)
+//
+// Delegated to subsystems:
+//   VividChunkStreamer   — spawn/despawn, pool, streaming logic
+//   VividTerrainGenerator — generation queues, pregen, LOD calc
+//   VividCollisionManager — throttled collision create/destroy
+//   VividTerrainPersistence — deferred save/load jobs
+//
+// Thread safety:
+//   Worker threads NEVER touch active_chunks, Godot Object API, or caches.
+//   Worker threads produce POD results → command queues → main thread finalizes.
+//   Lock order: edge_cache_mutex → heightmap_cache_mutex → chunk_data_mutex
+//               → generation_queue_mutex → background_generation_queue_mutex
+//               → dedup_mutex → voxelization_queue_mutex
+//               → voxelization_result_queue_mutex → lod_upgrade_queue_mutex
+//               → lod_upgrade_result_queue_mutex
+// ========================================================================
 
 class VividTerrainManager : public Node3D {
     GDCLASS(VividTerrainManager, Node3D)
 
-private:
+public:
+    // PROFESSIONAL NOTE: VoxelRenderMode is now defined in vivid_terrain_chunk.h
+    // (included via our header chain) to avoid circular dependency.
+
+    // === Shared state (owned by facade, accessed by subsystems) ===
     HashMap<Vector2i, VividTerrainChunk*> active_chunks;
     Ref<VividBiomeData> biome_data;
-    
+
     int render_distance = 5;
     int collision_radius_chunks = 5;
     int hysteresis_chunks = 6;
@@ -37,118 +78,189 @@ private:
     int64_t _current_seed = -1;
     Vector2i last_player_chunk;
     mutable Vector3 last_valid_player_position;
-    
+    // PERF: per-frame memo for get_player_position() (see its comment). UINT64_MAX = nothing
+    // cached yet; frame_player_position mirrors what that frame's resolve returned, including
+    // the fallbacks, so callers within one frame all see the same value.
+    mutable Vector3 frame_player_position;
+    mutable uint64_t player_position_frame = UINT64_MAX;
+
     Timer *update_timer = nullptr;
 
     void _connect_biome_signals();
     void _on_noise_changed();
     void _on_biome_data_changed();
-    
-    void update_chunks(const Vector3 &player_position);
-    void update_streaming(const Vector2i &current_chunk);
-    void spawn_chunk(int x, int z, const Vector3 &player_pos); 
-    void despawn_chunk(int x, int z);
-    Vector2i world_to_chunk_coords(float world_x, float world_z);
 
-    bool is_chunk_visible(int chunk_x, int chunk_z, int player_chunk_x, int player_chunk_z);
     bool update_pending = false;
     bool biome_setup_in_progress = false;
     bool is_editor_mode = false;
     bool properties_fully_applied = false;
     void _do_deferred_update();
     Ref<Material> terrain_material;
-    
+
     // LOD system
     int lod_levels = 2;
     float lod_threshold = 0.6f;
-    
+
+    // ===== EXPORTED TOGGLES =====
+    // enable_voxelization: when false, no generation/voxelization work is enqueued.
+    //   Existing heightmap meshes remain visible. Queues are cleared safely on toggle-off.
+    // generate_heightmap_collisions: when false, no StaticBody3D/CollisionShape3D is
+    //   created for heightmap chunks. MeshInstance3D stays visible. Supports runtime toggle.
+    bool enable_voxelization = true;
+    bool generate_heightmap_collisions = true;
+
+    // ===== HYBRID DISTANCE CONTROLS (Inspector-tunable, in CHUNK units) =====
+    // full_voxel_distance:  chunks closer than this render FULL_VOXEL (step=1 + collision).
+    //                       Doubles as the collision-preemption radius — widen it so ground
+    //                       collision is ready a bit before the player arrives.
+    // depth_aware_distance: chunks closer than this (but >= full_voxel_distance) render a
+    //                       DEPTH_AWARE voxel mesh; farther chunks render HEIGHTMAP_ONLY.
+    // voxel_lod_distance:   chunk-units of distance per coarser voxel-LOD step inside the
+    //                       DEPTH_AWARE band (smaller = detail drops off faster with distance).
+    float full_voxel_distance = 1.5f;
+    float depth_aware_distance = 8.0f;
+    float voxel_lod_distance = 2.0f;
+
+    // ===== MESHING ALGORITHM (feature flag) =====
+    // voxel_mesh_algorithm: VoxelMeshAlgorithm. Switchable at runtime for A/B comparison —
+    //   changing it only affects chunks meshed AFTER the change, so re-enter an area (or
+    //   toggle voxelization off/on) to re-mesh what is already built.
+    // surface_nets_sharpness: 0..1 feature snap for MESH_ALGO_SURFACE_NETS. 0 = plain
+    //   Surface Nets (rounded, like MC), 1 = full QEF snap (chiselled cut faces).
+    //   Ignored by MESH_ALGO_MARCHING_CUBES.
+    int voxel_mesh_algorithm = (int)MESH_ALGO_MARCHING_CUBES;
+    float surface_nets_sharpness = 0.6f;
+
+    // Pool is owned by VividChunkStreamer
+
+public:
+    // ===== HYBRID VOXEL MODE =====
+    VoxelRenderMode _compute_render_mode_for_chunk(const Vector2i& coords) const;
+    // Distance-driven target voxel LOD (0 = finest .. INITIAL_VOXEL_LOD = coarsest).
+    int _compute_target_voxel_lod(const Vector2i& coords) const;
+    float get_chunk_distance_to_player(const Vector2i& coords) const;
     int calculate_lod_level(float distance);
     int get_lod_stride(int lod_level);
-    
-    // Пул неиспользуемых чанков
-    List<VividTerrainChunk*> unused_chunks;
-    
-    VividTerrainChunk* get_unused_chunk();
-    void return_chunk_to_pool(VividTerrainChunk *chunk);
-    
-    VividTerrainChunk* get_chunk_at(const Vector3 &world_pos);
-    Vector2i _world_to_grid(const Vector3 &world_pos);
-    
-    void start_generation();
-    void process_background_queue();
-    void update_collisions();
-    
-    // ===== ГЛОБАЛЬНЫЙ КЭШ ВЫСОТ =====
+
+    // ===== CACHES (shared state, mutex-protected) =====
     HashMap<Vector2i, PackedFloat32Array> heightmap_cache;
     std::mutex heightmap_cache_mutex;
     std::mutex cache_mutex;
-    
-    // FIX #1: Отдельный мьютекс для active_chunks и связанных структур
     std::mutex chunk_data_mutex;
     static const int MAX_CACHE_SIZE = 2000;
     List<Vector2i> heightmap_cache_lru;
-    
+    HashMap<Vector2i, VividTerrainChunk::EdgeHeights> edge_height_cache;
+    std::mutex edge_cache_mutex;
+
     void _evict_old_cache_entries();
-    
-    // Предгенерация
-    int pregenerate_radius = 12;
-    bool world_pregenerated = false;
-    bool world_pregeneration_scheduled = false;
-    bool world_loaded_from_disk = false;
-    bool generation_scheduled = false;
-    bool _force_full_regeneration = false;
-    
-    void pregenerate_world(const Vector3 &player_pos);
-    void generate_chunk_spiral(int center_x, int center_z, int radius);
-    
-    // Пошаговая предгенерация
-    List<Vector2i> pregen_queue;
-    int pregen_processed = 0;
-    int pregen_total = 0;
-    static const int CHUNKS_PER_FRAME = 8;
-    void _pregen_process_chunk(const Vector2i &coords);
-    
-    // Система сохранения мира
+
+    // ===== SUBSYSTEMS (composition, initialized in constructor) =====
+    VividChunkStreamer streamer;
+    VividTerrainGenerator generator;
+    VividCollisionManager collision_mgr;
+    VividTerrainPersistence persistence;
+    // Seed changes, reconfiguration, wholesale clears and the editor's static grid. Everything
+    // that discards and rebuilds the WHOLE world, as opposed to the per-frame streaming cycle.
+    VividWorldLifecycle lifecycle;
+
+    // ===== GENERATION QUEUES (kept on facade for voxel worker access) =====
+    List<VividTerrainChunk*> generation_queue;
+    std::mutex generation_queue_mutex;
+    List<VividTerrainChunk::ChunkGenerationData> background_generation_queue;
+    std::mutex background_generation_queue_mutex;
+
+    // ===== SUBSYSTEM-FACING ORCHESTRATION =====
+    void update_chunks(const Vector3 &player_position);
+    void update_streaming(const Vector2i &current_chunk);
+    void start_generation();
+    void process_background_queue();
+    void update_collisions();
+    Vector2i world_to_chunk_coords(float world_x, float world_z) const;
+    Vector2i _world_to_grid(const Vector3 &world_pos);
+    VividTerrainChunk* get_chunk_at(const Vector3 &world_pos);
+
+    // ===== VOXEL MODE =====
+    bool use_voxel_mode = true;
+    int chunk_size = 32;
+    int voxel_grid_resolution = 33;
+    int get_voxel_grid_resolution() const { return voxel_grid_resolution; }
+
+    // ===== TERRAFORMING =====
+    // World-space CSG brushes. Entry point for spells and weapon hits.
+    //
+    // Lives on the manager, not on a chunk: a brush lands in world space and normally straddles
+    // 2-4 chunks, each of which must store only its own lattice points and then be re-meshed
+    // through the claim-gate. The manager is the only object that owns both the chunk map and
+    // the gate. Per the terraform ADR, an edit is another PRODUCER of the existing meshing
+    // queue, never a path around it.
+    void deform_sphere(const Vector3 &p_world_center, float p_radius);
+    void deform_box(const Vector3 &p_world_center, const Vector3 &p_half_extents,
+                    const Basis &p_basis = Basis());
+
+    // ===== DEFORMATION TIMING (debug) =====
+    // Two numbers, reported separately because they are different problems:
+    //   * MESH LATENCY  — brush call to new mesh on screen. Includes queue wait and worker time,
+    //                     none of which stalls the frame. This is how long the crater takes to
+    //                     appear, not how much it hurts.
+    //   * COLLISION BVH — microseconds spent inside ConcavePolygonShape3D::set_faces on the MAIN
+    //                     thread. THIS is the stutter, and the number the brick work must cut.
+    // Reported by VividSparseVoxelChunk::_setup_voxel_collision, which is where the BVH is built.
+    void report_collision_rebuild(const Vector2i &p_coords, uint64_t p_bvh_usec, int p_face_count);
+    // Called by VividVoxelJobs when a chunk's post-deformation mesh reaches the screen. The
+    // manager owns the clock because it owns the brush that started it.
+    void report_remesh_applied(const Vector2i &p_coords, int p_tri_count, int p_render_mode);
+
+private:
+    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1 };
+    // Shared fan-out: world AABB -> touched chunks -> carve -> forced remesh.
+    void _apply_brush(int p_shape, const Vector3 &p_center, const Vector3 &p_extents,
+                      const Basis &p_basis);
+
+    // Chunks whose post-deformation remesh has not landed yet, and when the brush fired.
+    HashMap<Vector2i, uint64_t> deform_pending_usec;
+public:
+    void set_use_voxel_mode(bool p_enabled);
+    bool get_use_voxel_mode() const { return use_voxel_mode; }
+
+    // ===== VOXEL WORKER PIPELINE (delegated) =====
+    // The queues, the claim-gate, the task structs and the result handling all live in
+    // VividVoxelJobs now. The facade keeps only the entry points other subsystems already call
+    // by name, as one-line delegates — the streamer and the chunk nodes reach the pipeline
+    // through the manager, and changing that would ripple far past this refactor.
+    VividVoxelJobs jobs;
+
+    void queue_voxelize_chunk(const Vector2i &coords, bool p_force = false);
+    void queue_lod_upgrade(const Vector2i &coords);
+    void wait_for_workers(uint32_t p_timeout_ms = 3000);
+    void process_pending_sparse_free();
+
+    // Stops feeding the pool, aborts running tasks and blocks until none are left. Idempotent.
+    // Must run BEFORE the scene tree starts deleting chunks — see the call sites.
+    void begin_shutdown();
+    std::atomic<bool> shutting_down{false};
+
+    // ===== PERSISTENCE (delegated) =====
     VividWorldSaveSystem *save_system = nullptr;
-    
-    // Сохранение/загрузка на диск
-    String get_world_dir() const;
-    String get_chunks_dir() const;
-    bool save_chunk_to_disk(const Vector2i &coords, const PackedFloat32Array &data);
-    bool load_chunk_from_disk(const Vector2i &coords, PackedFloat32Array &out_data);
-    bool save_world_metadata();
-    bool load_world_metadata();
-    void ensure_world_directory();
-    
-    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Three-level queue system with strict throttling
-    // Level 1: instant_spawn — low LOD mesh, synchronous but very light
-    // Level 2: voxelize — density grid + Marching Cubes, MAX=1 per frame
-    // Level 3: upgrade_collision — LOD upgrade + collision, MAX=1 every 3 frames
-    static const int MAX_FINALIZE_PER_FRAME = 2;
-    static const int MAX_COLLISION_PER_FRAME = 2;  // Reduced from 4 to prevent Jolt crash
-    static const int MAX_VOXELIZE_PER_FRAME = 1;   // STRICT: Only 1 voxelize task per frame
-    static const int MAX_MESH_FINALIZE_PER_FRAME = 1;
-    static const int MAX_LOD_UPGRADE_PER_FRAME = 1; // STRICT: Only 1 upgrade per frame
-    static const int COLLISION_FRAME_INTERVAL = 3;  // Only process collision every 3 frames
-    
+    int pregenerate_radius = 12;
+
+    // ===== WORLD LIFECYCLE (delegates to `lifecycle`) =====
+    // These stay on the manager as one-line delegates on purpose: force_editor_refresh and
+    // _spawn_batch are reached by NAME via call_deferred(), and the rest are the class's
+    // established call surface. Moving the bodies out without keeping the names would break the
+    // scene silently — call_deferred resolves at runtime, so there would be no compile error.
+    void force_editor_refresh();
+    void regenerate_all_visible_chunks();
+    void spawn_all_cached_chunks();
+    void _spawn_batch();
+    void _clear_all_chunks();
+    void _reset_terrain_for_new_seed(int64_t new_seed);
+
+    void reconfigure_all_chunks();
     void set_lod_levels(int levels) { lod_levels = levels; }
     int get_lod_levels() const { return lod_levels; }
     void set_lod_threshold(float threshold) { lod_threshold = threshold; }
     float get_lod_threshold() const { return lod_threshold; }
-    
-    void _log_chunk_spawned(const Vector3 &chunk_pos);
-    
-    void _clear_all_chunks();
-    void _reset_terrain_for_new_seed(int64_t new_seed);
-    void force_editor_refresh();
-    void regenerate_all_visible_chunks();
-    
-    void spawn_all_cached_chunks();
-    void _spawn_batch();
-    static const int CHUNKS_PER_BATCH = 35;
-    List<Vector2i> spawn_queue;
-
-public:
+    // ===== GDCLASS LIFECYCLE =====
     void _process(double delta) override;
     void _ready() override;
     void _notification(int p_what);
@@ -157,133 +269,85 @@ public:
 
     VividTerrainManager();
     ~VividTerrainManager();
-    
-    // ===== ОЧЕРЕДИ ГЕНЕРАЦИИ =====
-    List<VividTerrainChunk*> generation_queue;
-    std::mutex generation_queue_mutex;
-    
-    List<VividTerrainChunk::ChunkGenerationData> background_generation_queue;
-    std::mutex background_generation_queue_mutex;
 
+    // ===== PUBLIC API (GDScript-facing, preserved) =====
     void set_biome_data(const Ref<VividBiomeData> p_data);
     void set_render_distance(int distance);
     void set_chunk_size(float size);
-    
     Ref<VividBiomeData> get_biome_data() const { return biome_data; }
     int get_render_distance() const { return render_distance; }
     float get_chunk_size() const { return chunk_size; }
 
     void set_terrain_material(const Ref<Material> p_material);
     Ref<Material> get_terrain_material() const { return terrain_material; }
-    
+
     void set_seed(int p_seed);
     int get_seed() const { return seed; }
-    
+
     void set_player_node_path(const NodePath &p_path);
     NodePath get_player_node_path() const;
-    
+
     void set_collision_radius_chunks(int val);
     int get_collision_radius_chunks() const { return collision_radius_chunks; }
-    
+
     void set_hysteresis_chunks(int val);
     int get_hysteresis_chunks() const { return hysteresis_chunks; }
-    
+
+    // Voxelization toggle
+    void set_enable_voxelization(bool p_enabled);
+    bool get_enable_voxelization() const { return enable_voxelization; }
+
+    // Heightmap collision toggle
+    void set_generate_heightmap_collisions(bool p_enabled);
+    bool get_generate_heightmap_collisions() const { return generate_heightmap_collisions; }
+
+    // Hybrid distance controls (Inspector-tunable)
+    void set_full_voxel_distance(float v);
+    float get_full_voxel_distance() const { return full_voxel_distance; }
+    void set_depth_aware_distance(float v);
+    float get_depth_aware_distance() const { return depth_aware_distance; }
+    void set_voxel_lod_distance(float v);
+    float get_voxel_lod_distance() const { return voxel_lod_distance; }
+
+    // Meshing algorithm feature flag
+    void set_voxel_mesh_algorithm(int v);
+    int get_voxel_mesh_algorithm() const { return voxel_mesh_algorithm; }
+    void set_surface_nets_sharpness(float v);
+    float get_surface_nets_sharpness() const { return surface_nets_sharpness; }
+
+    // Per-chunk / per-frame terrain logging. OFF by default: those prints go to stdout
+    // synchronously on the calling thread, and at streaming or terraforming rates that is
+    // console I/O showing up as frame stutter. One-off diagnostics (startup, seed change,
+    // shutdown) are unaffected and always print in debug builds.
+    void set_verbose_logging(bool p_enabled);
+    bool get_verbose_logging() const { return verbose_logging; }
+
     Vector3 get_player_position() const;
-    
-    // ===== ЕДИНАЯ ФУНКЦИЯ ГЕНЕРАЦИИ ДАННЫХ ЧАНКА =====
+
     PackedFloat32Array generate_chunk_data(const Vector2i &coords);
-    
-    // ===== RECONFIGURE =====
-    void reconfigure_all_chunks();
-    
-    // ===== VOXEL MODE PUBLIC API =====
-    void queue_voxelize_chunk(const Vector2i& coords);
-    void set_use_voxel_mode(bool p_enabled);
-    bool get_use_voxel_mode() const { return use_voxel_mode; }
-    
-    // ===== CHUNK SIZE CONFIGURATION =====
-    int chunk_size = 32;
-    int voxel_grid_resolution = 33;
-    int get_voxel_grid_resolution() const { return voxel_grid_resolution; }
-    
-    // ===== BATCH JOB QUEUE (main-thread) =====
-    // PROFESSIONAL NOTE: Batch cleanup/save jobs to avoid micro-freezes
-    // Jobs are processed in _process() with a limit per frame
-    struct DeferredJob {
-        enum Type { SAVE_CHUNK, CLEANUP_CHUNK };
-        Type type;
-        Vector2i coords;
-        PackedFloat32Array height_data; // For SAVE_CHUNK only
-    };
-    
-    List<DeferredJob> deferred_job_queue;
-    std::mutex deferred_job_queue_mutex;
-    static const int MAX_DEFERRED_JOBS_PER_FRAME = 4;
-    
-    // PROFESSIONAL NOTE: Add save job (called from any thread, thread-safe)
+
+    // DEAD FACADE REMOVED (2026-09-08): the manager re-exported the whole persistence API —
+    // get_world_dir / get_chunks_dir / ensure_world_directory / save_chunk_to_disk /
+    // load_chunk_from_disk / save_world_metadata / load_world_metadata — as pass-throughs that
+    // nothing ever called and nothing bound. Every real caller already goes to
+    // save_system-> or persistence-> directly. Disk layout is VividWorldSaveSystem's business;
+    // the manager had no reason to know a path exists.
+
     void enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data);
-    
-    // PROFESSIONAL NOTE: Add cleanup job (called from any thread, thread-safe)
     void enqueue_cleanup_job(const Vector2i &coords);
-    
-    // PROFESSIONAL NOTE: Process deferred jobs in main thread
     void process_deferred_jobs();
-    
-    // Кэш высот границ
-    HashMap<Vector2i, VividTerrainChunk::EdgeHeights> edge_height_cache;
-    std::mutex edge_cache_mutex;
-    
+
+    // Pregen entry point (called by name via call_deferred — must stay a bound method here).
+    // generate_chunk_spiral() removed with the facade above: the spiral lives in
+    // VividTerrainGenerator::pregenerate_world and the manager's copy was never called.
+    void pregenerate_world(const Vector3 &player_pos);
+
+    static const int CHUNKS_PER_BATCH = 35;
+    static const int MAX_FINALIZE_PER_FRAME = 4;
+
 private:
     NodePath player_node_path;
     bool verbose_logging = false;
-    
-    // ===== VOXEL MODE =====
-    bool use_voxel_mode = false;
-    
-    List<Vector2i> voxelization_queue;
-    std::mutex voxelization_queue_mutex;
-    
-    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Deduplication flags for queues
-    // Prevents the same chunk from being queued multiple times
-    HashMap<Vector2i, bool> is_queued_for_voxelize;
-    HashMap<Vector2i, bool> is_queued_for_upgrade;
-    std::mutex dedup_mutex;
-    
-    // PROFESSIONAL NOTE: Frame counter for collision throttling
-    int collision_frame_counter = 0;
-    
-    // FIX #3: Передаём chunk_id для thread-safe доступа к chunk
-    struct VoxelizationTaskData {
-        ObjectID manager_id;
-        ObjectID chunk_id;
-        Vector2i coords;
-    };
-    
-    static void _voxelize_chunk_task(void* p_userdata);
-    
-    // PROFESSIONAL NOTE (pre-alpha-0.15): Throttled per-frame voxelization dispatch
-    // Processes up to MAX_VOXELIZE_PER_FRAME items from voxelization_queue
-    void process_voxelization_queue();
-    
-    // ===== PROGRESSIVE VOXEL REFINEMENT (pre-alpha-0.15) =====
-    // Queue for LOD upgrades — chunks that have been displayed at low LOD
-    // and need to be upgraded to higher quality.
-    List<Vector2i> lod_upgrade_queue;
-    std::mutex lod_upgrade_queue_mutex;
-    
-    // PROFESSIONAL NOTE: Process LOD upgrades — throttled to MAX_LOD_UPGRADE_PER_FRAME
-    void process_lod_upgrade_queue();
-    
-    // PROFESSIONAL NOTE: Queue a chunk for LOD upgrade
-    void queue_lod_upgrade(const Vector2i &coords);
-    
-    // PROFESSIONAL NOTE: Background LOD upgrade task
-    struct LodUpgradeTaskData {
-        ObjectID manager_id;
-        ObjectID chunk_id;
-        Vector2i coords;
-    };
-    static void _lod_upgrade_task(void *p_userdata);
 };
 
 }

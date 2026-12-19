@@ -1,0 +1,90 @@
+Vivid Flux — Documentation-Only Pass (Audit Round 4) — Complete
+================================================================
+
+Session type: Documentation only (no code changes)
+Date: 2026-08-09
+Audit basis: Claude round-4 differential audit + prior rounds + user symptoms + log evidence
+
+Files modified:
+- docs/BASELINE_BEHAVIOR.md — full rewrite (256→310+ lines)
+- docs/TERRAIN_REPAIR_PLAN.md — full rewrite (404→310+ lines, restructured)
+- docs/VIVID_FLUX_CURRENT_VISION.md — terrain sections updated (359→380+ lines)
+- docs/ADR_VOXEL_Y_ORIGIN_AND_FLAT_TERRAIN.md — NEW file (decision record)
+
+================================================================
+What changed in each file
+================================================================
+
+BASELINE_BEHAVIOR.md:
+- Added §0 "Current Hybrid Pipeline Reality" (LOD modes, height pipeline, Y window, mesh paths, collision, threading, logging signatures)
+- Added §1.8 "Known Broken / Degraded" (RC-1 through RC-4 with evidence)
+- Added §1.9 "Superseded Claims" table
+- Added §6 "Architecture Rules (Contracts)" — 8 rules for future code
+- Updated §7 "Next Steps" to reference TERRAIN_REPAIR_PLAN.md
+- Preserved all prior P0-round1/round2/round3/Seam Fix/P1 work markers
+
+TERRAIN_REPAIR_PLAN.md:
+- Restructured from "previous format" to sequential work queue
+- §1: Status snapshot (what was completed, what remains)
+- §2: Symptom → Cause map (table)
+- §3: Sequential implementation order (9 items, mandatory order)
+  P0-Y → P0-STRIDE → P0-LIFE → P0-COL → P1-HIDE → P1-API → P1-BIOME → P2-QUAL → P2-SCALE
+- §4: Per-item templates with problem/evidence/options/risks/tests/scope (filled for P0-Y, P0-STRIDE, P0-LIFE, P0-COL)
+- §5: Rules of engagement for future coding agents (10 rules)
+- §6: Open questions needing human design decision (5 questions)
+- §7: Architecture roadmap (C.1–C.7, non-immediate)
+- §8: Explicit non-goals (8 items)
+- §9: Cross-references to other docs
+
+VIVID_FLUX_CURRENT_VISION.md:
+- §0 Executive summary: updated to reflect 4 confirmed root causes (RC-1–RC-4)
+- §5.6 "What is still broken": new section replacing all prior乐观 claims about Seam Fix/Y-Space
+- §6 Technical state: added RC-1–RC-4 as risks in relevant subsystems
+- §7 Confirmed tech debt: added RC-1–RC-4 as OPEN items
+- §8 Canon vs Implementation gap: added "lowland terrain stability", "thread-safety", "collision correctness" divergences
+- §10 Near-term plan: updated to P0-Y→P0-STRIDE→P0-LIFE→P0-COL order
+- §12 Definition of Ready: added RC-specific acceptance criteria
+- §13 Open questions: added 2 new terrain questions (water_level, step policy)
+
+ADR_VOXEL_Y_ORIGIN_AND_FLAT_TERRAIN.md (NEW):
+- Documents RC-2 root cause chain (7 steps)
+- Presents 3 options: A (margin under min), B (wire water_level), C (hybrid A+B deferred)
+- Recommends Option C
+- Lists code touch points for each option
+- States open question requiring human decision
+
+================================================================
+Frozen Ordered Backlog
+================================================================
+
+| Order | ID    | Title                          | Root Cause |
+|-------|-------|--------------------------------|------------|
+| 1     | P0-Y  | Vertical slack / flat-zero     | RC-2       |
+| 2     | P0-STRIDE | Unified density/mesh step  | RC-1       |
+| 3     | P0-LIFE   | Worker lifetime vs despawn | RC-3       |
+| 4     | P0-COL    | Collision flag single owner| RC-4       |
+| 5     | P1-HIDE   | Don't hide heightmap on empty mesh | — |
+| 6     | P1-API    | Dead code + dedupe helpers | — |
+| 7     | P1-BIOME  | Density API convergence   | — |
+| 8     | P2-QUAL   | Finer voxels / materials  | — |
+| 9     | P2-SCALE  | Pooling, scan cost        | — |
+
+================================================================
+Open questions needing human design decision
+================================================================
+
+1. Is `max(0)` height clamp intentional ocean floor? (blocks P0-Y approach)
+2. Should `water_level` drive clamp / shading / density? (blocks P1-BIOME)
+3. Target DEPTH_AWARE surface step policy? (blocks P0-STRIDE approach)
+4. Pool VividSparseVoxelChunk? (affects P0-LIFE design)
+5. When to remove queue_lod_upgrade dead code? (after P0-LIFE or P1-API?)
+
+================================================================
+Next coding session recommendation
+================================================================
+
+Implement P0-Y first (one P0 per session):
+- Apply Option C from ADR: margin under min (world_offset.y -= surface_depth)
+- Touch: vivid_sparse_voxel_chunk.cpp, vivid_marching_cubes_mesher.cpp
+- Verify: beach chunk at height≈0 produces non-empty mesh
+- See TERRAIN_REPAIR_PLAN.md §4 "P0-Y" for full template

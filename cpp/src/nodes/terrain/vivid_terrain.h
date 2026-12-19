@@ -8,6 +8,9 @@
 
 namespace godot {
 
+// PROFESSIONAL NOTE (Phase 2.3): DEPRECATED — legacy single-mesh terrain.
+// Replaced by VividTerrainManager + VividTerrainChunk. Kept only for
+// backward compatibility with any saved scenes; do not use in new code.
 class VividTerrain : public StaticBody3D {
     GDCLASS(VividTerrain, StaticBody3D)
 

@@ -17,6 +17,10 @@
 #include "../nodes/terrain/vivid_sparse_voxel_chunk.h"
 #include "../nodes/player/vivid_inventory_component.h"
 #include "../nodes/player/vivid_player.h"
+#include "../nodes/poi/vivid_pickup.h"
+#include "../nodes/poi/vivid_extraction_point.h"
+#include "../nodes/enemy/vivid_enemy.h"
+#include "../nodes/magic/vivid_magic_wall.h"
 
 
 #include <gdextension_interface.h>
@@ -53,7 +57,17 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     ClassDB::register_class<VividWorldSaveSystem>();
     ClassDB::register_class<VividTerrainManager>();
     ClassDB::register_class<VividPlayer>();
-    
+
+    // POI / run-loop entities (extraction)
+    ClassDB::register_class<VividPickup>();
+    ClassDB::register_class<VividExtractionPoint>();
+
+    // Combat
+    ClassDB::register_class<VividEnemy>();
+
+    // Magic forms
+    ClassDB::register_class<VividMagicWall>();
+
 }
 
 void uninitialize_vivid_flux_module(ModuleInitializationLevel p_level) {

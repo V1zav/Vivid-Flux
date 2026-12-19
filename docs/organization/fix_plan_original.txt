@@ -1,0 +1,23 @@
+# Vivid Flux — Final Unification Plan
+
+## Critical Bugs to Fix
+1. Seams между pregenerated и dynamic chunks (резкий скачок высоты)
+2. Dynamic chunks НЕ сохраняются на диск
+3. Voxel-режим не работает визуально (caves/overhangs отсутствуют)
+4. Редактор при смене сида не всегда полностью обновляется
+5. Магические числа — всё конфигурируемое
+
+## Files to Modify (по порядку)
+1. vivid_terrain_manager.h — добавить свойства, generate_chunk_data
+2. vivid_terrain_manager.cpp — унификация, seams fix, save fix
+3. vivid_world_save_system.h/cpp — save dynamic chunks, chunk_size
+4. vivid_terrain_chunk.h/cpp — seamless upgrade, cleanup
+5. vivid_sparse_voxel_chunk.h/cpp — seamless upgrade, cleanup
+6. vivid_marching_cubes_mesher.h/cpp — overlapping, isolevel
+7. vivid_biome_data.h/cpp — cave_noise nullable (если нужно)
+8. register_types.cpp — если нужно
+
+## Approach
+- Read all existing files first
+- Apply all fixes in unified code
+- Single-pass complete rewrite of each file

@@ -47,6 +47,12 @@ env = SConscript("godot-cpp/SConstruct")
 
 env.Append(CPPDEFINES=["VIVID_FLUX_MODULE"])
 
+# PROFESSIONAL NOTE (Phase 2.1): Enable verbose terrain logging in debug builds.
+# VIVID_LOG/VIVID_WARN compile to no-op in release (template_release) unless
+# VIVID_VERBOSE is explicitly defined. VIVID_ERR is always active.
+if env.get("target", "template_debug") == "template_debug":
+    env.Append(CPPDEFINES=["VIVID_VERBOSE"])
+
 # ==============================================================================
 # PROFESSIONAL NOTE: Include paths
 # ==============================================================================
@@ -63,6 +69,9 @@ env.Append(CPPPATH=[
     "#src/nodes/player",
     "#src/nodes/flux",
     "#src/nodes/spawner",
+    "#src/nodes/poi",
+    "#src/nodes/enemy",
+    "#src/nodes/magic",
 ])
 
 # ==============================================================================
@@ -80,6 +89,9 @@ sources += Glob("src/nodes/terrain/*.cpp")
 sources += Glob("src/nodes/player/*.cpp")
 sources += Glob("src/nodes/flux/*.cpp")
 sources += Glob("src/nodes/spawner/*.cpp")
+sources += Glob("src/nodes/poi/*.cpp")
+sources += Glob("src/nodes/enemy/*.cpp")
+sources += Glob("src/nodes/magic/*.cpp")
 
 # ==============================================================================
 # PROFESSIONAL NOTE: Output library path

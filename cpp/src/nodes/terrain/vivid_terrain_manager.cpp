@@ -1,5 +1,6 @@
 #include "vivid_terrain_manager.h"
 #include "vivid_terrain_chunk.h"
+#include "../../core/vivid_log.h"
 
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
@@ -18,26 +19,145 @@
 #include <cmath>
 #include <algorithm>
 #include <memory>
+#include <vector>
 #include "../../data/resources/vivid_biome_data.h"
 
 using namespace godot;
 
+// ========================================================================
+// PROFESSIONAL NOTE (regression fix + feature flags):
+//
+// ROOT CAUSE OF VOXELIZATION STOPPAGE:
+//   VividTerrainGenerator had its own `generation_queue` and
+//   `background_generation_queue` members (dual copies). Chunks pushed data
+//   to the facade's queues via `terrain_manager->background_generation_queue`,
+//   but `process_background_queue()` read from `generator.background_generation_queue`
+//   which was always empty.
+//
+// FIX:
+//   Removed dual queues from VividTerrainGenerator. Generator methods now
+//   receive the facade's queues by reference. Caller holds the mutex.
+//
+// NEW TOGGLES:
+//   enable_voxelization (default true):
+//     When false, no generation/voxelization work is enqueued.
+//     Existing heightmap meshes remain visible. Queues are cleared on toggle-off.
+//     All generation entry points (start_generation, pregenerate_world, _ready,
+//     seed change) respect this flag.
+//
+//   generate_heightmap_collisions (default true):
+//     When false, no StaticBody3D/CollisionShape3D is created for heightmap chunks.
+//     MeshInstance3D stays visible. Supports runtime toggle.
+//     When toggled off at runtime, existing collisions are removed.
+//     When toggled on at runtime, collisions are lazily created on next update.
+//
+// ========================================================================
+
+// ========================================================================
+// CONSTRUCTOR / DESTRUCTOR
+// ========================================================================
+
 VividTerrainManager::VividTerrainManager() {
     save_system = memnew(VividWorldSaveSystem);
     save_system->set_name("WorldSaveSystem");
-    UtilityFunctions::print("[TERRAIN] Constructor → save_system created (not in tree yet)");
-    
+    VIVID_LOG("[TERRAIN] Constructor → save_system created (not in tree yet)");
+
     update_timer = memnew(Timer);
     update_timer->set_wait_time(0.1);
     update_timer->set_one_shot(false);
     add_child(update_timer);
     update_timer->connect("timeout", callable_mp(this, &VividTerrainManager::_on_update_timer_timeout));
     last_player_chunk = Vector2i(999999, 999999);
+
+    // Init subsystems
+    streamer.init(this);
+    generator.init(this);
+    jobs.init(this);
+    lifecycle.init(this);
+    persistence.init(save_system);
+}
+
+VividTerrainManager::~VividTerrainManager() {
+    // One ordered teardown, and it is idempotent (CAS on shutting_down), so this is a no-op
+    // whenever WM_CLOSE_REQUEST or EXIT_TREE already ran it — which is the normal case.
+    //
+    // The destructor deliberately touches NO chunk. It used to iterate active_chunks and call
+    // into every chunk here; by the time a destructor runs, the scene tree has already given
+    // those chunks EXIT_TREE and destroyed them, so each of those calls was a use-after-free.
+    // begin_shutdown() now disconnects both sides while everything is still alive.
+    begin_shutdown();
+}
+
+// ========================================================================
+// LIFECYCLE
+// ========================================================================
+
+void VividTerrainManager::_ready() {
+    VIVID_LOG("[TERRAIN] _ready() called");
+
+    is_editor_mode = Engine::get_singleton()->is_editor_hint();
+
+    // PROFESSIONAL NOTE (voxelization fix): _process must be enabled here.
+    // Previously set_process(true) was only called from generator.pregenerate_world(),
+    // which is NOT invoked in runtime mode (start_generation only starts the timer).
+    // Without this, process_voxelization_queue() never runs and voxels never appear.
+    set_process(true);
+
+    if (!save_system->is_inside_tree()) {
+        add_child(save_system);
+        save_system->set_current_world_seed(static_cast<int64_t>(seed));
+        VIVID_LOG("[TERRAIN] _ready → save_system added to tree, seed=", seed);
+    }
+
+    VIVID_LOG("[TERRAIN] _ready() finished. Waiting for seed/biome_data to be applied from Inspector...");
+}
+
+void VividTerrainManager::_notification(int p_what) {
+    // TEARDOWN RACE (2026-09-08). The barrier in ~VividTerrainManager() was too late to help:
+    // Node::_propagate_exit_tree() notifies CHILDREN FIRST, so every chunk and every sparse
+    // voxel layer had already run cleanup_resources() / cleanup_voxel_data() — freeing the
+    // height buffers and meshes that in-flight workers were still reading — before the manager
+    // destructor ever ran. The log showed exactly that: a wall of cleanup_resources() lines,
+    // then signal 11, and no [SHUTDOWN] line at all.
+    //
+    // WM_CLOSE_REQUEST arrives while the tree is still whole, which is the only moment a
+    // barrier is worth anything. EXIT_TREE stays as a backstop for paths that never send it
+    // (SceneTree::quit() from code, the editor's Stop button on some platforms) — by then the
+    // per-chunk guards below have already done the waiting.
+    if (p_what == NOTIFICATION_WM_CLOSE_REQUEST || p_what == NOTIFICATION_EXIT_TREE) {
+        begin_shutdown();
+        return;
+    }
+
+    if (p_what == NOTIFICATION_POST_ENTER_TREE) {
+        VIVID_LOG("[TERRAIN] NOTIFICATION_POST_ENTER_TREE — all Inspector properties applied");
+
+        properties_fully_applied = true;
+
+        _connect_biome_signals();
+
+        // PROFESSIONAL NOTE: enable_voxelization controls ONLY the voxel pipeline.
+        // Heightmap generation must always be scheduled when biome_data is valid.
+
+        // PROFESSIONAL NOTE: Always schedule start_generation() when biome_data is valid.
+        // Previously this only fired when generation_scheduled || _force_full_regeneration,
+        // but those flags are false at startup when the Inspector seed matches the default (0),
+        // causing start_generation() to never be called and the timer to never start.
+        if (biome_data.is_valid()) {
+            VIVID_LOG("[TERRAIN] Scheduling start_generation() — biome_data valid");
+            call_deferred("start_generation");
+        } else {
+            VIVID_ERR("[TERRAIN] ERROR: biome_data is NULL → pregeneration skipped");
+        }
+    }
 }
 
 void VividTerrainManager::start_generation() {
+    // PROFESSIONAL NOTE: enable_voxelization controls ONLY the voxel pipeline.
+    // start_generation() drives heightmap streaming and must always run.
+
     if (is_editor_mode) {
-        UtilityFunctions::print("[EDITOR] start_generation() called — pregenerating world");
+        VIVID_LOG("[EDITOR] start_generation() called — pregenerating world");
         Vector3 start_pos = get_player_position();
         if (start_pos == Vector3()) {
             start_pos = get_global_position();
@@ -48,453 +168,335 @@ void VividTerrainManager::start_generation() {
     }
 }
 
-VividTerrainManager::~VividTerrainManager() {
-    // FIX #20: Отменяем pending voxelize tasks при уничтожении
-    {
-        std::lock_guard<std::mutex> lock(voxelization_queue_mutex);
-        voxelization_queue.clear();
-    }
-    // FIX #9: Thread-safe atomic в деструкторе
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        VividTerrainChunk *chunk = pair.value;
-        if (chunk) {
-            chunk->abort_generation.store(true);
-        }
-    }
-    active_chunks.clear();
-    for (List<VividTerrainChunk*>::Element *E = unused_chunks.front(); E; E = E->next()) {
-        VividTerrainChunk *chunk = E->get();
-        if (chunk) {
-            chunk->queue_free();
-        }
-    }
-    unused_chunks.clear();
-}
-
 // ========================================================================
-// PROFESSIONAL NOTE: ЕДИНАЯ ФУНКЦИЯ ГЕНЕРАЦИИ ДАННЫХ ЧАНКА
+// PROFESSIONAL NOTE: _process is the main-thread orchestration point.
+// Each frame, in order:
+//   1. Persistence deferred jobs
+//   2. Pregeneration queue
+//   3. Generation queue (LOD changes)
+//   4. Event-driven streaming check
+//   5. Background mesh finalization
+//   6. Voxel worker results + dispatch
+//   7. Collision management
+// All subsystem calls are sequential on main thread.
 // ========================================================================
-
-PackedFloat32Array VividTerrainManager::generate_chunk_data(const Vector2i &coords) {
-    int full_res = chunk_size + 1;
-    PackedFloat32Array data;
-    data.resize(full_res * full_res);
-    
-    if (!biome_data.is_valid()) {
-        data.fill(0.0f);
-        return data;
-    }
-    
-    float wox = (float)coords.x * chunk_size;
-    float woz = (float)coords.y * chunk_size;
-    
-    // Генерация высот для всего грида
-    for (int gz = 0; gz < full_res; gz++) {
-        for (int gx = 0; gx < full_res; gx++) {
-            data.set(gz * full_res + gx, biome_data->calculate_height(gx + wox, gz + woz));
-        }
-    }
-    
-    // FIX #7: Используем статическую функцию sync_chunk_edges
-    {
-        std::lock_guard<std::mutex> lock(edge_cache_mutex);
-        VividTerrainChunk::sync_chunk_edges(data, full_res, coords, edge_height_cache);
-    }
-    
-    // Сохраняем правый и передний край для будущих соседей
-    VividTerrainChunk::EdgeHeights edges;
-    edges.right_edge.resize(full_res);
-    edges.front_edge.resize(full_res);
-    int full_res_m1 = full_res - 1;
-    for (int z = 0; z < full_res; z++) {
-        edges.right_edge.set(z, data[z * full_res + full_res_m1]);
-    }
-    for (int x = 0; x < full_res; x++) {
-        edges.front_edge.set(x, data[full_res_m1 * full_res + x]);
-    }
-    edges.valid = true;
-    
-    {
-        std::lock_guard<std::mutex> lock(edge_cache_mutex);
-        edge_height_cache[coords] = edges;
-    }
-    
-    return data;
-}
-
 void VividTerrainManager::_process(double delta) {
+    (void)delta;
+
     if (is_editor_mode) {
         process_deferred_jobs();
         return;
     }
-    
+
     if (!is_inside_tree()) return;
-    
-    process_deferred_jobs();
-    
-    // Обработка очереди предгенерации
-    if (!pregen_queue.is_empty()) {
-        int processed_this_frame = 0;
-        while (!pregen_queue.is_empty() && processed_this_frame < CHUNKS_PER_FRAME) {
-            Vector2i coords = pregen_queue.front()->get();
-            pregen_queue.pop_front();
-            _pregen_process_chunk(coords);
-            pregen_processed++;
-            processed_this_frame++;
-        }
-        
-        if (pregen_queue.is_empty()) {
-            UtilityFunctions::print("[PREGEN] Queued pregeneration finished. Processed: ", pregen_processed, " chunks");
-            if (save_system && biome_data.is_valid()) {
-                save_system->save_world_metadata(seed, biome_data, pregenerate_radius, heightmap_cache);
-                save_system->save_biome_params(seed, biome_data);
-            }
-            world_pregenerated = true;
-            set_process(false);
-        }
+
+    // While the world is pregenerating there is no gameplay frame budget to protect, and the
+    // per-frame save cap was the throttle that stretched world generation over hundreds of
+    // frames. Burst-drain it until the queue is done.
+    const bool pregen_active = !generator.pregen_queue.is_empty();
+    persistence.process_deferred_jobs(seed, pregen_active);
+
+    // PROFESSIONAL NOTE: enable_voxelization controls ONLY the voxel pipeline.
+    // Heightmap generation, streaming, mesh creation and collisions must continue
+    // to work normally when enable_voxelization is false.
+
+    // Pregeneration queue
+    if (!generator.pregen_queue.is_empty()) {
+        generator.process_pregen_queue();
     }
-    
-    // process_generation_queue
+
+    // Generation queue (LOD changes) — pass facade's queue by reference
     {
-        const int MAX_PROCESS = 2;
-        for (int i = 0; i < MAX_PROCESS && !generation_queue.is_empty(); ++i) {
-            std::lock_guard<std::mutex> lock(generation_queue_mutex);
-            VividTerrainChunk *chunk = generation_queue.front()->get();
-            generation_queue.pop_front();
-            
-            if (ObjectDB::get_instance(chunk->get_instance_id())) {
-                chunk->generate_chunk_optimized();
-            }
-        }
+        std::lock_guard<std::mutex> lock(generation_queue_mutex);
+        generator.process_generation_queue(2, generation_queue);
     }
-    
-    // Событийный стриминг
+
+    // Event-driven streaming
     Vector3 player_pos = get_player_position();
     if (player_pos != Vector3()) {
         Vector2i current_chunk = world_to_chunk_coords(player_pos.x, player_pos.z);
-        
+
         if (current_chunk != last_player_chunk) {
             last_player_chunk = current_chunk;
             update_streaming(current_chunk);
-            UtilityFunctions::print("[STREAMING] Player entered chunk ", current_chunk, " — triggering update_streaming()");
+            VIVID_LOG_HOT("[STREAMING] Player entered chunk ", current_chunk, " — triggering update_streaming()");
         }
     }
-    
-    process_background_queue();
-    process_voxelization_queue(); // PROFESSIONAL NOTE (pre-alpha-0.15): Throttled per-frame dispatch (MAX=1)
-    process_lod_upgrade_queue();  // PROFESSIONAL NOTE (pre-alpha-0.15): Progressive LOD upgrades (MAX=1)
-    
-    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Throttled collision updates
-    // Only process collision every COLLISION_FRAME_INTERVAL frames to prevent Jolt Physics crash
-    collision_frame_counter++;
-    if (collision_frame_counter >= COLLISION_FRAME_INTERVAL) {
-        collision_frame_counter = 0;
-        update_collisions();
+
+    // Background finalize — pass facade's queue by reference
+    {
+        std::lock_guard<std::mutex> lock(background_generation_queue_mutex);
+        generator.process_background_queue(MAX_FINALIZE_PER_FRAME, background_generation_queue);
     }
+
+    // Passive LOD-maintenance scan (2026-08-11 rewrite): converge every active chunk to the
+    // render mode + voxel LOD its CURRENT distance wants, moving at most one step per pass.
+    //   - not voxelized yet, mode != HEIGHTMAP_ONLY   → queue_voxelize (dispatched at target LOD)
+    //   - voxelized, applied render mode != target     → queue_voxelize (re-mesh to switch mode)
+    //   - voxelized, applied voxel LOD != target       → enqueue a one-step LOD change
+    // A chunk already at (target mode, target LOD) does nothing — no more low->high re-climb.
+    static int passive_scan_counter = 0;
+    passive_scan_counter++;
+    if (enable_voxelization && use_voxel_mode && !is_editor_mode && passive_scan_counter % 15 == 0) {
+        Vector3 ppos = get_player_position();
+        if (ppos != Vector3()) {
+            Vector2i pchunk = world_to_chunk_coords(ppos.x, ppos.z);
+            for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+                VividTerrainChunk *ch = pair.value;
+                if (!ch || ch->is_queued_for_deletion() || !ch->is_inside_tree()) continue;
+                if (ch->generation_state.load() != VividTerrainChunk::MESH_BUILT) continue;
+
+                int dx = std::abs(pair.key.x - pchunk.x);
+                int dz = std::abs(pair.key.y - pchunk.y);
+                if (dx > render_distance + 4 || dz > render_distance + 4) continue;
+
+                int target_mode = (int)_compute_render_mode_for_chunk(pair.key);
+
+                if (!ch->is_voxelized) {
+                    // First voxelization only for chunks that actually get a voxel surface.
+                    if (target_mode != (int)HEIGHTMAP_ONLY) {
+                        queue_voxelize_chunk(pair.key);
+                    }
+                    continue;
+                }
+
+                VividSparseVoxelChunk *sv = ch->sparse_voxel_chunk;
+                if (!sv) continue;
+
+                // Render-mode change (e.g. DEPTH_AWARE <-> HEIGHTMAP_ONLY, or -> FULL_VOXEL):
+                // re-mesh through the voxelization path (the dedup guard allows it since mode differs).
+                if (sv->get_voxel_render_mode() != target_mode) {
+                    queue_voxelize_chunk(pair.key);
+                    continue;
+                }
+
+                // Same mode, voxel LOD differs from distance target → schedule a one-step change.
+                if (target_mode != (int)HEIGHTMAP_ONLY &&
+                    sv->get_current_voxel_lod() != _compute_target_voxel_lod(pair.key)) {
+                    queue_lod_upgrade(pair.key);
+                }
+            }
+        }
+    }
+
+    // Voxel worker pipeline: dispatch + finalize, in the job system's own order.
+    jobs.process_frame();
+
+    // P0-LIFE: Drain deferred sparse_voxel_chunk frees
+    jobs.process_pending_sparse_free();
+
+    // Collision throttling
+    update_collisions();
+}
+
+// ========================================================================
+// ORCHESTRATION — thin wrappers delegating to subsystems
+// ========================================================================
+
+void VividTerrainManager::update_chunks(const Vector3 &player_position) {
+    streamer.update_chunks(player_position, is_editor_mode, render_distance,
+                           hysteresis_chunks, chunk_size);
 }
 
 void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
     if (verbose_logging) {
-        UtilityFunctions::print("[STREAMING] Update triggered. Player Chunk: (", current_chunk.x, ", ", current_chunk.y, 
-            "). Active Chunks: ", active_chunks.size(), ". Pooled: ", unused_chunks.size());
+        VIVID_LOG_HOT("[STREAMING] Update triggered. Player Chunk: (", current_chunk.x, ", ", current_chunk.y,
+            "). Active Chunks: ", active_chunks.size());
     }
-    
-    int radius = is_editor_mode ? hysteresis_chunks : render_distance;
-    
-    // ШАГ 1: IDENTIFY
-    HashMap<Vector2i, bool> required_coords;
-    for (int dz = -radius; dz <= radius; dz++) {
-        for (int dx = -radius; dx <= radius; dx++) {
-            required_coords[Vector2i(current_chunk.x + dx, current_chunk.y + dz)] = true;
-        }
-    }
-    
-    // ШАГ 2: EVICTION
-    List<Vector2i> chunks_to_evict;
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        if (!required_coords.has(pair.key)) {
-            chunks_to_evict.push_back(pair.key);
-        }
-    }
-    
-    for (const Vector2i &coords : chunks_to_evict) {
-        // FIX #16: Batch save через очередь deferred jobs
-        if (save_system) {
-            std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-            if (heightmap_cache.has(coords)) {
-                enqueue_save_job(coords, heightmap_cache[coords]);
-            }
-        }
-        
-        if (active_chunks.has(coords)) {
-            VividTerrainChunk *chunk = active_chunks[coords];
-            if (chunk) {
-                // FIX #9: Thread-safe atomic через .store()
-                chunk->abort_generation.store(true);
-                chunk->is_generating.store(false);
-                chunk->remove_collision();
-                chunk->generation_state.store(VividTerrainChunk::PENDING);
-                if (chunk->is_inside_tree()) {
-                    remove_child(chunk);
-                }
-                return_chunk_to_pool(chunk);
-            }
-            active_chunks.erase(coords);
-        }
-    }
-    
-    if (!chunks_to_evict.is_empty()) {
-        UtilityFunctions::print("[STREAMING] Evicted ", chunks_to_evict.size(), " chunks");
-    }
-    
-    // ШАГ 3: ACQUISITION
-    int spawned = 0;
-    int loaded_from_disk = 0;
-    int generated_new = 0;
-    int expected_size = chunk_size + 1;
-    expected_size *= expected_size;
-    
-    for (int dz = -radius; dz <= radius; dz++) {
-        for (int dx = -radius; dx <= radius; dx++) {
-            Vector2i coords(current_chunk.x + dx, current_chunk.y + dz);
-            
-            if (active_chunks.has(coords)) continue;
-            
-            String source = "GENERATION";
-            
-            bool loaded = false;
-            if (save_system) {
-                PackedFloat32Array disk_data;
-                if (save_system->load_chunk(seed, coords, disk_data) && disk_data.size() == expected_size) {
-                    std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-                    heightmap_cache[coords] = disk_data;
-                    heightmap_cache_lru.push_back(coords);
-                    loaded = true;
-                    loaded_from_disk++;
-                    source = "DISK";
-                }
-            }
-            
-            if (!loaded) {
-                generated_new++;
-            }
-            
-            Vector3 player_pos = get_player_position();
-            spawn_chunk(coords.x, coords.y, player_pos);
-            spawned++;
-        }
-    }
-    
-    UtilityFunctions::print("[STREAMING] Acquisition complete: ", spawned, " chunks (", 
-        loaded_from_disk, " from disk, ", generated_new, " new)");
-    
-    // ШАГ 4: VOXELIZATION
-    if (use_voxel_mode && !is_editor_mode) {
-        for (int dz = -radius; dz <= radius; dz++) {
-            for (int dx = -radius; dx <= radius; dx++) {
-                Vector2i coords(current_chunk.x + dx, current_chunk.y + dz);
-                if (active_chunks.has(coords)) {
-                    queue_voxelize_chunk(coords);
-                }
-            }
-        }
-    }
-    
-    // ШАГ 5: DYNAMIC LOD REFRESH
-    Vector3 player_pos = get_player_position();
-    if (player_pos != Vector3()) {
-        for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-            VividTerrainChunk *chunk = pair.value;
-            if (!chunk || !chunk->is_inside_tree()) continue;
-            
-            float chunk_min_x = pair.key.x * chunk_size;
-            float chunk_min_z = pair.key.y * chunk_size;
-            float closest_x = player_pos.x < chunk_min_x ? chunk_min_x : (player_pos.x > chunk_min_x + chunk_size ? chunk_min_x + chunk_size : player_pos.x);
-            float closest_z = player_pos.z < chunk_min_z ? chunk_min_z : (player_pos.z > chunk_min_z + chunk_size ? chunk_min_z + chunk_size : player_pos.z);
-            float distance = player_pos.distance_to(Vector3(closest_x, player_pos.y, closest_z));
-            
-            int new_lod = calculate_lod_level(distance);
-            int old_lod = chunk->get_lod_level();
-            
-            if (new_lod != old_lod) {
-                chunk->set_lod_level(new_lod);
-                UtilityFunctions::print("[LOD] Chunk ", pair.key, " ", old_lod, " -> ", new_lod, " dist=", distance);
-                
-                if (!chunk->is_generating.load()) {
-                    chunk->is_generating.store(true);
-                    generation_queue.push_back(chunk);
-                }
-            }
-        }
-    }
-    
-    // ШАГ 6: IMMEDIATE COLLISION
-    int collision_updated = 0;
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        VividTerrainChunk *chunk = pair.value;
-        if (!chunk || !chunk->is_inside_tree()) continue;
-        if (chunk->generation_state.load() != VividTerrainChunk::MESH_BUILT) continue;
-        
-        int chunk_lod = chunk->get_lod_level();
-        
-        if (chunk_lod <= 1) {
-            if (!chunk->has_collision_node() && chunk_lod == 0) {
-                chunk->create_collision();
-                UtilityFunctions::print("[PHYSICS] Collision updated for Chunk ", pair.key, " at LOD [", chunk_lod, "]");
-                collision_updated++;
-            } else if (chunk->has_collision_node() && chunk_lod > 0) {
-                chunk->remove_collision();
-            }
-        } else {
-            if (chunk->has_collision_node()) {
-                chunk->remove_collision();
-            }
-        }
-    }
-    
-    if (collision_updated > 0) {
-        UtilityFunctions::print("[PHYSICS] Updated collisions for ", collision_updated, " chunks");
-    }
-    
-    // ШАГ 7: GROUND DETECTION
-    if (player_pos != Vector3()) {
-        Vector2i player_chunk = world_to_chunk_coords(player_pos.x, player_pos.z);
-        if (active_chunks.has(player_chunk)) {
-            VividTerrainChunk *chunk = active_chunks[player_chunk];
-            if (chunk && !chunk->has_collision_node()) {
-                UtilityFunctions::print("[WARNING] Player on unbaked chunk (", player_chunk.x, ", ", player_chunk.y, ")!");
-            }
-        }
-    }
+
+    streamer.update_streaming(current_chunk, is_editor_mode, render_distance,
+                              hysteresis_chunks, chunk_size, seed,
+                              use_voxel_mode ? 1 : 0, collision_radius_chunks);
 }
 
 void VividTerrainManager::process_background_queue() {
-    int finalized = 0;
-    while (finalized < MAX_FINALIZE_PER_FRAME) {
-        std::lock_guard<std::mutex> lock(background_generation_queue_mutex);
-        if (background_generation_queue.is_empty()) break;
-        VividTerrainChunk::ChunkGenerationData data = background_generation_queue.front()->get();
-        background_generation_queue.pop_front();
-        VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(ObjectDB::get_instance(data.chunk_id));
-        // FIX #24: Проверка chunk_id корреляции
-        if (!chunk || chunk->is_queued_for_deletion() || chunk->abort_generation.load() || !chunk->is_inside_tree()) {
-            UtilityFunctions::print("[TERRAIN] Chunk invalid/aborted, skipping finalize");
-            continue;
-        }
-        if (chunk->generation_state.load() != VividTerrainChunk::DATA_READY) continue;
-        chunk->finalize_chunk_mesh(data);
-        if (data.edge_heights.valid) {
-            std::lock_guard<std::mutex> elock(edge_cache_mutex);
-            edge_height_cache[chunk->get_chunk_coords()] = data.edge_heights;
-        }
-        finalized++;
-    }
+    std::lock_guard<std::mutex> lock(background_generation_queue_mutex);
+    generator.process_background_queue(MAX_FINALIZE_PER_FRAME, background_generation_queue);
 }
 
 void VividTerrainManager::update_collisions() {
+    // P0-COL-2: The flag gates CREATION of heightmap colliders only.
+    // Cleanup of existing heightmap colliders must still run while the flag is
+    // OFF (fixes phantom heightmap colliders from MEMORY_CACHE restore / pregen).
+    collision_mgr.heightmap_collisions_enabled = generate_heightmap_collisions;
+
+    if (!generate_heightmap_collisions) {
+        // P0-COL-2: No creation while flag is OFF, but still remove heightmap
+        // colliders that exist (e.g. created before inspector property applied).
+        // FULL_VOXEL voxel collision bodies on VividSparseVoxelChunk are untouched.
+        int removed_count = 0;
+        for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+            VividTerrainChunk *chunk = pair.value;
+            if (chunk && chunk->is_inside_tree() && chunk->generation_state.load() == VividTerrainChunk::MESH_BUILT && chunk->has_collision_node()) {
+                chunk->remove_collision();
+                removed_count++;
+            }
+        }
+        if (removed_count > 0) {
+            VIVID_LOG_HOT("[COLLISION] heightmap collisions disabled — removed ", removed_count, " existing heightmap collider(s)");
+        }
+        return;
+    }
+
     Vector3 player_pos = get_player_position();
     if (player_pos == Vector3()) return;
-    
+
     Vector2i player_chunk = world_to_chunk_coords(player_pos.x, player_pos.z);
-    int processed = 0;
-    const float radius_sq = (collision_radius_chunks * chunk_size) * (collision_radius_chunks * chunk_size);
-    const float hyst_sq = (hysteresis_chunks * chunk_size) * (hysteresis_chunks * chunk_size);
-    
-    for (int dz = -collision_radius_chunks; dz <= collision_radius_chunks && processed < MAX_COLLISION_PER_FRAME; dz++) {
-        for (int dx = -collision_radius_chunks; dx <= collision_radius_chunks && processed < MAX_COLLISION_PER_FRAME; dx++) {
-            Vector2i coords(player_chunk.x + dx, player_chunk.y + dz);
-            
-            if (!active_chunks.has(coords)) continue;
-            
-            VividTerrainChunk *chunk = active_chunks[coords];
-            if (!chunk) continue;
-            if (chunk->generation_state.load() != VividTerrainChunk::MESH_BUILT) continue;
-            
-            if (chunk->get_lod_level() != 0) {
-                if (chunk->has_collision_node()) { chunk->remove_collision(); processed++; }
-                continue;
-            }
-            
-            if (!chunk->is_inside_tree()) continue;
-            
-            Vector3 chunk_center = chunk->get_global_position() + Vector3(chunk_size * 0.5f, 0.0f, chunk_size * 0.5f);
-            float dist_sq = player_pos.distance_squared_to(chunk_center);
-            
-            if (dist_sq <= radius_sq && !chunk->has_collision_node()) {
-                chunk->create_collision();
-                UtilityFunctions::print("[COLLISION] Created for chunk ", chunk->get_chunk_coords());
-                processed++;
-            } else if (dist_sq > hyst_sq && chunk->has_collision_node()) {
-                chunk->remove_collision();
-                UtilityFunctions::print("[COLLISION] Removed for chunk ", chunk->get_chunk_coords());
-                processed++;
-            }
+
+    collision_mgr.update_collisions(player_pos, player_chunk, active_chunks,
+                                    collision_radius_chunks, hysteresis_chunks, chunk_size);
+}
+
+void VividTerrainManager::pregenerate_world(const Vector3 &player_pos) {
+    // PROFESSIONAL NOTE: Pregeneration generates heightmap data — it must NOT be
+    // gated on enable_voxelization (which controls only the voxel pipeline).
+    generator.pregenerate_world(player_pos, is_editor_mode, seed,
+                                hysteresis_chunks, pregenerate_radius);
+}
+
+// ========================================================================
+// HYBRID VOXEL MODE HELPERS
+// ========================================================================
+
+float VividTerrainManager::get_chunk_distance_to_player(const Vector2i& coords) const {
+    Vector3 player_pos = get_player_position();
+    if (player_pos == Vector3()) return 1000.0f;
+
+    float chunk_center_x = (float)coords.x * chunk_size + chunk_size * 0.5f;
+    float chunk_center_z = (float)coords.y * chunk_size + chunk_size * 0.5f;
+
+    float dx = player_pos.x - chunk_center_x;
+    float dz = player_pos.z - chunk_center_z;
+
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+VoxelRenderMode VividTerrainManager::_compute_render_mode_for_chunk(const Vector2i& coords) const {
+    float dist = get_chunk_distance_to_player(coords);
+    float chunk_dist = dist / (float)chunk_size;
+
+    if (chunk_dist < full_voxel_distance) return FULL_VOXEL;
+    if (chunk_dist < depth_aware_distance) return DEPTH_AWARE;
+    return HEIGHTMAP_ONLY;
+}
+
+// PROFESSIONAL NOTE (LOD lifecycle, 2026-08-11): the target voxel LOD is a pure function
+// of distance. FULL_VOXEL chunks are always finest (0). Inside the DEPTH_AWARE band the LOD
+// steps one level coarser every `voxel_lod_distance` chunks. Chunks are meshed DIRECTLY at
+// this target (no low->high climb), and LOD maintenance moves one step toward it in either
+// direction — so a chunk already at its target does no work.
+int VividTerrainManager::_compute_target_voxel_lod(const Vector2i& coords) const {
+    float chunk_dist = get_chunk_distance_to_player(coords) / (float)chunk_size;
+    // FULL_VOXEL ring: finest detail (step=1). It also carries collision.
+    if (chunk_dist < full_voxel_distance) return VividSparseVoxelChunk::MAX_VOXEL_LOD; // 0
+    // DEPTH_AWARE band: drop one LOD level every `voxel_lod_distance` chunks.
+    //
+    // SEAM FIX (2026-09-08): this used to start at LOD 1, one level coarser than the
+    // FULL_VOXEL ring, so the very first DEPTH_AWARE chunk always meshed at step=2 against a
+    // step=1 neighbour. Two chunks meshed at different steps sample different world positions
+    // along their shared border, so their surfaces cannot line up — that is the crack that
+    // survived the halo fix, and it sat exactly where the player stands (full_voxel_distance
+    // is only a couple of chunks out). Marching Cubes has the same defect; it is a property of
+    // mixed-resolution neighbours, not of the mesher.
+    //
+    // Now the band starts at LOD 0 and `voxel_lod_distance` alone decides where it coarsens:
+    // set it wider than the visible radius for a seam-free band (more geometry), narrower to
+    // trade geometry for a visible LOD boundary further out. DEPTH_AWARE still skips voxel
+    // collision — that is the render MODE, independent of this step.
+    float step = (voxel_lod_distance < 0.01f) ? 1.0f : voxel_lod_distance;
+    int lod = (int)((chunk_dist - full_voxel_distance) / step);
+    if (lod < 0) lod = 0;
+    if (lod > VividSparseVoxelChunk::INITIAL_VOXEL_LOD) lod = VividSparseVoxelChunk::INITIAL_VOXEL_LOD;
+    return lod;
+}
+
+// ========================================================================
+// GENERATION DATA
+// ========================================================================
+
+PackedFloat32Array VividTerrainManager::generate_chunk_data(const Vector2i &coords) {
+    return generator.generate_chunk_data(coords, chunk_size, biome_data);
+}
+
+// ========================================================================
+// CHUNK COORDINATE HELPERS
+// ========================================================================
+
+Vector2i VividTerrainManager::world_to_chunk_coords(float world_x, float world_z) const {
+    return Vector2i((int)floor(world_x / chunk_size), (int)floor(world_z / chunk_size));
+}
+
+Vector2i VividTerrainManager::_world_to_grid(const Vector3 &world_pos) {
+    return world_to_chunk_coords(world_pos.x, world_pos.z);
+}
+
+VividTerrainChunk* VividTerrainManager::get_chunk_at(const Vector3 &world_pos) {
+    Vector2i grid_coords = _world_to_grid(world_pos);
+    if (active_chunks.has(grid_coords)) return active_chunks[grid_coords];
+    return nullptr;
+}
+
+// ========================================================================
+// CACHE EVICTION
+// ========================================================================
+
+void VividTerrainManager::_evict_old_cache_entries() {
+    std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
+
+    if (heightmap_cache.size() <= MAX_CACHE_SIZE) return;
+
+    int to_evict = heightmap_cache.size() - MAX_CACHE_SIZE;
+    VIVID_LOG_HOT("[CACHE-EVICT] Cache size ", heightmap_cache.size(), " exceeds MAX ",
+        MAX_CACHE_SIZE, " — evicting ", to_evict, " oldest entries");
+
+    for (int i = 0; i < to_evict && !heightmap_cache_lru.is_empty(); i++) {
+        Vector2i oldest = heightmap_cache_lru.front()->get();
+        heightmap_cache_lru.pop_front();
+
+        if (heightmap_cache.has(oldest)) {
+            heightmap_cache.erase(oldest);
+
+            std::lock_guard<std::mutex> elock(edge_cache_mutex);
+            edge_height_cache.erase(oldest);
         }
     }
+
+    VIVID_LOG_HOT("[CACHE-EVICT] Eviction complete — cache size now ", heightmap_cache.size());
 }
 
-VividTerrainChunk* VividTerrainManager::get_unused_chunk() {
-    if (unused_chunks.is_empty()) return nullptr;
-    VividTerrainChunk *chunk = unused_chunks.front()->get();
-    unused_chunks.pop_front();
-    return chunk;
-}
+// ========================================================================
+// CLEAR / RESET / RECONFIGURE
+// ========================================================================
 
-void VividTerrainManager::return_chunk_to_pool(VividTerrainChunk *chunk) {
-    if (chunk) {
-        // FIX #9: Thread-safe atomic через .store()
-        chunk->abort_generation.store(true);
-        chunk->is_generating.store(false);
-        chunk->remove_collision();
-        chunk->generation_state.store(VividTerrainChunk::PENDING);
-        chunk->hide();
-        unused_chunks.push_back(chunk);
-    }
-}
+// ========================================================================
+// WORLD LIFECYCLE — delegates to VividWorldLifecycle
+//
+// The bodies moved to vivid_world_lifecycle.cpp; these wrappers stay because Godot resolves
+// call_deferred("force_editor_refresh") and call_deferred("_spawn_batch") by NAME at runtime.
+// Deleting them would compile cleanly and break the scene at runtime.
+// ========================================================================
 
-void VividTerrainManager::_ready() {
-    UtilityFunctions::print("[TERRAIN] _ready() called");
+void VividTerrainManager::_clear_all_chunks() { lifecycle.clear_all_chunks(); }
+void VividTerrainManager::_reset_terrain_for_new_seed(int64_t new_seed) { lifecycle.reset_for_new_seed(new_seed); }
+void VividTerrainManager::reconfigure_all_chunks() { lifecycle.reconfigure_all_chunks(); }
+void VividTerrainManager::regenerate_all_visible_chunks() { lifecycle.regenerate_all_visible_chunks(); }
+void VividTerrainManager::force_editor_refresh() { lifecycle.force_editor_refresh(); }
+void VividTerrainManager::spawn_all_cached_chunks() { lifecycle.spawn_all_cached_chunks(); }
+void VividTerrainManager::_spawn_batch() { lifecycle.spawn_batch(); }
 
-    is_editor_mode = Engine::get_singleton()->is_editor_hint();
-
-    if (!save_system->is_inside_tree()) {
-        add_child(save_system);
-        // FIX #17: Правильно инициализируем current_world_seed через публичный сеттер
-        save_system->set_current_world_seed(static_cast<int64_t>(seed));
-        UtilityFunctions::print("[TERRAIN] _ready → save_system added to tree, seed=", seed);
-    }
-
-    UtilityFunctions::print("[TERRAIN] _ready() finished. Waiting for seed/biome_data to be applied from Inspector...");
-}
-
-void VividTerrainManager::_notification(int p_what) {
-    if (p_what == NOTIFICATION_POST_ENTER_TREE) {
-        UtilityFunctions::print("[TERRAIN] NOTIFICATION_POST_ENTER_TREE — all Inspector properties applied");
-        
-        properties_fully_applied = true;
-        
-        _connect_biome_signals();
-        
-        if (biome_data.is_valid() && (generation_scheduled || _force_full_regeneration)) {
-            UtilityFunctions::print("[PREGEN] Generation scheduled flag is set — calling start_generation()");
-            call_deferred("start_generation");
-        } else if (!biome_data.is_valid()) {
-            UtilityFunctions::printerr("[TERRAIN] ERROR: biome_data is NULL → pregeneration skipped");
-        } else {
-            UtilityFunctions::print("[TERRAIN] generation_scheduled=false — waiting for set_seed()/set_biome_data()");
-        }
-    }
-}
+// ========================================================================
+// BIOME SIGNALS
+// ========================================================================
 
 void VividTerrainManager::_connect_biome_signals() {
     if (biome_data.is_null()) return;
-    
+
     Callable biome_changed_callable = callable_mp(this, &VividTerrainManager::_on_biome_data_changed);
     if (biome_data->is_connected("changed", biome_changed_callable)) {
         biome_data->disconnect("changed", biome_changed_callable);
     }
     biome_data->connect("changed", biome_changed_callable);
-    
+
     Ref<FastNoiseLite> noise = biome_data->get_base_noise();
     if (noise.is_valid()) {
         Callable noise_changed_callable = callable_mp(this, &VividTerrainManager::_on_noise_changed);
@@ -509,7 +511,7 @@ void VividTerrainManager::_on_update_timer_timeout() {
     if (is_editor_mode) {
         return;
     }
-    
+
     Vector3 player_pos = get_player_position();
     if (player_pos == Vector3()) return;
     Vector2i player_chunk = world_to_chunk_coords(player_pos.x, player_pos.z);
@@ -518,818 +520,61 @@ void VividTerrainManager::_on_update_timer_timeout() {
     notify_property_list_changed();
 }
 
-void VividTerrainManager::update_chunks(const Vector3 &player_position) {
-    Vector2i player_chunk = world_to_chunk_coords(player_position.x, player_position.z);
-    int chunks_created_this_frame = 0;
-    const int MAX_SPAWN_PER_FRAME = 5;
-
-    int effective_radius = is_editor_mode ? hysteresis_chunks : render_distance;
-
-    for (int z = -effective_radius; z <= effective_radius; z++) {
-        for (int x = -effective_radius; x <= effective_radius; x++) {
-            Vector2i coords(player_chunk.x + x, player_chunk.y + z);
-            if (!active_chunks.has(coords)) {
-                if (chunks_created_this_frame < MAX_SPAWN_PER_FRAME) {
-                    spawn_chunk(coords.x, coords.y, player_position);
-                    chunks_created_this_frame++;
-                }
-            } else {
-                VividTerrainChunk *chunk = active_chunks[coords];
-                if (chunk) {
-                    float chunk_min_x = coords.x * chunk_size;
-                    float chunk_min_z = coords.y * chunk_size;
-                    float chunk_max_x = chunk_min_x + chunk_size;
-                    float chunk_max_z = chunk_min_z + chunk_size;
-                    float closest_x = player_position.x < chunk_min_x ? chunk_min_x : (player_position.x > chunk_max_x ? chunk_max_x : player_position.x);
-                    float closest_z = player_position.z < chunk_min_z ? chunk_min_z : (player_position.z > chunk_max_z ? chunk_max_z : player_position.z);
-                    float distance = player_position.distance_to(Vector3(closest_x, player_position.y, closest_z));
-                    int current_lod = calculate_lod_level(distance);
-                    if (chunk->get_lod_level() != current_lod) {
-                        int old_lod = chunk->get_lod_level();
-                        chunk->set_lod_level(current_lod);
-                        UtilityFunctions::print("[LOD] Chunk ", coords, " ", old_lod, " -> ", current_lod, " dist=", distance);
-                        if (!chunk->is_generating.load()) {
-                            chunk->is_generating.store(true);
-                            generation_queue.push_back(chunk);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    List<Vector2i> chunks_to_remove;
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        if (!is_chunk_visible(pair.key.x, pair.key.y, player_chunk.x, player_chunk.y)) {
-            chunks_to_remove.push_back(pair.key);
-        }
-    }
-    for (const Vector2i &coords : chunks_to_remove) {
-        despawn_chunk(coords.x, coords.y);
-    }
+void VividTerrainManager::_on_biome_data_changed() {
+    if (update_pending) return;
+    update_pending = true;
+    call_deferred("_do_deferred_update");
 }
 
-void VividTerrainManager::spawn_chunk(int x, int z, const Vector3 &player_pos) {
-    VividTerrainChunk *chunk = get_unused_chunk();
-    if (!chunk) chunk = memnew(VividTerrainChunk);
-    chunk->set_chunk_size(chunk_size);
-    chunk->set_biome_data(biome_data);
-    chunk->set_chunk_coords(Vector2i(x, z));
-    chunk->set_terrain_manager(this);
+void VividTerrainManager::_on_noise_changed() { _on_biome_data_changed(); }
 
-    float chunk_min_x = x * chunk_size;
-    float chunk_min_z = z * chunk_size;
-    float chunk_max_x = chunk_min_x + chunk_size;
-    float chunk_max_z = chunk_min_z + chunk_size;
-    float closest_x = player_pos.x < chunk_min_x ? chunk_min_x : (player_pos.x > chunk_max_x ? chunk_max_x : player_pos.x);
-    float closest_z = player_pos.z < chunk_min_z ? chunk_min_z : (player_pos.z > chunk_max_z ? chunk_max_z : player_pos.z);
-    float dist = player_pos.distance_to(Vector3(closest_x, player_pos.y, closest_z));
-    int lod = calculate_lod_level(dist);
-    chunk->set_lod_level(lod);
-    if (terrain_material.is_valid()) chunk->set_material_override(terrain_material);
+void VividTerrainManager::_do_deferred_update() {
+    update_pending = false;
+    if (!is_inside_tree()) return;
 
-    Vector2i coords(x, z);
-    int expected_size = (chunk_size + 1) * (chunk_size + 1);
-    bool data_loaded = false;
-    String data_source = "NONE";
-    
+    if (biome_setup_in_progress) {
+        VIVID_LOG("[BIOME] Deferred update skipped (setup in progress)");
+        return;
+    }
+
+    if (save_system && biome_data.is_valid()) {
+        if (save_system->validate_biome_compatibility(seed, biome_data)) {
+            VIVID_LOG("[BIOME] Deferred update — biome_hash MATCHES saved → no invalidation needed");
+            return;
+        }
+
+        VIVID_LOG("[BIOME] Biome hash CHANGED → deleting world folder (seed ", seed, ")");
+        save_system->delete_world_folder(seed);
+    }
     {
         std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-        bool has_cache = heightmap_cache.has(coords);
-        bool valid_cache = has_cache && heightmap_cache[coords].size() == expected_size;
-        
-        if (valid_cache) {
-            chunk->set_cached_heightmap(heightmap_cache[coords]);
-            data_loaded = true;
-            data_source = "MEMORY_CACHE";
-            
-            heightmap_cache_lru.erase(coords);
-            heightmap_cache_lru.push_back(coords);
-        }
-    }
-    
-    if (!data_loaded && save_system) {
-        PackedFloat32Array disk_data;
-        if (save_system->load_chunk(seed, coords, disk_data) && disk_data.size() == expected_size) {
-            chunk->set_cached_heightmap(disk_data);
-            std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-            heightmap_cache[coords] = disk_data;
-            heightmap_cache_lru.push_back(coords);
-            data_loaded = true;
-            data_source = "DISK";
-        }
-    }
-    
-    if (!data_loaded) {
-        data_source = "GENERATION";
-    }
-
-    // FIX #9: Thread-safe atomic через .store()
-    chunk->abort_generation.store(false);
-    chunk->is_generating.store(false);
-    chunk->show();
-    add_child(chunk);
-    active_chunks[Vector2i(x, z)] = chunk;
-    chunk->set_position(Vector3(static_cast<float>(x) * chunk_size, 0.0f, static_cast<float>(z) * chunk_size));
-    UtilityFunctions::print("[CHUNK] Spawning (", x, ", ", z, "). Source: [", data_source, "] LOD=", lod, " dist=", dist);
-    chunk->generate_chunk_optimized();
-    
-    if (use_voxel_mode && !is_editor_mode) {
-        queue_voxelize_chunk(coords);
-    }
-}
-
-void VividTerrainManager::_log_chunk_spawned(const Vector3 &chunk_pos) {}
-
-void VividTerrainManager::_clear_all_chunks() {
-    UtilityFunctions::print("[SEED] _clear_all_chunks() — removing all VividTerrainChunk children");
-    
-    {
-        std::lock_guard<std::mutex> lock(generation_queue_mutex);
-        generation_queue.clear();
-        UtilityFunctions::print("[SEED] generation_queue cleared");
-    }
-    {
-        std::lock_guard<std::mutex> lock(background_generation_queue_mutex);
-        background_generation_queue.clear();
-        UtilityFunctions::print("[SEED] background_generation_queue cleared");
-    }
-    
-    // FIX #9: Thread-safe atomic через .store()
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        VividTerrainChunk *chunk = pair.value;
-        if (chunk) {
-            chunk->abort_generation.store(true);
-            chunk->is_generating.store(false);
-        }
-    }
-    
-    TypedArray<Node> children = get_children();
-    int removed = 0;
-    for (int i = 0; i < children.size(); i++) {
-        Node *child = Object::cast_to<Node>(children[i]);
-        if (child && child->is_class("VividTerrainChunk")) {
-            VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(child);
-            if (chunk) {
-                chunk->abort_generation.store(true);
-                chunk->is_generating.store(false);
-                chunk->remove_collision();
-            }
-            child->queue_free();
-            removed++;
-        }
-    }
-    
-    active_chunks.clear();
-    unused_chunks.clear();
-    spawn_queue.clear();
-    
-    UtilityFunctions::print("[SEED] _clear_all_chunks() — removed ", removed, " chunks, active_chunks cleared");
-}
-
-void VividTerrainManager::_reset_terrain_for_new_seed(int64_t new_seed) {
-    int64_t old_seed = _current_seed;
-    UtilityFunctions::print("[SEED] _reset_terrain_for_new_seed(", new_seed, ") — old_seed=", old_seed);
-    
-    if (save_system && old_seed >= 0 && old_seed != new_seed) {
-        save_system->clear_caches_for_seed(old_seed);
-        UtilityFunctions::print("[SEED] Cleared caches for old seed ", old_seed);
-    }
-    
-    _clear_all_chunks();
-    
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex);
         heightmap_cache.clear();
-        edge_height_cache.clear();
-        UtilityFunctions::print("[SEED] heightmap_cache + edge_height_cache cleared (under cache_mutex)");
     }
-    
-    if (biome_data.is_valid()) {
-        biome_data->set_master_seed(static_cast<int>(new_seed));
-        UtilityFunctions::print("[SEED] biome_data->set_master_seed(", new_seed, ")");
-    }
-    
-    // FIX #17: Обновляем current_world_seed при смене мира
-    _current_seed = new_seed;
-    
-    // Обновляем save_system seed
-    if (save_system) {
-        save_system->set_current_world_seed(new_seed);
-    }
-    
-    world_pregenerated = false;
-    world_loaded_from_disk = false;
-    generation_scheduled = false;
-    _force_full_regeneration = true;
-    last_player_chunk = Vector2i(999999, 999999);
-    
-    pregen_queue.clear();
-    pregen_processed = 0;
-    pregen_total = 0;
-    
-    if (is_editor_mode) {
-        UtilityFunctions::print("[SEED] Editor mode — calling regenerate_all_visible_chunks()");
-        regenerate_all_visible_chunks();
-    } else {
-        Vector3 start_pos = get_player_position();
-        if (start_pos == Vector3()) {
-            start_pos = Vector3(0, 20, 0);
-        }
-        UtilityFunctions::print("[SEED] Runtime — calling pregenerate_world() directly");
-        pregenerate_world(start_pos);
-    }
-    
-    notify_property_list_changed();
-    
-    UtilityFunctions::print("[SEED] _reset_terrain_for_new_seed(", new_seed, ") — DONE");
-}
-
-void VividTerrainManager::regenerate_all_visible_chunks() {
-    if (!is_editor_mode) return;
-    
-    UtilityFunctions::print("[REGEN] regenerate_all_visible_chunks() — forcing full re-spawn");
-    
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex);
-        if (!heightmap_cache.is_empty()) {
-            UtilityFunctions::print("[REGEN] WARNING: heightmap_cache not empty after clear! Forcing clear again.");
-            heightmap_cache.clear();
-        }
-    }
-    
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        VividTerrainChunk *chunk = pair.value;
-        if (chunk) {
-            chunk->abort_generation.store(true);
-            chunk->is_generating.store(false);
-            chunk->remove_collision();
-            if (chunk->is_inside_tree()) {
-                remove_child(chunk);
-            }
-            chunk->queue_free();
-        }
-    }
-    active_chunks.clear();
-    
-    int radius = hysteresis_chunks;
-    Vector3 editor_pos(0, 0, 0);
-    int total_needed = (radius * 2 + 1) * (radius * 2 + 1);
-    
-    UtilityFunctions::print("[REGEN] Generating ", total_needed, " chunks for radius ", radius);
-    
-    for (int x = -radius; x <= radius; x++) {
-        for (int z = -radius; z <= radius; z++) {
-            Vector2i coords(x, z);
-            _pregen_process_chunk(coords);
-            spawn_chunk(x, z, editor_pos);
-        }
-    }
-    
-    UtilityFunctions::print("[REGEN] regenerate_all_visible_chunks() — DONE. Active: ", active_chunks.size());
-    
-    notify_property_list_changed();
-    emit_signal("property_list_changed");
-}
-
-void VividTerrainManager::force_editor_refresh() {
-    if (!is_editor_mode) return;
-    
-    bool force_regen = _force_full_regeneration;
-    if (force_regen) {
-        _force_full_regeneration = false;
-        UtilityFunctions::print("[EDITOR] FORCE FULL REGENERATION after seed change — generating all chunks");
-    } else {
-        UtilityFunctions::print("[EDITOR] World locked at (0,0,0). Spawning static grid...");
-    }
-    
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        VividTerrainChunk *chunk = pair.value;
-        if (chunk) {
-            chunk->abort_generation.store(true);
-            chunk->is_generating.store(false);
-            {
-                std::lock_guard<std::mutex> lock(generation_queue_mutex);
-                generation_queue.erase(chunk);
-            }
-            chunk->remove_collision();
-            chunk->generation_state.store(VividTerrainChunk::PENDING);
-            chunk->hide();
-            return_chunk_to_pool(chunk);
-            if (chunk->is_inside_tree()) {
-                remove_child(chunk);
-            }
-        }
-    }
-    active_chunks.clear();
-    
-    last_player_chunk = Vector2i(999999, 999999);
-    
     {
         std::lock_guard<std::mutex> elock(edge_cache_mutex);
         edge_height_cache.clear();
     }
-    
-    int expected_size = (chunk_size + 1) * (chunk_size + 1);
-    int radius = hysteresis_chunks;
-    Vector3 editor_pos(0, 0, 0);
-    int spawned = 0;
-    int cache_fallbacks = 0;
-    int generated_fresh = 0;
-    
-    for (int x = -radius; x <= radius; ++x) {
-        for (int z = -radius; z <= radius; ++z) {
-            Vector2i coords(x, z);
-            if (!active_chunks.has(coords)) {
-                bool cache_valid = false;
-                {
-                    std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-                    cache_valid = heightmap_cache.has(coords) && heightmap_cache[coords].size() == expected_size;
-                }
-                
-                if (force_regen && !cache_valid) {
-                    _pregen_process_chunk(coords);
-                    generated_fresh++;
-                } else if (!cache_valid && heightmap_cache.has(coords)) {
-                    cache_fallbacks++;
-                }
-                
-                spawn_chunk(x, z, editor_pos);
-                spawned++;
-            }
-        }
-    }
-    
-    notify_property_list_changed();
-    emit_signal("property_list_changed");
-    
-    if (force_regen) {
-        UtilityFunctions::print("[EDITOR] FORCE REGENERATION complete: ", spawned, " chunks spawned (", generated_fresh, " generated fresh)");
-    } else {
-        UtilityFunctions::print("[EDITOR] Forced spawn of ", spawned, " chunks (cache fallbacks: ", cache_fallbacks, ")");
-    }
-}
+    generator.world_pregenerated = false;
+    generator.world_loaded_from_disk = false;
 
-void VividTerrainManager::spawn_all_cached_chunks() {
-    spawn_queue.clear();
-    int expected_size = (chunk_size + 1) * (chunk_size + 1);
-    {
-        std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-        for (const KeyValue<Vector2i, PackedFloat32Array> &pair : heightmap_cache) {
-            if (pair.value.size() == expected_size) {
-                spawn_queue.push_back(pair.key);
-            } else {
-                UtilityFunctions::print("[EDITOR] spawn_all_cached_chunks — skipping invalid cache at ", pair.key, " (size=", pair.value.size(), " vs ", expected_size, ")");
-            }
-        }
+    Vector3 pos = get_player_position();
+    if (pos == Vector3()) {
+        pos = Vector3(0, 20, 0);
     }
-    
-    UtilityFunctions::print("[EDITOR] spawn_all_cached_chunks() — queue filled with ", spawn_queue.size(), " chunks");
-    
-    if (!spawn_queue.is_empty()) {
-        call_deferred("_spawn_batch");
-    }
-}
+    VIVID_LOG("[BIOME] Starting new pregeneration for seed ", seed);
+    call_deferred("pregenerate_world", pos);
 
-void VividTerrainManager::_spawn_batch() {
-    if (spawn_queue.is_empty()) {
-        UtilityFunctions::print("[EDITOR] spawn_all_cached_chunks DONE — all chunks spawned");
-        return;
-    }
-    
-    Vector3 current_pos = get_player_position();
-    if (current_pos == Vector3()) {
-        current_pos = get_global_position();
-    }
-    
-    int spawned_this_batch = 0;
-    while (!spawn_queue.is_empty() && spawned_this_batch < CHUNKS_PER_BATCH) {
-        Vector2i coords = spawn_queue.front()->get();
-        spawn_queue.pop_front();
-        
-        if (!active_chunks.has(coords)) {
-            spawn_chunk(coords.x, coords.y, current_pos);
-            spawned_this_batch++;
-        }
-    }
-    
-    UtilityFunctions::print("[EDITOR] _spawn_batch() — spawned ", spawned_this_batch, " chunks, ", spawn_queue.size(), " remaining");
-    
-    if (!spawn_queue.is_empty()) {
-        call_deferred("_spawn_batch");
-    } else {
-        UtilityFunctions::print("[EDITOR] spawn_all_cached_chunks COMPLETED — total active chunks: ", active_chunks.size());
-    }
-}
-
-void VividTerrainManager::despawn_chunk(int x, int z) {
-    Vector2i coords(x, z);
-    if (active_chunks.has(coords)) {
-        VividTerrainChunk *chunk = active_chunks[coords];
+    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+        VividTerrainChunk *chunk = pair.value;
         if (chunk) {
-            UtilityFunctions::print("[DESPAWN] Chunk at ", coords);
-            // FIX #9: Thread-safe atomic
-            chunk->abort_generation.store(true);
-            chunk->is_generating.store(false);
-            {
-                std::lock_guard<std::mutex> lock(generation_queue_mutex);
-                generation_queue.erase(chunk);
-            }
-            {
-                std::lock_guard<std::mutex> lock(background_generation_queue_mutex);
-                ObjectID chunk_id = static_cast<ObjectID>(chunk->get_instance_id());
-                for (List<VividTerrainChunk::ChunkGenerationData>::Element *E = background_generation_queue.front(); E; E = E->next()) {
-                    if (E->get().chunk_id == chunk_id) { background_generation_queue.erase(E); break; }
-                }
-            }
-            chunk->remove_collision();
-            chunk->generation_state.store(VividTerrainChunk::PENDING);
-            chunk->hide();
-            return_chunk_to_pool(chunk);
-            remove_child(chunk);
-        }
-        {
-            std::lock_guard<std::mutex> elock(edge_cache_mutex);
-            edge_height_cache.erase(coords);
-        }
-        active_chunks.erase(coords);
-    }
-}
-
-void VividTerrainManager::pregenerate_world(const Vector3 &player_pos) {
-    if (!biome_data.is_valid()) {
-        UtilityFunctions::printerr("[PREGEN] biome_data is INVALID — cannot generate world");
-        return;
-    }
-    
-    if (!is_editor_mode && (world_pregenerated || world_loaded_from_disk)) {
-        UtilityFunctions::print("[PREGEN] Already pregenerated/disk-loaded → skipping");
-        return;
-    }
-
-    if (!save_system) {
-        UtilityFunctions::printerr("[PREGEN] Save system is null!");
-        return;
-    }
-
-    UtilityFunctions::print("[PREGEN] Starting with seed=", seed, ", biome valid=", biome_data.is_valid());
-
-    bool world_fully_saved = save_system->is_world_fully_saved(seed);
-    bool biome_compatible = false;
-
-    if (world_fully_saved) {
-        UtilityFunctions::print("[PREGEN] World folder exists on disk. Checking biome compatibility...");
-        biome_compatible = save_system->validate_biome_compatibility(seed, biome_data);
-        if (biome_compatible) {
-            UtilityFunctions::print("[VALIDATE] biome_params.json found → hash MATCH");
-        } else {
-            UtilityFunctions::print("[VALIDATE] biome_params.json found → hash MISMATCH");
+            chunk->generate_chunk_optimized();
         }
     }
-
-    if (world_fully_saved && biome_compatible) {
-        UtilityFunctions::print("[LOAD] World fully saved and biome compatible — loading from disk (seed=", seed, ")");
-
-        if (save_system->try_load_existing_world(seed, biome_data, heightmap_cache)) {
-            int chunks_loaded = heightmap_cache.size();
-            UtilityFunctions::print("[LOAD] World successfully restored from disk. Chunks in cache: ", chunks_loaded);
-
-            world_loaded_from_disk = true;
-            world_pregenerated = true;
-            pregen_queue.clear();
-            pregen_processed = pregen_total = 0;
-
-            if (is_editor_mode) {
-                UtilityFunctions::print("[PREGEN] Editor mode — calling force_editor_refresh()");
-                call_deferred("force_editor_refresh");
-            } else {
-                Vector3 current_pos = get_player_position();
-                if (current_pos == Vector3()) {
-                    current_pos = Vector3(0, 20, 0);
-                    UtilityFunctions::print("[PREGEN] Player position not available → using fallback (0,20,0)");
-                }
-                update_chunks(current_pos);
-                UtilityFunctions::print("[PREGEN] Visible chunks spawned from cache: ", active_chunks.size());
-            }
-
-            set_process(false);
-            return;
-        }
-    }
-
-    if (!world_fully_saved) {
-        UtilityFunctions::print("[PREGEN] World not found on disk — generating new world for seed ", seed);
-    } else {
-        UtilityFunctions::print("[PREGEN] Biome parameters changed — regenerating world for seed ", seed);
-    }
-
-    if (is_editor_mode) {
-        UtilityFunctions::print("[PREGEN] Editor mode — generating visible area only (hysteresis_chunks=", hysteresis_chunks, ")");
-        
-        Vector3 editor_pos = get_player_position();
-        if (editor_pos == Vector3()) {
-            editor_pos = get_global_position();
-            UtilityFunctions::print("[PREGEN] Player position not available → using node global position");
-        }
-        
-        int total_chunks_needed = (hysteresis_chunks * 2 + 1) * (hysteresis_chunks * 2 + 1);
-        int max_iterations = total_chunks_needed / 5 + 1;
-        
-        UtilityFunctions::print("[PREGEN] Editor: generating ", total_chunks_needed, " chunks in ", max_iterations, " iterations");
-        
-        for (int i = 0; i < max_iterations && active_chunks.size() < total_chunks_needed; ++i) {
-            update_chunks(editor_pos);
-        }
-        
-        UtilityFunctions::print("[PREGEN] Editor: visible area generated — ", active_chunks.size(), " chunks active");
-        
-        world_pregenerated = true;
-        set_process(false);
-        return;
-    }
-    
-    UtilityFunctions::print("[PREGEN] Runtime: Full world generation (radius=", pregenerate_radius, ")");
-
-    Vector2i center = world_to_chunk_coords(player_pos.x, player_pos.z);
-    pregen_queue.clear();
-    pregen_processed = 0;
-
-    for (int layer = 0; layer <= pregenerate_radius; ++layer) {
-        if (layer == 0) {
-            pregen_queue.push_back(center);
-            continue;
-        }
-        for (int dx = -layer; dx <= layer; ++dx)
-            pregen_queue.push_back({center.x + dx, center.y - layer});
-        for (int dz = -layer + 1; dz <= layer; ++dz)
-            pregen_queue.push_back({center.x + layer, center.y + dz});
-        for (int dx = layer - 1; dx >= -layer; --dx)
-            pregen_queue.push_back({center.x + dx, center.y + layer});
-        for (int dz = layer - 1; dz >= -layer + 1; --dz)
-            pregen_queue.push_back({center.x - layer, center.y + dz});
-    }
-
-    pregen_total = pregen_queue.size();
-
-    if (!pregen_queue.is_empty()) {
-        Vector2i fc = pregen_queue.front()->get();
-        pregen_queue.pop_front();
-        _pregen_process_chunk(fc);
-        pregen_processed++;
-    }
-
-    UtilityFunctions::print("[PREGEN] Queued generation started: ", pregen_total, " chunks");
-    set_process(true);
 }
 
-void VividTerrainManager::_pregen_process_chunk(const Vector2i &coords) {
-    {
-        std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-        if (heightmap_cache.has(coords)) return;
-    }
-    
-    if (!biome_data.is_valid()) return;
-    
-    // FIX #7: Используем единую функцию generate_chunk_data с sync_chunk_edges
-    PackedFloat32Array data = generate_chunk_data(coords);
-    
-    {
-        std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-        heightmap_cache[coords] = data;
-        heightmap_cache_lru.push_back(coords);
-    }
-    
-    _evict_old_cache_entries();
-    
-    if (save_system) {
-        enqueue_save_job(coords, data);
-    }
-    
-    UtilityFunctions::print("[PREGEN] Processing chunk (", coords.x, ",", coords.y, ") [", pregen_processed, "/", pregen_total, "]");
-}
-
-void VividTerrainManager::_evict_old_cache_entries() {
-    std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-    
-    if (heightmap_cache.size() <= MAX_CACHE_SIZE) return;
-    
-    int to_evict = heightmap_cache.size() - MAX_CACHE_SIZE;
-    UtilityFunctions::print("[CACHE-EVICT] Cache size ", heightmap_cache.size(), " exceeds MAX ", 
-        MAX_CACHE_SIZE, " — evicting ", to_evict, " oldest entries");
-    
-    for (int i = 0; i < to_evict && !heightmap_cache_lru.is_empty(); i++) {
-        Vector2i oldest = heightmap_cache_lru.front()->get();
-        heightmap_cache_lru.pop_front();
-        
-        if (heightmap_cache.has(oldest)) {
-            heightmap_cache.erase(oldest);
-            
-            std::lock_guard<std::mutex> elock(edge_cache_mutex);
-            edge_height_cache.erase(oldest);
-        }
-    }
-    
-    UtilityFunctions::print("[CACHE-EVICT] Eviction complete — cache size now ", heightmap_cache.size());
-}
-
-void VividTerrainManager::reconfigure_all_chunks() {
-    UtilityFunctions::print("[RECONFIG] reconfigure_all_chunks() — chunk_size=", chunk_size, " voxel_grid_resolution=", voxel_grid_resolution);
-    
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex);
-        heightmap_cache.clear();
-        edge_height_cache.clear();
-    }
-    
-    _clear_all_chunks();
-    
-    world_pregenerated = false;
-    world_loaded_from_disk = false;
-    last_player_chunk = Vector2i(999999, 999999);
-    
-    if (is_editor_mode) {
-        call_deferred("force_editor_refresh");
-    } else {
-        Vector3 pos = get_player_position();
-        if (pos == Vector3()) {
-            pos = Vector3(0, 20, 0);
-        }
-        pregenerate_world(pos);
-    }
-    
-    notify_property_list_changed();
-}
-
-String VividTerrainManager::get_world_dir() const {
-    if (save_system) {
-        return save_system->get_world_dir(seed);
-    }
-    return String("user://terrain_cache/world_") + String::num_int64(seed) + String("/");
-}
-
-String VividTerrainManager::get_chunks_dir() const {
-    if (save_system) {
-        return save_system->get_chunks_dir(seed);
-    }
-    return get_world_dir() + String("chunks/");
-}
-
-void VividTerrainManager::ensure_world_directory() {
-    if (save_system) {
-        return;
-    }
-    
-    String world_dir = get_world_dir();
-    String chunks_dir = get_chunks_dir();
-    
-    if (!DirAccess::dir_exists_absolute(world_dir)) {
-        DirAccess::make_dir_recursive_absolute(world_dir);
-    }
-    if (!DirAccess::dir_exists_absolute(chunks_dir)) {
-        DirAccess::make_dir_recursive_absolute(chunks_dir);
-    }
-}
-
-bool VividTerrainManager::save_chunk_to_disk(const Vector2i &coords, const PackedFloat32Array &data) {
-    if (save_system) {
-        return save_system->save_chunk(seed, coords, data);
-    }
-    String file_path = get_chunks_dir() + String("chunk_") + 
-        String::num_int64(coords.x) + String("_") + String::num_int64(coords.y) + String(".bin");
-    
-    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::WRITE);
-    if (file.is_null() || file->get_error() != OK) return false;
-    
-    for (int i = 0; i < data.size(); i++) {
-        file->store_float(data[i]);
-    }
-    file->close();
-    return true;
-}
-
-bool VividTerrainManager::load_chunk_from_disk(const Vector2i &coords, PackedFloat32Array &out_data) {
-    if (save_system) {
-        return save_system->load_chunk(seed, coords, out_data);
-    }
-    String file_path = get_chunks_dir() + String("chunk_") + 
-        String::num_int64(coords.x) + String("_") + String::num_int64(coords.y) + String(".bin");
-    
-    if (!FileAccess::file_exists(file_path)) return false;
-    
-    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::READ);
-    if (file.is_null() || file->get_error() != OK) return false;
-    
-    int expected_size = (chunk_size + 1) * (chunk_size + 1);
-    out_data.resize(expected_size);
-    for (int i = 0; i < expected_size; i++) {
-        out_data.set(i, file->get_float());
-    }
-    file->close();
-    return out_data.size() == expected_size;
-}
-
-bool VividTerrainManager::save_world_metadata() {
-    if (save_system) {
-        return save_system->save_world_metadata(seed, biome_data, pregenerate_radius, heightmap_cache);
-    }
-    String meta_path = get_world_dir() + String("metadata.txt");
-    
-    Ref<FileAccess> file = FileAccess::open(meta_path, FileAccess::WRITE);
-    if (file.is_null() || file->get_error() != OK) return false;
-    
-    file->store_line(String("seed=") + String::num_int64(seed));
-    file->store_line(String("chunk_size=") + String::num_int64(chunk_size));
-    file->store_line(String("pregenerate_radius=") + String::num_int64(pregenerate_radius));
-    file->store_line(String("version=1"));
-    
-    {
-        std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-        for (const auto& pair : heightmap_cache) {
-            file->store_line(String("chunk=") + String::num_int64(pair.key.x) + String(",") + String::num_int64(pair.key.y));
-        }
-    }
-    
-    file->close();
-    return true;
-}
-
-bool VividTerrainManager::load_world_metadata() {
-    if (save_system) {
-        Dictionary meta;
-        if (!save_system->load_world_metadata(seed, meta)) return false;
-        
-        int loaded = save_system->load_all_chunks(seed, heightmap_cache);
-        return loaded > 0;
-    }
-    String meta_path = get_world_dir() + String("metadata.txt");
-    
-    if (!FileAccess::file_exists(meta_path)) return false;
-    
-    Ref<FileAccess> file = FileAccess::open(meta_path, FileAccess::READ);
-    if (file.is_null() || file->get_error() != OK) return false;
-    
-    int saved_seed = -1;
-    int saved_chunk_size = -1;
-    int loaded_count = 0;
-    int full_res = chunk_size + 1;
-    
-    while (!file->eof_reached()) {
-        String line = file->get_line();
-        if (line.is_empty()) continue;
-        
-        if (line.begins_with("seed=")) {
-            saved_seed = line.substr(5).to_int();
-        } else if (line.begins_with("chunk_size=")) {
-            saved_chunk_size = line.substr(11).to_int();
-        } else if (line.begins_with("chunk=")) {
-            String coords_str = line.substr(6);
-            int comma_pos = coords_str.find(",");
-            if (comma_pos >= 0) {
-                int cx = coords_str.substr(0, comma_pos).to_int();
-                int cz = coords_str.substr(comma_pos + 1).to_int();
-                Vector2i coords(cx, cz);
-                
-                PackedFloat32Array data;
-                if (load_chunk_from_disk(coords, data) && data.size() == full_res * full_res) {
-                    std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-                    heightmap_cache[coords] = data;
-                    loaded_count++;
-                }
-            }
-        }
-    }
-    file->close();
-    
-    if (saved_seed != seed || saved_chunk_size != chunk_size) {
-        UtilityFunctions::print("[LOAD] World mismatch (saved seed=", saved_seed, " current=", seed, "). Regenerating.");
-        return false;
-    }
-    
-    return loaded_count > 0;
-}
-
-Vector2i VividTerrainManager::world_to_chunk_coords(float world_x, float world_z) {
-    return Vector2i((int)floor(world_x / chunk_size), (int)floor(world_z / chunk_size));
-}
-
-Vector2i VividTerrainManager::_world_to_grid(const Vector3 &world_pos) {
-    return world_to_chunk_coords(world_pos.x, world_pos.z);
-}
-
-VividTerrainChunk* VividTerrainManager::get_chunk_at(const Vector3 &world_pos) {
-    Vector2i grid_coords = _world_to_grid(world_pos);
-    if (active_chunks.has(grid_coords)) return active_chunks[grid_coords];
-    return nullptr;
-}
-
-bool VividTerrainManager::is_chunk_visible(int chunk_x, int chunk_z, int player_chunk_x, int player_chunk_z) {
-    int dx = abs(chunk_x - player_chunk_x);
-    int dz = abs(chunk_z - player_chunk_z);
-    
-    int despawn_radius = is_editor_mode ? (hysteresis_chunks + 2) : (render_distance + 1);
-    
-    return (dx <= despawn_radius && dz <= despawn_radius);
-}
+// ========================================================================
+// PROPERTY SETTERS
+// ========================================================================
 
 void VividTerrainManager::set_biome_data(const Ref<VividBiomeData> p_data) {
     if (biome_data == p_data) return;
@@ -1340,18 +585,18 @@ void VividTerrainManager::set_biome_data(const Ref<VividBiomeData> p_data) {
         if (old_noise.is_valid() && old_noise->is_connected("changed", callable_mp(this, &VividTerrainManager::_on_noise_changed)))
             old_noise->disconnect("changed", callable_mp(this, &VividTerrainManager::_on_noise_changed));
     }
-    
+
     biome_setup_in_progress = true;
-    
+
     biome_data = p_data;
     _connect_biome_signals();
-    
-    if (biome_data.is_valid()) { 
+
+    if (biome_data.is_valid()) {
         biome_data->apply_refraction_mode();
     }
-    
+
     biome_setup_in_progress = false;
-    
+
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
         if (pair.value) {
             pair.value->set_biome_data(biome_data);
@@ -1362,24 +607,24 @@ void VividTerrainManager::set_biome_data(const Ref<VividBiomeData> p_data) {
 
 void VividTerrainManager::set_seed(int p_seed) {
     if (seed == p_seed) return;
-    
+
     int64_t old_seed = static_cast<int64_t>(seed);
     int64_t new_seed = static_cast<int64_t>(p_seed);
-    
-    UtilityFunctions::print("[SEED] Switching seed (", old_seed, " → ", new_seed, ") — old world stays on disk forever");
-    
+
+    VIVID_LOG("[SEED] Switching seed (", old_seed, " → ", new_seed, ") — old world stays on disk forever");
+
     seed = p_seed;
     _current_seed = new_seed;
-    
+
     _reset_terrain_for_new_seed(new_seed);
 }
 
 void VividTerrainManager::set_render_distance(int distance) {
     if (render_distance == distance) return;
-    
-    UtilityFunctions::print("[EDITOR] Property changed. render_distance: ", distance);
+
+    VIVID_LOG("[EDITOR] Property changed. render_distance: ", distance);
     render_distance = distance;
-    
+
     _clear_all_chunks();
     {
         std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
@@ -1389,10 +634,10 @@ void VividTerrainManager::set_render_distance(int distance) {
         std::lock_guard<std::mutex> elock(edge_cache_mutex);
         edge_height_cache.clear();
     }
-    world_pregenerated = false;
-    world_loaded_from_disk = false;
+    generator.world_pregenerated = false;
+    generator.world_loaded_from_disk = false;
     last_player_chunk = Vector2i(999999, 999999);
-    
+
     if (is_editor_mode) {
         call_deferred("start_generation");
     }
@@ -1402,11 +647,11 @@ void VividTerrainManager::set_render_distance(int distance) {
 void VividTerrainManager::set_chunk_size(float size) {
     int new_size = (int)size;
     if (chunk_size == new_size) return;
-    
-    UtilityFunctions::print("[EDITOR] Property changed. chunk_size: ", new_size);
+
+    VIVID_LOG("[EDITOR] Property changed. chunk_size: ", new_size);
     chunk_size = new_size;
     voxel_grid_resolution = chunk_size + 1;
-    
+
     reconfigure_all_chunks();
 }
 
@@ -1423,58 +668,6 @@ void VividTerrainManager::set_terrain_material(const Ref<Material> p_material) {
     }
 }
 
-void VividTerrainManager::_on_biome_data_changed() {
-    if (update_pending) return;
-    update_pending = true;
-    call_deferred("_do_deferred_update");
-}
-
-void VividTerrainManager::_on_noise_changed() { _on_biome_data_changed(); }
-
-void VividTerrainManager::_do_deferred_update() {
-    update_pending = false;
-    if (!is_inside_tree()) return;
-    
-    if (biome_setup_in_progress) {
-        UtilityFunctions::print("[BIOME] Deferred update skipped (setup in progress)");
-        return;
-    }
-    
-    if (save_system && biome_data.is_valid()) {
-        if (save_system->validate_biome_compatibility(seed, biome_data)) {
-            UtilityFunctions::print("[BIOME] Deferred update — biome_hash MATCHES saved → no invalidation needed");
-            return;
-        }
-        
-        UtilityFunctions::print("[BIOME] Biome hash CHANGED → deleting world folder (seed ", seed, ")");
-        save_system->delete_world_folder(seed);
-    }
-    {
-        std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-        heightmap_cache.clear();
-    }
-    {
-        std::lock_guard<std::mutex> elock(edge_cache_mutex);
-        edge_height_cache.clear();
-    }
-    world_pregenerated = false;
-    world_loaded_from_disk = false;
-    
-    Vector3 pos = get_player_position();
-    if (pos == Vector3()) {
-        pos = Vector3(0, 20, 0);
-    }
-    UtilityFunctions::print("[BIOME] Starting new pregeneration for seed ", seed);
-    call_deferred("pregenerate_world", pos);
-    
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        VividTerrainChunk *chunk = pair.value;
-        if (chunk) {
-            chunk->generate_chunk_optimized();
-        }
-    }
-}
-
 void VividTerrainManager::set_player_node_path(const NodePath &p_path) { player_node_path = p_path; }
 NodePath VividTerrainManager::get_player_node_path() const { return player_node_path; }
 
@@ -1486,126 +679,589 @@ void VividTerrainManager::set_collision_radius_chunks(int val) {
 void VividTerrainManager::set_hysteresis_chunks(int val) {
     int new_val = val < 3 ? 3 : (val > 15 ? 15 : val);
     if (hysteresis_chunks == new_val) return;
-    
-    UtilityFunctions::print("[EDITOR] Property changed. hysteresis_chunks: ", new_val);
+
+    VIVID_LOG("[EDITOR] Property changed. hysteresis_chunks: ", new_val);
     hysteresis_chunks = new_val;
-    
+
     if (is_editor_mode) {
         call_deferred("force_editor_refresh");
     }
     notify_property_list_changed();
 }
 
-int VividTerrainManager::calculate_lod_level(float distance) {
-    float lod0_range = chunk_size * (2.0f + lod_threshold * 3.0f);
-    if (distance <= lod0_range) return 0;
-    float max_dist = render_distance * chunk_size;
-    if (distance >= max_dist) return lod_levels - 1;
-    float normalized = (distance - lod0_range) / (max_dist - lod0_range);
-    if (normalized < 0.0f) normalized = 0.0f;
-    if (normalized > 1.0f) normalized = 1.0f;
-    float exponent = 1.0f / (0.5f + lod_threshold);
-    float adjusted = std::pow(normalized, exponent);
-    int level = (int)(adjusted * (lod_levels - 1));
-    if (level < 0) level = 0;
-    if (level > lod_levels - 1) level = lod_levels - 1;
-    return level;
+// ========================================================================
+// ENABLE VOXELIZATION TOGGLE
+// ========================================================================
+
+void VividTerrainManager::set_enable_voxelization(bool p_enabled) {
+    if (enable_voxelization == p_enabled) return;
+
+    enable_voxelization = p_enabled;
+    VIVID_LOG_HOT("[VOXEL] enable_voxelization set to: ", enable_voxelization ? "ENABLED" : "DISABLED");
+
+    if (!enable_voxelization) {
+        // Clear voxel-specific queues only — heightmap generation queues
+        // must NOT be cleared (they serve the heightmap pipeline).
+        jobs.clear_queues();
+        VIVID_LOG_HOT("[VOXEL] Voxelization queues cleared (heightmap queues preserved)");
+    } else {
+        // Toggled back on at runtime — restart generation if appropriate
+        if (!is_editor_mode && is_inside_tree() && biome_data.is_valid()) {
+            VIVID_LOG_HOT("[VOXEL] Toggled on — restarting generation");
+            Vector3 pos = get_player_position();
+            if (pos == Vector3()) {
+                pos = Vector3(0, 20, 0);
+            }
+            generator.world_pregenerated = false;
+            generator.world_loaded_from_disk = false;
+            generator.generation_scheduled = true;
+            last_player_chunk = Vector2i(999999, 999999);
+            if (update_timer) update_timer->start();
+            pregenerate_world(pos);
+        }
+    }
 }
 
+// ========================================================================
+// GENERATE HEIGHTMAP COLLISIONS TOGGLE
+// ========================================================================
+
+void VividTerrainManager::set_generate_heightmap_collisions(bool p_enabled) {
+    // P0-COL-2: Do NOT early-return on unchanged value. When the flag is OFF from
+    // scene load (value "unchanged"), this setter may still be the ONLY one-shot
+    // cleanup opportunity for heightmap colliders that were created before the
+    // inspector property was applied (MEMORY_CACHE restore / editor pregen).
+    bool changed = (generate_heightmap_collisions != p_enabled);
+    generate_heightmap_collisions = p_enabled;
+
+    if (changed) {
+        VIVID_LOG_HOT("[COLLISION] generate_heightmap_collisions set to: ",
+                  generate_heightmap_collisions ? "ENABLED" : "DISABLED");
+    }
+
+    // P0-COL-2: Sync the collision manager flag ALWAYS (not only on change) so
+    // the collision manager's create-gate is consistent with the live manager flag.
+    collision_mgr.heightmap_collisions_enabled = p_enabled;
+
+    if (!generate_heightmap_collisions) {
+        // Runtime toggle-off: remove heightmap collisions only.
+        // PROFESSIONAL NOTE: Voxel collisions (StaticBody3D on VividSparseVoxelChunk)
+        // are managed independently and NOT removed when heightmap collisions toggle off.
+        // Voxel collision creates its own bodies for FULL_VOXEL chunks.
+        int removed_count = 0;
+        for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+            VividTerrainChunk *chunk = pair.value;
+            if (chunk && chunk->is_inside_tree() && chunk->has_collision_node()) {
+                chunk->remove_collision();
+                removed_count++;
+            }
+        }
+        if (removed_count > 0) {
+            VIVID_LOG_HOT("[COLLISION] Removed ", removed_count, " heightmap collision(s) (voxel collisions preserved)");
+        }
+    }
+    // When toggled on, collisions will be lazily created by update_collisions()
+    // on the next frame via collision_mgr.update_collisions().
+}
+
+// ========================================================================
+// HYBRID DISTANCE CONTROLS
+// ========================================================================
+// PROFESSIONAL NOTE: these only change how far each render mode / voxel LOD reaches.
+// No teardown needed — the next LOD-maintenance pass converges every active chunk to the
+// new targets one step at a time (idempotent once converged).
+
+void VividTerrainManager::set_full_voxel_distance(float v) {
+    full_voxel_distance = v < 0.5f ? 0.5f : v;
+    notify_property_list_changed();
+}
+
+void VividTerrainManager::set_depth_aware_distance(float v) {
+    // Keep DEPTH_AWARE strictly outside the FULL_VOXEL ring.
+    depth_aware_distance = v < full_voxel_distance + 0.5f ? full_voxel_distance + 0.5f : v;
+    notify_property_list_changed();
+}
+
+void VividTerrainManager::set_voxel_lod_distance(float v) {
+    voxel_lod_distance = v < 0.25f ? 0.25f : v;
+    notify_property_list_changed();
+}
+
+void VividTerrainManager::set_voxel_mesh_algorithm(int v) {
+    // Only affects chunks meshed after this point — existing meshes are left alone rather
+    // than force-re-meshed, so flipping the flag can never stall a frame or race a worker
+    // that already holds a claim on a chunk.
+    voxel_mesh_algorithm = (v == (int)MESH_ALGO_SURFACE_NETS)
+        ? (int)MESH_ALGO_SURFACE_NETS : (int)MESH_ALGO_MARCHING_CUBES;
+    notify_property_list_changed();
+}
+
+void VividTerrainManager::set_verbose_logging(bool p_enabled) {
+    verbose_logging = p_enabled;
+    // Single owner of the switch: the macro reads this one global, so every subsystem —
+    // streamer, generator, save system, sparse layer — follows the same toggle.
+    vivid_log::g_verbose_terrain = p_enabled;
+}
+
+void VividTerrainManager::set_surface_nets_sharpness(float v) {
+    surface_nets_sharpness = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    notify_property_list_changed();
+}
+
+// ========================================================================
+// LOD CALCULATION
+// ========================================================================
+
+int VividTerrainManager::calculate_lod_level(float distance) {
+    return generator.calculate_lod_level(distance, chunk_size, render_distance, lod_levels, lod_threshold);
+}
+
+// PERF (2026-09-06): resolving player_node_path walks the scene tree by NodePath on every
+// call. The per-chunk helpers built on top of this — get_chunk_distance_to_player →
+// _compute_render_mode_for_chunk / _compute_target_voxel_lod — are called once or twice PER
+// CHUNK by the passive LOD scan, by queue_voxelize_chunk and by the streamer prefetch loop,
+// so an uncached read costs hundreds of tree walks per pass. The player cannot move between
+// two main-thread reads inside one frame, so the resolved position is memoized per process
+// frame; the fallback chain below is unchanged. Main-thread only: every caller (_process,
+// update_streaming, pregen, spawn_batch, the update timer) runs there, and worker tasks never
+// touch the Node API. last_valid_player_position keeps its own meaning — last SUCCESSFUL
+// resolve — and is deliberately not overwritten by the (0,20,0) fallback.
 Vector3 VividTerrainManager::get_player_position() const {
     if (is_editor_mode) {
         return Vector3(0, 0, 0);
     }
-    
+
+    const uint64_t frame = Engine::get_singleton()->get_process_frames();
+    if (player_position_frame == frame) {
+        return frame_player_position;
+    }
+
+    Vector3 pos(0, 20, 0);
+    bool resolved = false;
+
     if (Node3D *player = Object::cast_to<Node3D>(get_node_or_null(player_node_path))) {
         if (player->is_inside_tree()) {
-            Vector3 pos = player->get_global_position();
-            const_cast<VividTerrainManager*>(this)->last_valid_player_position = pos;
-            return pos;
+            pos = player->get_global_position();
+            resolved = true;
         }
     }
-    
-    if (Viewport *vp = get_viewport()) {
-        if (Camera3D *cam = vp->get_camera_3d()) {
-            if (cam->is_inside_tree()) {
-                Vector3 pos = cam->get_global_position();
-                const_cast<VividTerrainManager*>(this)->last_valid_player_position = pos;
-                return pos;
+
+    if (!resolved) {
+        if (Viewport *vp = get_viewport()) {
+            if (Camera3D *cam = vp->get_camera_3d()) {
+                if (cam->is_inside_tree()) {
+                    pos = cam->get_global_position();
+                    resolved = true;
+                }
             }
         }
     }
-    
-    if (last_valid_player_position != Vector3()) {
-        return last_valid_player_position;
+
+    if (resolved) {
+        last_valid_player_position = pos;
+    } else if (last_valid_player_position != Vector3()) {
+        pos = last_valid_player_position;
     }
-    
-    return Vector3(0, 20, 0);
+
+    player_position_frame = frame;
+    frame_player_position = pos;
+    return pos;
 }
 
 int VividTerrainManager::get_lod_stride(int lod_level) {
     switch (lod_level) { case 0: return 1; case 1: return 2; default: return 1; }
 }
 
+// ========================================================================
+// VOXEL MODE
+// ========================================================================
+
+void VividTerrainManager::set_use_voxel_mode(bool p_enabled) {
+    if (use_voxel_mode == p_enabled) return;
+
+    use_voxel_mode = p_enabled;
+    VIVID_LOG_HOT("[VOXEL] Voxel mode set to: ", use_voxel_mode ? "ENABLED" : "DISABLED");
+
+    // PROFESSIONAL NOTE: Respect enable_voxelization flag.
+    if (use_voxel_mode && !is_editor_mode && enable_voxelization) {
+        VIVID_LOG_HOT("[VOXEL] Queueing all active chunks for voxelization...");
+        for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+            queue_voxelize_chunk(pair.key);
+        }
+    }
+}
+
+
+// ========================================================================
+// TERRAFORMING — world-space CSG brushes
+// ========================================================================
+
+void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
+                                       const Vector3 &p_extents, const Basis &p_basis) {
+    if (chunk_size <= 0) return;
+
+    const uint64_t t0 = Time::get_singleton()->get_ticks_usec();
+
+    // The lattice AABB this brush writes, resolved ONCE and shared by every chunk. Asking
+    // VividVoxelEdits for it rather than re-deriving it here is what stops the coupling test
+    // and the carve from ever disagreeing about how far a brush reaches -- for an ORIENTED box
+    // that reach is not something you can read off the half-extents.
+    const VividEditBounds brush = (p_shape == BRUSH_BOX)
+        ? VividVoxelEdits::box_bounds(p_center, p_extents, p_basis)
+        : VividVoxelEdits::sphere_bounds(p_center, p_extents.x);
+    if (!brush.valid) return;
+
+    // ===== COUPLING RADIUS =====
+    // A chunk is affected by this brush when the brush's lattice AABB reaches into the region
+    // that chunk SAMPLES: its own footprint widened by the halo, 2*step cells on each X/Z side.
+    //
+    // The previous rule padded the brush's CONTINUOUS extents by a flat two world units, which
+    // is below the halo at every LOD and also ignores the rounding out to lattice points.
+    // Worked example at chunk_size 64: a sphere of radius 4 centred at x = 70 writes lattice
+    // x = 65..75, and chunk 0 -- which ENDS at x = 64 -- samples out to x = 66 even at the
+    // finest LOD, so it reads two of those points and is coupled. Yet the old bound,
+    // floor((70 - 4 - 2) / 64), selected chunk 1 alone. Chunk 0 kept a stale density at the
+    // shared cells and, once the shaft went below its own relief, a SHALLOWER GRID FLOOR:
+    // geometry on one side of the seam and no samples at all on the other. Modelled over a
+    // 24-brush shaft beside that border the two floors ended up 4 world units apart -- a slot
+    // that tall and one cell wide, running along the border at the bottom of the shaft. That
+    // is what you fall through.
+    const float halo = VividSparseVoxelChunk::max_grid_halo_world(chunk_size);
+    const int cx0 = (int)std::floor(((float)brush.min_voxel.x - halo) / (float)chunk_size);
+    const int cx1 = (int)std::floor(((float)brush.max_voxel.x + halo) / (float)chunk_size);
+    const int cz0 = (int)std::floor(((float)brush.min_voxel.z - halo) / (float)chunk_size);
+    const int cz1 = (int)std::floor(((float)brush.max_voxel.z + halo) / (float)chunk_size);
+
+    // ===== CROSS-CHUNK FLOOR =====
+    // One value, taken from the BRUSH and not from any chunk, so that every coupled chunk sizes
+    // its density slab down to the same world-Y plane and the floor of a shaft stays one
+    // continuous slab across the border. It is the brush's lattice bottom rather than its
+    // deepest actually-carved sample: the two differ by at most the edit padding, and a floor
+    // that is identical everywhere is worth more than one that is tight.
+    const float required_floor = (float)brush.min_voxel.y;
+
+    int touched = 0;
+    for (int cz = cz0; cz <= cz1; cz++) {
+        for (int cx = cx0; cx <= cx1; cx++) {
+            const Vector2i coords(cx, cz);
+            if (!active_chunks.has(coords)) continue;   // not streamed in: nothing to carve yet
+            VividTerrainChunk *chunk = active_chunks[coords];
+            if (!chunk) continue;
+
+            // Creating the sparse layer is a main-thread scene-tree operation; this entry point
+            // is called from gameplay, i.e. the main thread, which is what makes that legal.
+            VividSparseVoxelChunk *sv = chunk->get_or_create_sparse_voxel_chunk();
+            if (!sv) continue;
+
+            // Floor first, and unconditionally. A chunk at the edge of the coupling radius can
+            // receive no lattice point of this brush at all once the carve is clipped to what
+            // it can sample -- and it is precisely that chunk which would otherwise keep the
+            // shallow slab and re-open the seam.
+            sv->require_floor_y(required_floor);
+
+            if (p_shape == BRUSH_BOX) {
+                sv->carve_box(p_center, p_extents, p_basis);
+            } else {
+                sv->carve_sphere(p_center, p_extents.x);
+            }
+
+            // Timestamp for the latency read-out. Overwrites any earlier pending entry, so
+            // rapid repeat hits on one chunk measure the most recent brush, not the first.
+            deform_pending_usec[coords] = t0;
+
+            // Forced: the chunk is still at its target LOD and render mode, so the normal
+            // convergence early-out would drop this.
+            queue_voxelize_chunk(coords, true);
+            touched++;
+        }
+    }
+
+    VIVID_LOG_HOT("[DEFORM] brush shape=", p_shape, " at ", p_center, " touched ", touched, " chunk(s)");
+}
+
+void VividTerrainManager::deform_sphere(const Vector3 &p_world_center, float p_radius) {
+    if (p_radius <= 0.0f) return;
+    _apply_brush(BRUSH_SPHERE, p_world_center, Vector3(p_radius, p_radius, p_radius), Basis());
+}
+
+void VividTerrainManager::deform_box(const Vector3 &p_world_center, const Vector3 &p_half_extents,
+                                     const Basis &p_basis) {
+    if (p_half_extents.x <= 0.0f || p_half_extents.y <= 0.0f || p_half_extents.z <= 0.0f) return;
+    _apply_brush(BRUSH_BOX, p_world_center, p_half_extents, p_basis);
+}
+
+void VividTerrainManager::queue_voxelize_chunk(const Vector2i &coords, bool p_force) {
+    jobs.queue_voxelize(coords, p_force);
+}
+
+void VividTerrainManager::queue_lod_upgrade(const Vector2i &coords) {
+    jobs.queue_lod_upgrade(coords);
+}
+
+void VividTerrainManager::wait_for_workers(uint32_t p_timeout_ms) {
+    jobs.wait_for_workers(p_timeout_ms);
+}
+
+void VividTerrainManager::process_pending_sparse_free() {
+    jobs.process_pending_sparse_free();
+}
+
+void VividTerrainManager::report_remesh_applied(const Vector2i &p_coords, int p_tri_count,
+                                                int p_render_mode) {
+    if (!deform_pending_usec.has(p_coords)) return;
+
+    const uint64_t dt = Time::get_singleton()->get_ticks_usec() - deform_pending_usec[p_coords];
+    VIVID_LOG_HOT("[DEFORM-PERF] chunk ", p_coords, " remesh latency ", (double)dt / 1000.0,
+                  " ms (queue + worker, off main thread) tris=", p_tri_count);
+
+    // Keep the entry alive for FULL_VOXEL chunks: their collider is rebuilt a frame later via
+    // call_deferred, and report_collision_rebuild() consumes the entry then. Erasing here is
+    // what made the collision timing never fire at all. Anything else has no collider to
+    // rebuild, so the entry would leak.
+    if (p_render_mode != (int)FULL_VOXEL) {
+        VIVID_LOG_HOT("[DEFORM-PERF] chunk ", p_coords, " has no voxel collider (render mode ",
+                      p_render_mode, " != FULL_VOXEL) — nothing to rebuild, nothing to time");
+        deform_pending_usec.erase(p_coords);
+    }
+}
+
+void VividTerrainManager::report_collision_rebuild(const Vector2i &p_coords, uint64_t p_bvh_usec,
+                                                   int p_face_count) {
+    // Only interesting for chunks a brush just touched; streaming remeshes rebuild collision
+    // constantly and would drown the log.
+    if (!deform_pending_usec.has(p_coords)) return;
+    VIVID_LOG_HOT("[DEFORM-PERF] chunk ", p_coords,
+              " collision BVH ", (double)p_bvh_usec / 1000.0, " ms MAIN THREAD",
+              " for ", p_face_count, " faces  <-- this is the stutter");
+    deform_pending_usec.erase(p_coords);
+}
+
+
+// ========================================================================
+// DEFERRED JOBS (persistence facade)
+// ========================================================================
+
+void VividTerrainManager::enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data) {
+    persistence.enqueue_save_job(coords, data);
+}
+
+void VividTerrainManager::enqueue_cleanup_job(const Vector2i &coords) {
+    persistence.enqueue_cleanup_job(coords);
+}
+
+void VividTerrainManager::process_deferred_jobs() {
+    persistence.process_deferred_jobs(seed);
+}
+
+// ========================================================================
+// PERSISTENCE FACADE (backward compat)
+// ========================================================================
+
+
+
+
+
+
+
+
+
+// ========================================================================
+// VOXELIZATION QUEUE PROCESSING
+// ========================================================================
+
+
+// SHUTDOWN BARRIER. Without it, quitting while meshing tasks are running tears the chunks,
+// their sparse layers and the result queues out from under those tasks — the signal 11 on
+// exit. The claim-gate cannot cover this: it is released on the main thread by the result
+// handlers, and at shutdown no further frames run, so nothing ever releases it.
+//
+// Bounded: a stuck counter must not hang the process on quit. In-flight meshing is tens of
+// milliseconds, so the deadline is never reached in practice.
+void VividTerrainManager::begin_shutdown() {
+    bool expected = false;
+    if (!shutting_down.compare_exchange_strong(expected, true)) return; // already done
+
+    VIVID_LOG("[SHUTDOWN] Draining terrain workers before teardown...");
+
+    set_process(false);
+    if (update_timer) update_timer->stop();
+
+    // Stop producing work.
+    jobs.clear_queues();
+    generator.pregen_queue.clear();
+
+    // Tell whatever is running to bail at its next check.
+    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+        if (VividTerrainChunk *chunk = pair.value) {
+            chunk->abort_generation.store(true);
+            if (chunk->sparse_voxel_chunk) chunk->sparse_voxel_chunk->request_abort();
+        }
+    }
+
+    wait_for_workers();
+    VIVID_LOG("[SHUTDOWN] Workers drained; safe to tear down.");
+
+    // ---- 4. Release every outstanding claim. -------------------------------------------
+    // A claim (worker_task_count) is taken at dispatch and released by the MAIN thread in
+    // process_*_results. set_process(false) above means those handlers will never run again, so
+    // any result still sitting in a queue would leave its chunk permanently claimed — and a
+    // claimed chunk takes the deferred-free path in cleanup_resources(), pushing an entry into
+    // pending_sparse_free that nothing will ever drain.
+    const int released = jobs.release_pending_claims();
+
+    // ---- 5. Mutually disconnect the manager and every chunk. ---------------------------
+    // THIS is what was missing, and it is why the barrier alone never stopped the crash.
+    // active_chunks is a map of RAW pointers that is never pruned when a chunk leaves the tree.
+    // At shutdown the scene tree gives all 81 chunks EXIT_TREE, destroys them, and only then
+    // runs ~VividTerrainManager — which used to iterate active_chunks and dereference every one
+    // of those freed pointers. The worker barrier is irrelevant to that: the log shows workers
+    // drained cleanly and the crash landing afterwards, past the last cleanup_resources().
+    //
+    // After this loop neither side holds a usable pointer to the other, so no destruction order
+    // can dangle: chunks see terrain_manager == nullptr and skip every call back into it, and
+    // the manager holds no chunk pointers at all.
+    int detached = 0;
+    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
+        if (VividTerrainChunk *chunk = pair.value) {
+            if (chunk->sparse_voxel_chunk) chunk->sparse_voxel_chunk->set_terrain_manager(nullptr);
+            chunk->set_terrain_manager(nullptr);
+            detached++;
+        }
+    }
+    active_chunks.clear();
+    streamer.detach_pool_from_manager(); // pooled chunks are out of the tree but still alive
+
+    VIVID_LOG("[SHUTDOWN] Released ", released, " claim(s), detached ", detached,
+              " chunk(s); manager and chunks are now disconnected.");
+}
+
+
+
+// ========================================================================
+// VOXELIZATION RESULTS (main thread)
+// ========================================================================
+
+
+// ========================================================================
+// LOD UPGRADE QUEUE + WORKER + RESULTS
+// ========================================================================
+
+
+
+
+
+// ========================================================================
+// P0-LIFE-2: Deferred sparse_voxel_chunk free — drain pending list each frame
+// ========================================================================
+
+
+// ========================================================================
+// BIND_METHODS
+// ========================================================================
+
 void VividTerrainManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("pregenerate_world", "center_position"), &VividTerrainManager::pregenerate_world);
     ClassDB::bind_method(D_METHOD("spawn_all_cached_chunks"), &VividTerrainManager::spawn_all_cached_chunks);
     ClassDB::bind_method(D_METHOD("_spawn_batch"), &VividTerrainManager::_spawn_batch);
-    
+
     ClassDB::bind_method(D_METHOD("_clear_all_chunks"), &VividTerrainManager::_clear_all_chunks);
     ClassDB::bind_method(D_METHOD("_reset_terrain_for_new_seed", "new_seed"), &VividTerrainManager::_reset_terrain_for_new_seed);
-    
+
+    ADD_GROUP("World", "");
     ClassDB::bind_method(D_METHOD("set_biome_data", "p_data"), &VividTerrainManager::set_biome_data);
     ClassDB::bind_method(D_METHOD("get_biome_data"), &VividTerrainManager::get_biome_data);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "biome_data", PROPERTY_HINT_RESOURCE_TYPE, "VividBiomeData"), "set_biome_data", "get_biome_data");
-    
+
+    ADD_GROUP("Streaming", "");
     ClassDB::bind_method(D_METHOD("set_render_distance", "distance"), &VividTerrainManager::set_render_distance);
     ClassDB::bind_method(D_METHOD("get_render_distance"), &VividTerrainManager::get_render_distance);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "render_distance", PROPERTY_HINT_RANGE, "1,20,1"), "set_render_distance", "get_render_distance");
-    
+
     ClassDB::bind_method(D_METHOD("set_chunk_size", "size"), &VividTerrainManager::set_chunk_size);
     ClassDB::bind_method(D_METHOD("get_chunk_size"), &VividTerrainManager::get_chunk_size);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "chunk_size", PROPERTY_HINT_RANGE, "16,256,16"), "set_chunk_size", "get_chunk_size");
-    
+
     ClassDB::bind_method(D_METHOD("get_voxel_grid_resolution"), &VividTerrainManager::get_voxel_grid_resolution);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "voxel_grid_resolution", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_READ_ONLY), "", "get_voxel_grid_resolution");
-    
+
     ClassDB::bind_method(D_METHOD("set_use_voxel_mode", "enabled"), &VividTerrainManager::set_use_voxel_mode);
     ClassDB::bind_method(D_METHOD("get_use_voxel_mode"), &VividTerrainManager::get_use_voxel_mode);
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_voxel_mode"), "set_use_voxel_mode", "get_use_voxel_mode");
-    
+
     ClassDB::bind_method(D_METHOD("set_terrain_material", "p_material"), &VividTerrainManager::set_terrain_material);
     ClassDB::bind_method(D_METHOD("get_terrain_material"), &VividTerrainManager::get_terrain_material);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "terrain_material", PROPERTY_HINT_RESOURCE_TYPE, "Material"), "set_terrain_material", "get_terrain_material");
-    
+
     ClassDB::bind_method(D_METHOD("set_seed", "p_seed"), &VividTerrainManager::set_seed);
     ClassDB::bind_method(D_METHOD("get_seed"), &VividTerrainManager::get_seed);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "seed", PROPERTY_HINT_RANGE, "0,999999,1"), "set_seed", "get_seed");
-    
+
     ClassDB::bind_method(D_METHOD("set_player_node_path", "p_path"), &VividTerrainManager::set_player_node_path);
     ClassDB::bind_method(D_METHOD("get_player_node_path"), &VividTerrainManager::get_player_node_path);
     ADD_PROPERTY(PropertyInfo(Variant::NODE_PATH, "player_node_path"), "set_player_node_path", "get_player_node_path");
-    
+
     ClassDB::bind_method(D_METHOD("set_collision_radius_chunks", "val"), &VividTerrainManager::set_collision_radius_chunks);
     ClassDB::bind_method(D_METHOD("get_collision_radius_chunks"), &VividTerrainManager::get_collision_radius_chunks);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "collision_radius_chunks", PROPERTY_HINT_RANGE, "2,12,1"), "set_collision_radius_chunks", "get_collision_radius_chunks");
-    
+
     ClassDB::bind_method(D_METHOD("set_hysteresis_chunks", "val"), &VividTerrainManager::set_hysteresis_chunks);
     ClassDB::bind_method(D_METHOD("get_hysteresis_chunks"), &VividTerrainManager::get_hysteresis_chunks);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "hysteresis_chunks", PROPERTY_HINT_RANGE, "3,15,1"), "set_hysteresis_chunks", "get_hysteresis_chunks");
-    
+
+    ADD_GROUP("LOD", "");
     ClassDB::bind_method(D_METHOD("set_lod_levels", "levels"), &VividTerrainManager::set_lod_levels);
     ClassDB::bind_method(D_METHOD("get_lod_levels"), &VividTerrainManager::get_lod_levels);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "lod_levels", PROPERTY_HINT_RANGE, "1,4,1"), "set_lod_levels", "get_lod_levels");
-    
+
     ClassDB::bind_method(D_METHOD("set_lod_threshold", "threshold"), &VividTerrainManager::set_lod_threshold);
     ClassDB::bind_method(D_METHOD("get_lod_threshold"), &VividTerrainManager::get_lod_threshold);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lod_threshold", PROPERTY_HINT_RANGE, "0.1,1.0,0.1"), "set_lod_threshold", "get_lod_threshold");
-    
+
+    // New toggle properties
+    ADD_GROUP("Voxel", "");
+    ClassDB::bind_method(D_METHOD("set_enable_voxelization", "enabled"), &VividTerrainManager::set_enable_voxelization);
+    ClassDB::bind_method(D_METHOD("get_enable_voxelization"), &VividTerrainManager::get_enable_voxelization);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enable_voxelization"), "set_enable_voxelization", "get_enable_voxelization");
+
+    ADD_SUBGROUP("Collision", "");
+    ClassDB::bind_method(D_METHOD("set_generate_heightmap_collisions", "enabled"), &VividTerrainManager::set_generate_heightmap_collisions);
+    ClassDB::bind_method(D_METHOD("get_generate_heightmap_collisions"), &VividTerrainManager::get_generate_heightmap_collisions);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "generate_heightmap_collisions"), "set_generate_heightmap_collisions", "get_generate_heightmap_collisions");
+
+    // Hybrid distance controls (in chunk units) — tune LOD / render-mode reach live in the editor.
+    ADD_SUBGROUP("Distances", "");
+    ClassDB::bind_method(D_METHOD("set_full_voxel_distance", "v"), &VividTerrainManager::set_full_voxel_distance);
+    ClassDB::bind_method(D_METHOD("get_full_voxel_distance"), &VividTerrainManager::get_full_voxel_distance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "full_voxel_distance", PROPERTY_HINT_RANGE, "0.5,12.0,0.1"), "set_full_voxel_distance", "get_full_voxel_distance");
+
+    ClassDB::bind_method(D_METHOD("set_depth_aware_distance", "v"), &VividTerrainManager::set_depth_aware_distance);
+    ClassDB::bind_method(D_METHOD("get_depth_aware_distance"), &VividTerrainManager::get_depth_aware_distance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "depth_aware_distance", PROPERTY_HINT_RANGE, "1.0,32.0,0.1"), "set_depth_aware_distance", "get_depth_aware_distance");
+
+    ClassDB::bind_method(D_METHOD("set_voxel_lod_distance", "v"), &VividTerrainManager::set_voxel_lod_distance);
+    ClassDB::bind_method(D_METHOD("get_voxel_lod_distance"), &VividTerrainManager::get_voxel_lod_distance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "voxel_lod_distance", PROPERTY_HINT_RANGE, "0.25,8.0,0.05"), "set_voxel_lod_distance", "get_voxel_lod_distance");
+
+    ADD_SUBGROUP("Meshing", "");
+    ClassDB::bind_method(D_METHOD("deform_sphere", "world_center", "radius"), &VividTerrainManager::deform_sphere);
+    ClassDB::bind_method(D_METHOD("deform_box", "world_center", "half_extents"), &VividTerrainManager::deform_box);
+
+    ClassDB::bind_method(D_METHOD("set_voxel_mesh_algorithm", "v"), &VividTerrainManager::set_voxel_mesh_algorithm);
+    ClassDB::bind_method(D_METHOD("get_voxel_mesh_algorithm"), &VividTerrainManager::get_voxel_mesh_algorithm);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "voxel_mesh_algorithm", PROPERTY_HINT_ENUM, "Marching Cubes,Surface Nets"), "set_voxel_mesh_algorithm", "get_voxel_mesh_algorithm");
+
+    ClassDB::bind_method(D_METHOD("set_verbose_logging", "enabled"), &VividTerrainManager::set_verbose_logging);
+    ClassDB::bind_method(D_METHOD("get_verbose_logging"), &VividTerrainManager::get_verbose_logging);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "verbose_logging"), "set_verbose_logging", "get_verbose_logging");
+
+    ClassDB::bind_method(D_METHOD("set_surface_nets_sharpness", "v"), &VividTerrainManager::set_surface_nets_sharpness);
+    ClassDB::bind_method(D_METHOD("get_surface_nets_sharpness"), &VividTerrainManager::get_surface_nets_sharpness);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "surface_nets_sharpness", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_surface_nets_sharpness", "get_surface_nets_sharpness");
+
     ClassDB::bind_method(D_METHOD("_on_update_timer_timeout"), &VividTerrainManager::_on_update_timer_timeout);
     ClassDB::bind_method(D_METHOD("_on_biome_data_changed"), &VividTerrainManager::_on_biome_data_changed);
     ClassDB::bind_method(D_METHOD("_do_deferred_update"), &VividTerrainManager::_do_deferred_update);
     ClassDB::bind_method(D_METHOD("start_generation"), &VividTerrainManager::start_generation);
-    ClassDB::bind_method(D_METHOD("_log_chunk_spawned", "chunk_pos"), &VividTerrainManager::_log_chunk_spawned);
     ClassDB::bind_method(D_METHOD("_on_noise_changed"), &VividTerrainManager::_on_noise_changed);
     ClassDB::bind_method(D_METHOD("_connect_biome_signals"), &VividTerrainManager::_connect_biome_signals);
     ClassDB::bind_method(D_METHOD("get_player_position"), &VividTerrainManager::get_player_position);
@@ -1613,301 +1269,6 @@ void VividTerrainManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("update_streaming", "current_chunk"), &VividTerrainManager::update_streaming);
     ClassDB::bind_method(D_METHOD("generate_chunk_data", "coords"), &VividTerrainManager::generate_chunk_data);
     ClassDB::bind_method(D_METHOD("reconfigure_all_chunks"), &VividTerrainManager::reconfigure_all_chunks);
-    
+
     ClassDB::bind_method(D_METHOD("queue_voxelize_chunk", "coords"), &VividTerrainManager::queue_voxelize_chunk);
-}
-
-void VividTerrainManager::set_use_voxel_mode(bool p_enabled) {
-    if (use_voxel_mode == p_enabled) return;
-    
-    use_voxel_mode = p_enabled;
-    UtilityFunctions::print("[VOXEL] Voxel mode set to: ", use_voxel_mode ? "ENABLED" : "DISABLED");
-    
-    if (use_voxel_mode && !is_editor_mode) {
-        UtilityFunctions::print("[VOXEL] Queueing all active chunks for voxelization...");
-        for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-            queue_voxelize_chunk(pair.key);
-        }
-    }
-}
-
-void VividTerrainManager::enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data) {
-    std::lock_guard<std::mutex> lock(deferred_job_queue_mutex);
-    DeferredJob job;
-    job.type = DeferredJob::SAVE_CHUNK;
-    job.coords = coords;
-    job.height_data = data;
-    deferred_job_queue.push_back(job);
-}
-
-void VividTerrainManager::enqueue_cleanup_job(const Vector2i &coords) {
-    std::lock_guard<std::mutex> lock(deferred_job_queue_mutex);
-    DeferredJob job;
-    job.type = DeferredJob::CLEANUP_CHUNK;
-    job.coords = coords;
-    deferred_job_queue.push_back(job);
-}
-
-void VividTerrainManager::process_deferred_jobs() {
-    int processed = 0;
-    // FIX #16: Забираем все jobs за одну блокировку
-    List<DeferredJob> local_jobs;
-    {
-        std::lock_guard<std::mutex> lock(deferred_job_queue_mutex);
-        while (!deferred_job_queue.is_empty() && processed < MAX_DEFERRED_JOBS_PER_FRAME) {
-            local_jobs.push_back(deferred_job_queue.front()->get());
-            deferred_job_queue.pop_front();
-            processed++;
-        }
-    }
-    
-    // Обрабатываем без блокировки
-    for (List<DeferredJob>::Element *E = local_jobs.front(); E; E = E->next()) {
-        const DeferredJob &job = E->get();
-        switch (job.type) {
-            case DeferredJob::SAVE_CHUNK:
-                if (save_system) {
-                    save_system->save_chunk(seed, job.coords, job.height_data);
-                }
-                break;
-            case DeferredJob::CLEANUP_CHUNK:
-                break;
-        }
-    }
-}
-
-// ========================================================================
-// PROFESSIONAL NOTE (pre-alpha-0.15): process_voxelization_queue
-// Throttled per-frame dispatch of voxelization tasks.
-// Limits to MAX_VOXELIZE_PER_FRAME (3) tasks dispatched per frame to prevent
-// frame-time spikes from batch voxelization.
-// ========================================================================
-
-void VividTerrainManager::process_voxelization_queue() {
-    if (!use_voxel_mode || is_editor_mode) return;
-    
-    int dispatched = 0;
-    while (dispatched < MAX_VOXELIZE_PER_FRAME) {
-        Vector2i coords;
-        bool has_item = false;
-        
-        {
-            std::lock_guard<std::mutex> lock(voxelization_queue_mutex);
-            if (voxelization_queue.is_empty()) break;
-            coords = voxelization_queue.front()->get();
-            voxelization_queue.pop_front();
-            has_item = true;
-        }
-        
-        if (!has_item) break;
-        
-        // Dispatch the actual voxelization task
-        VividTerrainChunk *chunk = nullptr;
-        if (active_chunks.has(coords)) {
-            chunk = active_chunks[coords];
-        }
-        if (!chunk) { dispatched++; continue; }
-        
-        // FIX #10: RAII — unique_ptr with custom deleter
-        std::unique_ptr<VoxelizationTaskData, void(*)(VoxelizationTaskData*)> task_data(
-            memnew(VoxelizationTaskData),
-            [](VoxelizationTaskData* p) { memdelete(p); }
-        );
-        task_data->manager_id = get_instance_id();
-        task_data->chunk_id = chunk->get_instance_id();
-        task_data->coords = coords;
-        
-        WorkerThreadPool::get_singleton()->add_native_task(
-            _voxelize_chunk_task,
-            task_data.release(),
-            true
-        );
-        
-        dispatched++;
-    }
-}
-
-void VividTerrainManager::queue_voxelize_chunk(const Vector2i &coords) {
-    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Use dedup flags instead of iterating queue
-    // O(1) check instead of O(n) scan
-    {
-        std::lock_guard<std::mutex> lock(dedup_mutex);
-        if (is_queued_for_voxelize.has(coords) && is_queued_for_voxelize[coords]) {
-            return; // Already queued
-        }
-        is_queued_for_voxelize[coords] = true;
-    }
-    
-    // PROFESSIONAL NOTE: Just add to queue — process_voxelization_queue() handles dispatch
-    // Do NOT immediately dispatch here — that defeats the purpose of throttling
-    {
-        std::lock_guard<std::mutex> lock(voxelization_queue_mutex);
-        voxelization_queue.push_back(coords);
-    }
-}
-
-void VividTerrainManager::_voxelize_chunk_task(void *p_userdata) {
-    VoxelizationTaskData *task_data = static_cast<VoxelizationTaskData*>(p_userdata);
-    
-    // FIX #25: Проверяем is_queued_for_deletion менеджера
-    VividTerrainManager *manager = Object::cast_to<VividTerrainManager>(
-        ObjectDB::get_instance(task_data->manager_id)
-    );
-    
-    if (!manager || manager->is_queued_for_deletion() || !manager->is_inside_tree()) {
-        memdelete(task_data);
-        return;
-    }
-    
-    // FIX #3: Используем chunk_id для thread-safe доступа к chunk
-    VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(
-        ObjectDB::get_instance(task_data->chunk_id)
-    );
-    
-    if (!chunk || chunk->is_queued_for_deletion() || !chunk->is_inside_tree()) {
-        memdelete(task_data);
-        return;
-    }
-    
-    PackedFloat32Array height_data = chunk->get_cached_heightmap();
-    int full_res = manager->chunk_size + 1;
-    
-    if (height_data.size() != full_res * full_res) {
-        memdelete(task_data);
-        return;
-    }
-    
-    VividSparseVoxelChunk *voxel_chunk = chunk->get_or_create_sparse_voxel_chunk();
-    if (!voxel_chunk) {
-        memdelete(task_data);
-        return;
-    }
-    
-    voxel_chunk->set_chunk_coords(task_data->coords);
-    voxel_chunk->set_chunk_size(manager->chunk_size);
-    voxel_chunk->set_biome_data(manager->biome_data);
-    voxel_chunk->set_heightmap_data(height_data);
-    
-    voxel_chunk->generate_sparse_voxels_from_heightmap();
-    voxel_chunk->generate_voxel_mesh();
-    
-    {
-        std::lock_guard<std::mutex> lock(manager->voxelization_queue_mutex);
-        manager->voxelization_queue.erase(task_data->coords);
-    }
-    
-    // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Clear dedup flag
-    {
-        std::lock_guard<std::mutex> lock(manager->dedup_mutex);
-        manager->is_queued_for_voxelize.erase(task_data->coords);
-    }
-    
-    UtilityFunctions::print("[VOXEL] Chunk ", task_data->coords, " voxelized successfully");
-    
-    memdelete(task_data);
-}
-
-// ========================================================================
-// PROFESSIONAL NOTE (pre-alpha-0.15): Progressive Voxel Refinement
-// LOD Upgrade Queue — processes up to MAX_LOD_UPGRADE_PER_FRAME chunks
-// that need to be upgraded from low LOD to higher quality.
-// ========================================================================
-
-void VividTerrainManager::queue_lod_upgrade(const Vector2i &coords) {
-    std::lock_guard<std::mutex> lock(lod_upgrade_queue_mutex);
-    
-    // Don't duplicate
-    for (const Vector2i &queued : lod_upgrade_queue) {
-        if (queued == coords) return;
-    }
-    
-    lod_upgrade_queue.push_back(coords);
-}
-
-void VividTerrainManager::process_lod_upgrade_queue() {
-    if (!use_voxel_mode || is_editor_mode) return;
-    
-    int upgraded = 0;
-    while (upgraded < MAX_LOD_UPGRADE_PER_FRAME) {
-        Vector2i coords;
-        bool has_item = false;
-        
-        {
-            std::lock_guard<std::mutex> lock(lod_upgrade_queue_mutex);
-            if (lod_upgrade_queue.is_empty()) break;
-            coords = lod_upgrade_queue.front()->get();
-            lod_upgrade_queue.pop_front();
-            has_item = true;
-        }
-        
-        if (!has_item) break;
-        
-        // Find the chunk
-        VividTerrainChunk *chunk = nullptr;
-        if (active_chunks.has(coords)) {
-            chunk = active_chunks[coords];
-        }
-        if (!chunk) { upgraded++; continue; }
-        
-        VividSparseVoxelChunk *voxel_chunk = chunk->sparse_voxel_chunk;
-        if (!voxel_chunk) { upgraded++; continue; }
-        
-        // Only upgrade if still at low LOD
-        if (!voxel_chunk->needs_lod_upgrade()) { upgraded++; continue; }
-        
-        // FIX #10: RAII — unique_ptr with custom deleter
-        std::unique_ptr<LodUpgradeTaskData, void(*)(LodUpgradeTaskData*)> task_data(
-            memnew(LodUpgradeTaskData),
-            [](LodUpgradeTaskData* p) { memdelete(p); }
-        );
-        task_data->manager_id = get_instance_id();
-        task_data->chunk_id = chunk->get_instance_id();
-        task_data->coords = coords;
-        
-        WorkerThreadPool::get_singleton()->add_native_task(
-            _lod_upgrade_task,
-            task_data.release(),
-            true
-        );
-        
-        upgraded++;
-    }
-}
-
-void VividTerrainManager::_lod_upgrade_task(void *p_userdata) {
-    LodUpgradeTaskData *task_data = static_cast<LodUpgradeTaskData*>(p_userdata);
-    
-    // Safety checks
-    VividTerrainManager *manager = Object::cast_to<VividTerrainManager>(
-        ObjectDB::get_instance(task_data->manager_id)
-    );
-    
-    if (!manager || manager->is_queued_for_deletion() || !manager->is_inside_tree()) {
-        memdelete(task_data);
-        return;
-    }
-    
-    VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(
-        ObjectDB::get_instance(task_data->chunk_id)
-    );
-    
-    if (!chunk || chunk->is_queued_for_deletion() || !chunk->is_inside_tree()) {
-        memdelete(task_data);
-        return;
-    }
-    
-    VividSparseVoxelChunk *voxel_chunk = chunk->sparse_voxel_chunk;
-    if (!voxel_chunk || !voxel_chunk->needs_lod_upgrade()) {
-        memdelete(task_data);
-        return;
-    }
-    
-    // Perform the LOD upgrade (runs in background thread)
-    // _upgrade_voxel_lod internally calls generate_voxel_mesh_at_lod
-    // which handles all the mesh generation with proper LOD
-    voxel_chunk->call_deferred("_upgrade_voxel_lod");
-    
-    UtilityFunctions::print("[LOD-UPGRADE] Chunk ", task_data->coords, " queued for LOD upgrade");
-    
-    memdelete(task_data);
 }

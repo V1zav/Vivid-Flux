@@ -11,18 +11,36 @@
 #include <godot_cpp/templates/hash_map.hpp>
 #include <atomic>
 #include <mutex>
+#include "../../data/resources/vivid_biome_data.h"
 
 namespace godot {
     class ArrayMesh;
     class StaticBody3D;
     class Material;
     class ShaderMaterial;
-    class VividBiomeData;
     class VividTerrainManager;
     class VividSparseVoxelChunk;
 }
 
 namespace godot {
+
+// PROFESSIONAL NOTE: VoxelRenderMode — hybrid rendering strategy.
+// Placed here because vivid_terrain_chunk.h is included by all subsystem headers.
+enum VoxelRenderMode {
+    HEIGHTMAP_ONLY = 0,
+    DEPTH_AWARE = 1,
+    FULL_VOXEL = 2
+};
+
+// Which mesher turns the density grid into triangles. Orthogonal to VoxelRenderMode:
+// the render mode decides how much of the grid is meshed, this decides how.
+// Runtime-switchable via VividTerrainManager::voxel_mesh_algorithm; snapshotted into the
+// worker task POD at dispatch so a worker never reads live manager state.
+enum VoxelMeshAlgorithm {
+    MESH_ALGO_MARCHING_CUBES = 0, // lookup-table MC + smooth normals + vertex weld
+    MESH_ALGO_SURFACE_NETS = 1    // one vertex per crossed cell, gradient normals, no weld
+};
+
 
 class VividTerrainChunk : public Node3D {
     GDCLASS(VividTerrainChunk, Node3D)
@@ -62,11 +80,13 @@ public:
     ~VividTerrainChunk();
 
     MeshInstance3D *mesh_instance = nullptr;
+    bool hide_heightmap_mesh = false;  // Editor diagnostic: hide heightmap mesh when voxel mesh is ready
 
-    bool has_collision = false; 
+    bool has_collision = false;
     std::atomic<bool> is_generating{false};  // PROFESSIONAL NOTE: atomic для thread-safety
     bool collision_queued = false;
     bool in_collision_queue = false;
+    bool voxel_collision_active = false;  // P0-round2: tracks whether voxel collision body exists
     
     std::atomic<bool> abort_generation{false};
     
@@ -104,8 +124,6 @@ public:
                                   const Vector2i &coords,
                                   const HashMap<Vector2i, EdgeHeights> &edge_cache);
 
-    void apply_generated_data(const ChunkGenerationData &data);
-
     struct GenerationResult {
         ObjectID id;
         Ref<ArrayMesh> mesh;
@@ -120,12 +138,12 @@ public:
     void create_collision();
     void remove_collision();
     bool has_collision_node() const { return static_body != nullptr; }
+    // P0-round2: Check if voxel collision (StaticBody3D on VividSparseVoxelChunk) exists
+    bool has_voxel_collision() const { return voxel_collision_active; }
+    void set_voxel_collision_active(bool p_active) { voxel_collision_active = p_active; }
     void debug_heights_summary();
-    void _log_mesh_ready(int surface_count);
     
     void _finalize_chunk_generation(Ref<ArrayMesh> p_mesh);
-    
-    Ref<ArrayMesh> create_chunk_mesh_optimized();
     
     void generate_chunk_data();
     void finalize_chunk_mesh(const ChunkGenerationData &data);
@@ -165,15 +183,24 @@ public:
     // PROFESSIONAL NOTE: Hybrid heightmap-first + lazy voxel upgrade
     bool is_voxelized = false;
     VividSparseVoxelChunk* sparse_voxel_chunk = nullptr;
+    // P0-LIFE: Tracks in-flight worker tasks that use sparse_voxel_chunk.
+    // cleanup_resources() must NOT queue_free sparse_voxel_chunk while > 0.
+    std::atomic<int> worker_task_count{0};
     
     // PROFESSIONAL NOTE: Get or create sparse voxel layer (lazy creation)
     VividSparseVoxelChunk* get_or_create_sparse_voxel_chunk();
     
-    // PROFESSIONAL NOTE: Upgrade this chunk from heightmap to voxel (seamless replacement)
-    void upgrade_to_voxel();
-    
     // PROFESSIONAL NOTE: Check if chunk has been voxelized
     bool get_is_voxelized() const { return is_voxelized; }
+
+    // Editor diagnostic: hide heightmap mesh when voxel mesh is active
+    void set_hide_heightmap_mesh(bool p_hide) {
+        hide_heightmap_mesh = p_hide;
+        if (mesh_instance) {
+            mesh_instance->set_visible(!p_hide);
+        }
+    }
+    bool get_hide_heightmap_mesh() const { return hide_heightmap_mesh; }
 };
 
 }

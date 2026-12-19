@@ -37,3 +37,17 @@ SAVE_SYSTEM_ARCHITECTURE.md
 
 # === Godot-cpp submodule (уже управляется отдельно) ===
 cpp/godot-cpp/
+# === Art binaries (source art lives in ../art, outside this repo) ===
+*.blend
+*.blend1
+*.mixar
+*.mixar1
+*.glb
+*.fbx
+*.psd
+
+# === Tooling caches / logs ===
+cpp/.cache/
+cpp/compile_commands.json
+*.log
+docs/_logs/

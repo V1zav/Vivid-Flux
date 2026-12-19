@@ -1,0 +1,40 @@
+[gd_resource type="VividBiomeData" format=3 uid="uid://escmbq7syca0"]
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_a202f"]
+noise_type = 2
+seed = 3716
+frequency = 0.032
+fractal_type = 3
+fractal_weighted_strength = 0.6
+fractal_ping_pong_strength = 0.64
+cellular_distance_function = 3
+cellular_jitter = 2.0
+cellular_return_type = 5
+domain_warp_enabled = true
+domain_warp_type = 1
+domain_warp_amplitude = 24.0
+domain_warp_frequency = 0.02
+domain_warp_fractal_octaves = 4
+domain_warp_fractal_lacunarity = 3.0
+domain_warp_fractal_gain = 0.4
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_noarx"]
+noise_type = 0
+seed = 3722
+frequency = 0.015
+
+[resource]
+base_noise = SubResource("FastNoiseLite_a202f")
+seed = 3716
+plains_ratio = 5.0
+hills_ratio = 3.0
+mountains_ratio = 2.0
+terrace_ratio = 0.4
+plateau_ratio = 0.4
+canyon_ratio = 0.25
+terrace_strength = 0.32
+plateau_amount = 0.3
+canyon_depth = 24.0
+canyon_width = 0.06
+cave_noise = SubResource("FastNoiseLite_noarx")
+use_sparse_voxel_mode = true

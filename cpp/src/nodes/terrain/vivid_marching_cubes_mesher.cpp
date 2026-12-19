@@ -1,8 +1,9 @@
 #include "vivid_marching_cubes_mesher.h"
 #include "../../data/resources/vivid_biome_data.h"
-#include <godot_cpp/variant/utility_functions.hpp>
-#include <godot_cpp/templates/hash_map.hpp>
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 using namespace godot;
 
@@ -330,47 +331,61 @@ VividMarchingCubesMesher::MeshData VividMarchingCubesMesher::generate_mesh(
     int chunk_size,
     int step,
     const Vector3& world_offset,
-    int overlap
+    int overlap,
+    int grid_size_y
 ) {
     MeshData result;
-    
+
+    // BULK ASSEMBLY (2026-09-08): accumulate in std::vector, then copy into the Packed
+    // arrays once. PackedVector3Array::append/set are GDExtension boundary ptrcalls
+    // (gen/src/variant/packed_vector3_array.cpp), not memory writes — the old per-vertex
+    // appends cost ~12 boundary calls per triangle, so a 20k-tri chunk paid ~240k of them
+    // inside the mesher alone. ptr()/ptrw() cross the boundary once.
+    std::vector<Vector3> out_verts;
+    std::vector<Vector2> out_uvs;
+    std::vector<int32_t> out_indices;
+
     // PROFESSIONAL NOTE: isolevel = 0.0f — стандартный уровень для Marching Cubes
     const float iso_level = 0.0f;
-    
+
+    // Non-cubic support: X=Z=grid_size, Y=gy. gy==grid_size gives the original cubic behaviour.
+    const int gy = (grid_size_y > 0) ? grid_size_y : grid_size;
+
     // Cube vertex offsets relative to grid position
     const Vector3 cube_offsets[8] = {
         Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 0, 1), Vector3(0, 0, 1),
         Vector3(0, 1, 0), Vector3(1, 1, 0), Vector3(1, 1, 1), Vector3(0, 1, 1)
     };
-    
+
     // PROFESSIONAL NOTE: Учитываем overlap при вычислении cubes_per_axis
     // При overlap=1 обрабатываем cubes от 0 до grid_size-2 (включительно)
     // Это гарантирует seamless границы между чанками
     int cubes_per_axis = (grid_size - overlap) / step;
-    
+    int cubes_per_y = (gy - overlap) / step;
+
     for (int cz = 0; cz < cubes_per_axis; cz++) {
-        for (int cy = 0; cy < cubes_per_axis; cy++) {
+        for (int cy = 0; cy < cubes_per_y; cy++) {
             for (int cx = 0; cx < cubes_per_axis; cx++) {
                 int x = cx * step;
                 int y = cy * step;
                 int z = cz * step;
-                
+
                 // PROFESSIONAL NOTE: Проверяем границы с учётом overlap
-                if (x + step >= grid_size || y + step >= grid_size || z + step >= grid_size) {
+                if (x + step >= grid_size || y + step >= gy || z + step >= grid_size) {
                     continue;
                 }
-                
+
                 // Get density values at 8 cube corners
                 float values[8];
-                values[0] = get_density(density_grid, x, y, z, grid_size);
-                values[1] = get_density(density_grid, x + step, y, z, grid_size);
-                values[2] = get_density(density_grid, x + step, y, z + step, grid_size);
-                values[3] = get_density(density_grid, x, y, z + step, grid_size);
-                values[4] = get_density(density_grid, x, y + step, z, grid_size);
-                values[5] = get_density(density_grid, x + step, y + step, z, grid_size);
-                values[6] = get_density(density_grid, x + step, y + step, z + step, grid_size);
-                values[7] = get_density(density_grid, x, y + step, z + step, grid_size);
-                
+                values[0] = get_density(density_grid, x, y, z, grid_size, gy);
+                values[1] = get_density(density_grid, x + step, y, z, grid_size, gy);
+                values[2] = get_density(density_grid, x + step, y, z + step, grid_size, gy);
+                values[3] = get_density(density_grid, x, y, z + step, grid_size, gy);
+                values[4] = get_density(density_grid, x, y + step, z, grid_size, gy);
+                values[5] = get_density(density_grid, x + step, y + step, z, grid_size, gy);
+                values[6] = get_density(density_grid, x + step, y + step, z + step, grid_size, gy);
+                values[7] = get_density(density_grid, x, y + step, z + step, grid_size, gy);
+
                 // Calculate cube index (which corners are inside/outside)
                 int cube_index = 0;
                 for (int i = 0; i < 8; i++) {
@@ -378,14 +393,21 @@ VividMarchingCubesMesher::MeshData VividMarchingCubesMesher::generate_mesh(
                         cube_index |= (1 << i);
                     }
                 }
-                
+
                 // Skip empty or full cubes
                 if (EDGE_TABLE[cube_index] == 0) continue;
-                
-                // Calculate LOCAL positions for cube corners (relative to chunk origin)
+
+                // Calculate LOCAL positions for cube corners (relative to chunk origin).
+                // X/Z use mesh_scale; Y uses scale=1 (1 world unit per Y cell) so every chunk
+                // samples the same integer world-Y planes → seamless vertical joins. world_offset.y
+                // is the grid's world-space bottom.
+                float mesh_scale = chunk_size / (float)(grid_size - 1);
                 Vector3 positions[8];
                 for (int i = 0; i < 8; i++) {
-                    positions[i] = (Vector3(x, y, z) + cube_offsets[i] * (float)step) * (chunk_size / (float)(grid_size - 1));
+                    Vector3 gp = Vector3(x, y, z) + cube_offsets[i] * (float)step;
+                    positions[i] = Vector3(gp.x * mesh_scale,
+                                           gp.y + world_offset.y,
+                                           gp.z * mesh_scale);
                 }
                 
                 // Interpolate vertices on intersected edges
@@ -400,54 +422,43 @@ VividMarchingCubesMesher::MeshData VividMarchingCubesMesher::generate_mesh(
                 
                 // Generate triangles
                 for (int i = 0; TRI_TABLE[cube_index][i] != -1; i += 3) {
-                    int base_idx = result.vertices.size();
-                    
+                    int32_t base_idx = (int32_t)out_verts.size();
+
                     for (int j = 0; j < 3; j++) {
                         int edge = TRI_TABLE[cube_index][i + j];
-                        result.vertices.append(edge_vertices[edge]);
-                        result.normals.append(Vector3(0, 1, 0)); // Placeholder, computed later
-                        result.uvs.append(Vector2(edge_vertices[edge].x, edge_vertices[edge].z));
+                        const Vector3 &v = edge_vertices[edge];
+                        out_verts.push_back(v);
+                        out_uvs.push_back(Vector2(v.x, v.z));
                     }
-                    
-                    result.indices.append(base_idx);
-                    result.indices.append(base_idx + 1);
-                    result.indices.append(base_idx + 2);
+
+                    out_indices.push_back(base_idx);
+                    out_indices.push_back(base_idx + 1);
+                    out_indices.push_back(base_idx + 2);
                 }
             }
         }
     }
-    
-    return result;
-}
 
-// FIX #4: DENSITY GRID GENERATION — возвращает PackedFloat32Array вместо raw pointer
-PackedFloat32Array VividMarchingCubesMesher::generate_density_grid(
-    const VividBiomeData* biome_data,
-    int grid_size,
-    int chunk_size,
-    const Vector3& chunk_world_pos
-) {
-    PackedFloat32Array grid;
-    if (!biome_data) return grid;
-    
-    int total_size = grid_size * grid_size * grid_size;
-    grid.resize(total_size);
-    float* grid_ptr = grid.ptrw();
-    float scale = chunk_size / (float)(grid_size - 1);
-    
-    for (int z = 0; z < grid_size; z++) {
-        for (int y = 0; y < grid_size; y++) {
-            for (int x = 0; x < grid_size; x++) {
-                float world_x = chunk_world_pos.x + x * scale;
-                float world_y = chunk_world_pos.y + y * scale;
-                float world_z = chunk_world_pos.z + z * scale;
-                
-                grid_ptr[grid_index(x, y, z, grid_size)] = biome_data->get_density(world_x, world_y, world_z);
-            }
-        }
+    // Single crossing of the extension boundary per array.
+    const int vcount = (int)out_verts.size();
+    if (vcount > 0) {
+        result.vertices.resize(vcount);
+        std::memcpy(result.vertices.ptrw(), out_verts.data(), sizeof(Vector3) * vcount);
+        result.uvs.resize(vcount);
+        std::memcpy(result.uvs.ptrw(), out_uvs.data(), sizeof(Vector2) * vcount);
+        // Normals are a placeholder here — every caller recomputes them (smooth normals for
+        // Marching Cubes, density gradients for Surface Nets). Filled so the array size
+        // always matches vertices.
+        result.normals.resize(vcount);
+        Vector3 *nptr = result.normals.ptrw();
+        for (int i = 0; i < vcount; i++) nptr[i] = Vector3(0, 1, 0);
+
+        const int icount = (int)out_indices.size();
+        result.indices.resize(icount);
+        std::memcpy(result.indices.ptrw(), out_indices.data(), sizeof(int32_t) * icount);
     }
-    
-    return grid;
+
+    return result;
 }
 
 // ===== APPLY MODIFICATIONS =====

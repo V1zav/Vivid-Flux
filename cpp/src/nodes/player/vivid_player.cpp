@@ -2,13 +2,40 @@
 #include "data/resources/vivid_biome_data.h"
 #include "../terrain/vivid_world_save_system.h"
 #include "../terrain/vivid_terrain_manager.h"
+#include "../magic/vivid_magic_wall.h"
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
+#include <godot_cpp/classes/input_event_key.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/label.hpp>
+#include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/classes/physics_direct_space_state3d.hpp>
+#include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
+#include <godot_cpp/classes/input_event_mouse_button.hpp>
+#include <godot_cpp/classes/area3d.hpp>
+#include <godot_cpp/classes/collision_shape3d.hpp>
+#include <godot_cpp/classes/box_shape3d.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
+#include <cmath>
 
 using namespace godot;
+
+// Terraform debug brush constants. Sized from the brief: a 4-unit blast and a 6 x 2 x 0.6 slab.
+// Reach is generous because the camera sits well above the ground.
+static const float DEBUG_SPHERE_RADIUS = 4.0f;
+static const Vector3 DEBUG_SLAB_HALF_EXTENTS = Vector3(6.0f, 2.0f, 0.6f);
+static const float DEBUG_DEFORM_REACH = 80.0f;
+
+// Camera ceiling clearance. Eye height matches the value _ready() installs; the probe starts
+// well inside the capsule so the ray never begins inside terrain, and the margin keeps the near
+// plane out of the rock rather than exactly on it.
+static const float CAMERA_EYE_HEIGHT = 1.8f;
+static const float CAMERA_PROBE_BASE = 0.3f;
+static const float CAMERA_CEILING_MARGIN = 0.25f;
+static const float CAMERA_MIN_EYE_HEIGHT = 0.45f;
+static const float CAMERA_CLEARANCE_SPEED = 12.0f;
 
 VividPlayer::VividPlayer() {
     // Дефолтные настройки
@@ -43,8 +70,49 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_gravity"), &VividPlayer::get_gravity);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "gravity", PROPERTY_HINT_RANGE, "0.0,50.0,0.1"), "set_gravity", "get_gravity");
 
+    ClassDB::bind_method(D_METHOD("set_sprint_multiplier", "v"), &VividPlayer::set_sprint_multiplier);
+    ClassDB::bind_method(D_METHOD("get_sprint_multiplier"), &VividPlayer::get_sprint_multiplier);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sprint_multiplier", PROPERTY_HINT_RANGE, "1.0,3.0,0.05"), "set_sprint_multiplier", "get_sprint_multiplier");
+
+    ClassDB::bind_method(D_METHOD("start_dash"), &VividPlayer::start_dash);
+    ClassDB::bind_method(D_METHOD("get_is_dashing"), &VividPlayer::get_is_dashing);
+    ClassDB::bind_method(D_METHOD("is_invulnerable"), &VividPlayer::is_invulnerable);
+
+    ClassDB::bind_method(D_METHOD("start_attack"), &VividPlayer::start_attack);
+    ClassDB::bind_method(D_METHOD("take_damage", "amount", "source"), &VividPlayer::take_damage);
+    ClassDB::bind_method(D_METHOD("get_hp"), &VividPlayer::get_hp);
+    ClassDB::bind_method(D_METHOD("get_max_hp"), &VividPlayer::get_max_hp);
+    ADD_SIGNAL(MethodInfo("player_damaged", PropertyInfo(Variant::FLOAT, "amount"), PropertyInfo(Variant::FLOAT, "hp")));
+    ADD_SIGNAL(MethodInfo("player_died"));
+
+    ClassDB::bind_method(D_METHOD("cast_magic"), &VividPlayer::cast_magic);
+    ClassDB::bind_method(D_METHOD("cast_wall"), &VividPlayer::cast_wall);
+    ClassDB::bind_method(D_METHOD("set_cast_element", "e"), &VividPlayer::set_cast_element);
+    ClassDB::bind_method(D_METHOD("get_cast_element"), &VividPlayer::get_cast_element);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_element", PROPERTY_HINT_ENUM, "Light,Inferno,Tide,Squall,Monolith"), "set_cast_element", "get_cast_element");
+    ClassDB::bind_method(D_METHOD("get_overload"), &VividPlayer::get_overload);
+    ClassDB::bind_method(D_METHOD("get_overload_max"), &VividPlayer::get_overload_max);
+    ClassDB::bind_method(D_METHOD("is_overheated"), &VividPlayer::is_overheated);
+    // Presentation hook: a GDScript VFX node draws the beam from these endpoints + element (GPU
+    // particles / shader). C++ carries no VFX.
+    ADD_SIGNAL(MethodInfo("magic_beam", PropertyInfo(Variant::VECTOR3, "from"), PropertyInfo(Variant::VECTOR3, "to"), PropertyInfo(Variant::INT, "element")));
+    ADD_SIGNAL(MethodInfo("overheated"));
+
     ClassDB::bind_method(D_METHOD("spawn_at_safe_height", "biome_data"), &VividPlayer::spawn_at_safe_height);
     ClassDB::bind_method(D_METHOD("update_camera", "delta"), &VividPlayer::update_camera);
+
+    // ===== RUN LAYER (extraction) =====
+    ClassDB::bind_method(D_METHOD("pickup_run_item", "item_id"), &VividPlayer::pickup_run_item);
+    ClassDB::bind_method(D_METHOD("get_run_loot"), &VividPlayer::get_run_loot);
+    ClassDB::bind_method(D_METHOD("get_run_loot_count"), &VividPlayer::get_run_loot_count);
+    ClassDB::bind_method(D_METHOD("extract_run"), &VividPlayer::extract_run);
+    ClassDB::bind_method(D_METHOD("abort_run"), &VividPlayer::abort_run);
+
+    // Signals a future Hub connects to (player stays Hub-agnostic).
+    ADD_SIGNAL(MethodInfo("run_item_picked", PropertyInfo(Variant::STRING, "item_id")));
+    ADD_SIGNAL(MethodInfo("run_extracted", PropertyInfo(Variant::PACKED_STRING_ARRAY, "loot")));
+    ADD_SIGNAL(MethodInfo("run_failed", PropertyInfo(Variant::PACKED_STRING_ARRAY, "loot_lost")));
+    ADD_SIGNAL(MethodInfo("interacted", PropertyInfo(Variant::OBJECT, "target")));
 }
 
 void VividPlayer::_ready() {
@@ -53,7 +121,7 @@ void VividPlayer::_ready() {
     camera = memnew(Camera3D);
     camera->set_name("PlayerCamera");
     add_child(camera);
-    camera->set_position(Vector3(0, 1.8f, 0)); 
+    camera->set_position(Vector3(0, CAMERA_EYE_HEIGHT, 0));
     // Camera Z-Far: Increase far plane to make sure terrain is visible
     camera->set_far(2000.0f);
 
@@ -68,6 +136,24 @@ void VividPlayer::_ready() {
 
     // Правильный каст узла в C++
     fps_label = Object::cast_to<Label>(get_node_or_null("FPSLabel/Display"));
+
+    // Melee hitbox: a sensor Area3D in front of the player (chest height). It only DEALS damage
+    // during the active window; it monitors the enemy layer (bit 3 / value 4).
+    hitbox = memnew(Area3D);
+    hitbox->set_name("MeleeHitbox");
+    hitbox->set_collision_layer(0);      // не является телом-целью
+    hitbox->set_collision_mask(4);       // видит врагов (layer 3)
+    hitbox->set_monitoring(true);
+    add_child(hitbox);
+    hitbox->set_position(Vector3(0.0f, 1.0f, -1.2f)); // forward is -Z
+    {
+        Ref<BoxShape3D> box;
+        box.instantiate();
+        box->set_size(Vector3(1.4f, 1.4f, 1.8f));
+        CollisionShape3D *cs = memnew(CollisionShape3D);
+        cs->set_shape(box);
+        hitbox->add_child(cs);
+    }
 
     Input::get_singleton()->set_mouse_mode(Input::MOUSE_MODE_CAPTURED);
 }
@@ -86,11 +172,53 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     Ref<InputEventMouseMotion> mouse_motion = event;
     if (mouse_motion.is_valid() && Input::get_singleton()->get_mouse_mode() == Input::MOUSE_MODE_CAPTURED) {
         Vector2 delta = mouse_motion->get_relative();
-        
+
         rotate_y(-delta.x * sensitivity * 0.002f);
-        
+
         camera_rotation_x -= delta.y * sensitivity * 0.002f;
         camera_rotation_x = CLAMP(camera_rotation_x, -Math_PI / 2.1f, Math_PI / 2.1f);
+    }
+
+    // Attack (LMB) / cast magic (RMB).
+    Ref<InputEventMouseButton> mb = event;
+    if (mb.is_valid() && mb->is_pressed()) {
+        if (mb->get_button_index() == MOUSE_BUTTON_LEFT) start_attack();
+        else if (mb->get_button_index() == MOUSE_BUTTON_RIGHT) cast_magic();
+    }
+
+    // Debug teleport / HUD hotkeys (edge-triggered).
+    Ref<InputEventKey> key = event;
+    if (key.is_valid() && key->is_pressed() && !key->is_echo()) {
+        switch (key->get_keycode()) {
+            case KEY_1: _teleport_to_nearest_biome(0); break; // Plains
+            case KEY_2: _teleport_to_nearest_biome(1); break; // Hills
+            case KEY_3: _teleport_to_nearest_biome(2); break; // Mountains
+            case KEY_H: show_debug_hud = !show_debug_hud; break;
+            case KEY_E: _try_interact(); break;              // interact (pick up loot / POI)
+            case KEY_F: cast_wall(); break;                  // magic form 2: conjure a wall
+            case KEY_C: cast_element = (cast_element + 1) % 5; break; // cycle element (VFX colour/form)
+            case KEY_Q: start_dash(); break;                 // dash / dodge (i-frames while dashing)
+            case KEY_X: extract_run(); break;                // TEMP extract stub (no Hub yet)
+            case KEY_Z: abort_run(); break;                  // TEMP fail-run stub
+            case KEY_G: _debug_deform(false); break;         // DEBUG: carve a sphere (explosion)
+            case KEY_J: _debug_deform(true); break;          // DEBUG: carve a slab (blade cut)
+            case KEY_0: { // teleport to world origin at a safe height
+                _ensure_terrain_manager();
+                float h = 20.0f;
+                if (terrain_manager && terrain_manager->get_biome_data().is_valid())
+                    h = terrain_manager->get_biome_data()->calculate_height(0.0f, 0.0f) + 3.0f;
+                set_global_position(Vector3(0.0f, h, 0.0f));
+            } break;
+            case KEY_T: { // unstuck: pop to a safe height above current XZ
+                _ensure_terrain_manager();
+                Vector3 p = get_global_position();
+                if (terrain_manager && terrain_manager->get_biome_data().is_valid()) {
+                    float h = terrain_manager->get_biome_data()->calculate_height(p.x, p.z) + 3.0f;
+                    set_global_position(Vector3(p.x, h, p.z));
+                }
+            } break;
+            default: break;
+        }
     }
 }
 
@@ -115,26 +243,242 @@ void VividPlayer::_physics_process(double delta) {
         }
     }
 
-    // Интерполяция движения (Lerp)
-    float accel = is_on_floor() ? 10.0f : 3.0f;
-    velocity.x = Math::lerp(velocity.x, direction.x * speed, accel * (float)delta);
-    velocity.z = Math::lerp(velocity.z, direction.z * speed, accel * (float)delta);
+    // Dash timers.
+    if (dash_cd_timer > 0.0f) dash_cd_timer -= (float)delta;
+    if (dash_timer > 0.0f) {
+        dash_timer -= (float)delta;
+        is_dashing = dash_timer > 0.0f;
+    } else {
+        is_dashing = false;
+    }
+
+    if (is_dashing) {
+        // Dash overrides horizontal control with a fixed burst (gravity/jump still apply via velocity.y).
+        velocity.x = dash_dir.x * dash_speed;
+        velocity.z = dash_dir.z * dash_speed;
+    } else {
+        // Sprint: hold Shift for a faster ground speed (a run-pacing knob, not a new system).
+        bool sprinting = input->is_physical_key_pressed(KEY_SHIFT) && input_dir.length() > 0.01f;
+        float move_speed = speed * (sprinting ? sprint_multiplier : 1.0f);
+
+        // Интерполяция движения (Lerp)
+        float accel = is_on_floor() ? 10.0f : 3.0f;
+        velocity.x = Math::lerp(velocity.x, direction.x * move_speed, accel * (float)delta);
+        velocity.z = Math::lerp(velocity.z, direction.z * move_speed, accel * (float)delta);
+    }
 
     set_velocity(velocity);
     move_and_slide();
-    
-    // Обновление FPS через кэш
-    if (fps_label) {
-        fps_label->set_text("FPS: " + String::num_int64((int64_t)Engine::get_singleton()->get_frames_per_second()));
-    }
-    
+
+    _update_attack(delta);
+    _update_magic(delta);
+
+    // Debug HUD (FPS + world/chunk/biome readout) on the existing FPSLabel/Display.
+    _update_debug_hud();
+
     update_camera(delta);
 }
 
-void VividPlayer::update_camera(double delta) {
+// ========================================================================
+// DEBUG HUD + TELEPORT (extends the existing FPSLabel/Display; no new framework)
+// ========================================================================
+
+
+// ========================================================================
+// TERRAFORM DEBUG (hotkeys G / J)
+// ========================================================================
+
+bool VividPlayer::_aim_terrain_point(Vector3 &r_point) const {
+    // Ray from the camera along its forward axis. Godot cameras look down LOCAL -Z, so the
+    // forward vector is the negated third basis column.
     if (camera) {
-        camera->set_rotation(Vector3(camera_rotation_x, 0, 0));
+        const Transform3D cam = camera->get_global_transform();
+        const Vector3 from = cam.origin;
+        const Vector3 to = from - cam.basis.get_column(2) * DEBUG_DEFORM_REACH;
+
+        if (World3D *w = get_world_3d().ptr()) {
+            if (PhysicsDirectSpaceState3D *space = w->get_direct_space_state()) {
+                Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(from, to);
+                q->set_collision_mask(2); // terrain layer only — ignore enemies and pickups
+                TypedArray<RID> exclude;
+                exclude.push_back(get_rid());
+                q->set_exclude(exclude);
+                Dictionary hit = space->intersect_ray(q);
+                if (!hit.is_empty()) {
+                    r_point = hit["position"];
+                    return true;
+                }
+            }
+        }
     }
+
+    // Fallback: the analytic surface directly under the player. The ray misses more often than
+    // it looks like it should, because generate_heightmap_collisions is off and only FULL_VOXEL
+    // chunks carry a collider — aim past that ring and there is physically nothing to hit.
+    if (terrain_manager && terrain_manager->get_biome_data().is_valid()) {
+        const Vector3 p = get_global_position();
+        r_point = Vector3(p.x, terrain_manager->get_biome_data()->calculate_height(p.x, p.z), p.z);
+        return true;
+    }
+    return false;
+}
+
+void VividPlayer::_debug_deform(bool p_box) {
+    _ensure_terrain_manager();
+    if (!terrain_manager) {
+        UtilityFunctions::print("[DEFORM] no VividTerrainManager in scene");
+        return;
+    }
+
+    Vector3 point;
+    if (!_aim_terrain_point(point)) {
+        UtilityFunctions::print("[DEFORM] no aim point (no collider hit and no biome data)");
+        return;
+    }
+
+    if (p_box) {
+        // Blade slab, oriented to the camera: wide and tall across the view, thin along it, so
+        // it reads as a cut THROUGH the rock rather than a box removed from it. Without the
+        // orientation the slab would always be world-axis-aligned and could not be aimed at a
+        // face, which is the whole point of the test.
+        Basis basis = camera ? camera->get_global_transform().basis : get_global_transform().basis;
+        terrain_manager->deform_box(point, DEBUG_SLAB_HALF_EXTENTS, basis);
+        UtilityFunctions::print("[DEFORM] slab cut at ", point);
+    } else {
+        terrain_manager->deform_sphere(point, DEBUG_SPHERE_RADIUS);
+        UtilityFunctions::print("[DEFORM] sphere carve r=", DEBUG_SPHERE_RADIUS, " at ", point);
+    }
+}
+
+void VividPlayer::_ensure_terrain_manager() {
+    if (terrain_manager && terrain_manager->is_inside_tree()) return;
+    // Common layout: TerrainManager is a sibling of the "Player" node under the scene root.
+    terrain_manager = Object::cast_to<VividTerrainManager>(get_node_or_null(NodePath("../../VividTerrainManager")));
+    if (terrain_manager) return;
+    // Fallback: search the current scene for the first VividTerrainManager.
+    SceneTree *tree = Object::cast_to<SceneTree>(get_tree());
+    Node *scene = tree ? tree->get_current_scene() : nullptr;
+    if (scene) {
+        TypedArray<Node> found = scene->find_children("*", "VividTerrainManager", true, false);
+        if (found.size() > 0) terrain_manager = Object::cast_to<VividTerrainManager>(found[0]);
+    }
+}
+
+void VividPlayer::_update_debug_hud() {
+    if (!fps_label) return;
+
+    int fps = (int)Engine::get_singleton()->get_frames_per_second();
+    String text = "FPS: " + String::num_int64(fps);
+
+    if (show_debug_hud) {
+        _ensure_terrain_manager();
+        Vector3 p = get_global_position();
+        text += "\nPos: " + String::num(p.x, 1) + ", " + String::num(p.y, 1) + ", " + String::num(p.z, 1);
+        if (terrain_manager) {
+            int cs = (int)terrain_manager->get_chunk_size();
+            if (cs < 1) cs = 1;
+            int ccx = (int)std::floor(p.x / (float)cs);
+            int ccz = (int)std::floor(p.z / (float)cs);
+            text += "\nChunk: (" + String::num_int64(ccx) + ", " + String::num_int64(ccz) + ")";
+            Ref<VividBiomeData> biome = terrain_manager->get_biome_data();
+            if (biome.is_valid()) {
+                Dictionary info = biome->get_terrain_info(p.x, p.z);
+                text += "\n" + String(info["biome_name"]) + " | " + String(info["region"])
+                      + " | ground=" + String::num((float)info["height"], 1);
+            }
+        }
+        const char *atk = attack_state == ATK_STARTUP ? " ATK:startup"
+                        : attack_state == ATK_ACTIVE  ? " ATK:ACTIVE"
+                        : attack_state == ATK_RECOVERY ? " ATK:recovery" : "";
+        text += "\nHP: " + String::num((int)hp) + "/" + String::num((int)max_hp)
+              + (is_dashing ? "  [DASH i-frames]" : "") + atk;
+        const char *elem_names[5] = { "Light", "Inferno", "Tide", "Squall", "Monolith" };
+        text += "\nOverload: " + String::num((int)overload) + "/" + String::num((int)overload_max)
+              + (overheat_timer > 0.0f ? "  [OVERHEAT]" : "")
+              + "   Element: " + String(elem_names[cast_element % 5]) + " [C]";
+        text += "\nCarrying: " + String::num_int64(run_loot.size()) + " (run loot)";
+        text += "\n[LMB]Attack [RMB]Beam [F]Wall [Q]Dash [Shift]Sprint [E]Interact [X]Extract [Z]Fail";
+        text += "\n[1]Plains [2]Hills [3]Mtn [0]Origin [T]Unstuck [H]HUD";
+        text += "\n[G]Carve sphere r4  [J]Blade cut 6x2x0.6";
+    }
+
+    fps_label->set_text(text);
+}
+
+void VividPlayer::_teleport_to_nearest_biome(int target_biome) {
+    _ensure_terrain_manager();
+    if (!terrain_manager) return;
+    Ref<VividBiomeData> biome = terrain_manager->get_biome_data();
+    if (biome.is_null()) return;
+
+    int cs = (int)terrain_manager->get_chunk_size();
+    if (cs < 1) cs = 1;
+    Vector3 p = get_global_position();
+    int ccx = (int)std::floor(p.x / (float)cs);
+    int ccz = (int)std::floor(p.z / (float)cs);
+
+    // Deterministic outward ring search (pure math — no streaming dependency).
+    const int max_r = 96;
+    for (int r = 0; r <= max_r; r++) {
+        for (int dz = -r; dz <= r; dz++) {
+            for (int dx = -r; dx <= r; dx++) {
+                if (std::max(std::abs(dx), std::abs(dz)) != r) continue; // ring perimeter only
+                float wx = (ccx + dx) * (float)cs + cs * 0.5f;
+                float wz = (ccz + dz) * (float)cs + cs * 0.5f;
+                Dictionary info = biome->get_terrain_info(wx, wz);
+                if ((int)info["biome"] == target_biome) {
+                    float h = (float)info["height"];
+                    set_global_position(Vector3(wx, h + 3.0f, wz));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void VividPlayer::update_camera(double delta) {
+    if (!camera) return;
+    camera->set_rotation(Vector3(camera_rotation_x, 0, 0));
+
+    // ===== CEILING CLEARANCE (X-ray fix) =====
+    // The capsule stops at a tunnel ceiling, but the eye sits EYE_HEIGHT above the origin and
+    // can end up on the far side of that ceiling — the camera is inside the rock and renders
+    // the world from within it, so the player sees straight through the terrain.
+    //
+    // Nothing about the capsule can fix this: the eye is simply higher than the body's contact
+    // point. The camera has to check its own clearance. Cast from a point safely inside the
+    // capsule up to where the eye wants to be; if rock is in the way, sit just under it.
+    //
+    // Scales with nothing hard-coded to chunk_size — it is a property of the character, not the
+    // terrain grid — but the minimum keeps the eye above the feet at any ceiling height, so a
+    // crawl-space clamps instead of dropping the view into the floor.
+    float target_eye = CAMERA_EYE_HEIGHT;
+
+    if (World3D *w = get_world_3d().ptr()) {
+        if (PhysicsDirectSpaceState3D *space = w->get_direct_space_state()) {
+            const Vector3 base = get_global_position() + Vector3(0.0f, CAMERA_PROBE_BASE, 0.0f);
+            const Vector3 top = get_global_position() + Vector3(0.0f, CAMERA_EYE_HEIGHT, 0.0f);
+
+            Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(base, top);
+            q->set_collision_mask(2); // terrain only
+            TypedArray<RID> exclude;
+            exclude.push_back(get_rid());
+            q->set_exclude(exclude);
+
+            Dictionary hit = space->intersect_ray(q);
+            if (!hit.is_empty()) {
+                const Vector3 hp = hit["position"];
+                const float clearance = hp.y - get_global_position().y - CAMERA_CEILING_MARGIN;
+                target_eye = Math::max(CAMERA_MIN_EYE_HEIGHT, Math::min(CAMERA_EYE_HEIGHT, clearance));
+            }
+        }
+    }
+
+    // Eased, not snapped: a hard jump every time the ray flickers on a voxel edge reads as
+    // camera stutter, which is worse than the brief clip it prevents.
+    const float current = camera->get_position().y;
+    const float t = Math::min(1.0f, (float)delta * CAMERA_CLEARANCE_SPEED);
+    camera->set_position(Vector3(0.0f, current + (target_eye - current) * t, 0.0f));
 }
 
 // Геттеры и сеттеры
@@ -146,6 +490,276 @@ void VividPlayer::set_sensitivity(float p_sensitivity) { sensitivity = p_sensiti
 float VividPlayer::get_sensitivity() const { return sensitivity; }
 void VividPlayer::set_gravity(float p_gravity) { gravity = p_gravity; }
 float VividPlayer::get_gravity() const { return gravity; }
+void VividPlayer::set_sprint_multiplier(float v) { sprint_multiplier = v < 1.0f ? 1.0f : v; }
+float VividPlayer::get_sprint_multiplier() const { return sprint_multiplier; }
+
+void VividPlayer::start_dash() {
+    if (dash_cd_timer > 0.0f || dash_timer > 0.0f) return; // on cooldown / already dashing
+    Input *input = Input::get_singleton();
+    Vector2 idir = input->get_vector("ui_left", "ui_right", "ui_up", "ui_down");
+    Vector3 d = get_transform().basis.xform(Vector3(idir.x, 0.0f, idir.y));
+    if (d.length() < 0.01f) {
+        d = -get_transform().basis.get_column(2); // no input → dash where we face (forward, -Z)
+    }
+    d.y = 0.0f;
+    if (d.length() < 0.01f) return;
+    dash_dir = d.normalized();
+    dash_timer = dash_time;
+    dash_cd_timer = dash_cooldown;
+    is_dashing = true;
+}
+
+// ========================================================================
+// COMBAT (primitives): one melee swing with startup → active → recovery windows.
+// ========================================================================
+
+void VividPlayer::start_attack() {
+    if (attack_state != ATK_IDLE) return; // no cancel/queue for now
+    attack_state = ATK_STARTUP;
+    attack_timer = attack_startup;
+}
+
+void VividPlayer::_apply_hitbox_damage() {
+    if (!hitbox) return;
+    TypedArray<Node3D> bodies = hitbox->get_overlapping_bodies();
+    for (int i = 0; i < bodies.size(); i++) {
+        Object *b = bodies[i]; // Variant → Object*
+        if (!b) continue;
+        uint64_t id = b->get_instance_id();
+        if (attack_hits.find(id) != attack_hits.end()) continue; // once per target per swing
+        if (b->has_method("take_damage")) {
+            b->call("take_damage", attack_damage, this);
+            attack_hits.insert(id);
+        }
+    }
+}
+
+void VividPlayer::_update_attack(double delta) {
+    if (attack_state == ATK_IDLE) return;
+    attack_timer -= (float)delta;
+    switch (attack_state) {
+        case ATK_STARTUP:
+            if (attack_timer <= 0.0f) { attack_state = ATK_ACTIVE; attack_timer = attack_active_time; attack_hits.clear(); }
+            break;
+        case ATK_ACTIVE:
+            _apply_hitbox_damage();
+            if (attack_timer <= 0.0f) { attack_state = ATK_RECOVERY; attack_timer = attack_recovery; }
+            break;
+        case ATK_RECOVERY:
+            if (attack_timer <= 0.0f) { attack_state = ATK_IDLE; }
+            break;
+        default: break;
+    }
+}
+
+void VividPlayer::take_damage(float amount, Object *source) {
+    (void)source;
+    if (is_invulnerable()) return; // dash i-frames negate the hit
+    if (amount <= 0.0f) return;
+    hp -= amount;
+    emit_signal("player_damaged", amount, hp);
+    UtilityFunctions::print("[PLAYER] Took ", amount, " dmg → HP ", hp);
+    if (hp <= 0.0f) _die();
+}
+
+void VividPlayer::_die() {
+    // Death == failed run: run loot is lost (meta untouched). For testing we reset HP and pop to a
+    // safe spot so the loop keeps going; a real death flow lands with the Hub.
+    UtilityFunctions::print("[PLAYER] Died — failing run.");
+    emit_signal("player_died");
+    abort_run();
+    hp = max_hp;
+    attack_state = ATK_IDLE;
+    _ensure_terrain_manager();
+    Vector3 p = get_global_position();
+    if (terrain_manager && terrain_manager->get_biome_data().is_valid()) {
+        float h = terrain_manager->get_biome_data()->calculate_height(p.x, p.z) + 3.0f;
+        set_global_position(Vector3(p.x, h, p.z));
+    }
+    set_velocity(Vector3());
+}
+
+// ========================================================================
+// MAGIC (refraction): one form — a piercing light beam. Resource = a single OVERLOAD meter that
+// fills per cast and vents over time; hitting the cap = a short OVERHEAT lockout (greedy-cast risk).
+// No terrain edits here (that lands with the voxel-mod foundation); no VFX (GDScript draws the beam
+// from the magic_beam signal endpoints).
+// ========================================================================
+
+void VividPlayer::cast_magic() {
+    if (overheat_timer > 0.0f) return;   // overheated → locked out
+    if (cast_cd_timer > 0.0f) return;    // per-cast cadence
+    if (!camera) return;
+    Ref<World3D> world = get_world_3d();
+    if (world.is_null()) return;
+    PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
+    if (!space) return;
+
+    Vector3 from = camera->get_global_position();
+    Vector3 dir = -camera->get_global_transform().basis.get_column(2);
+    Vector3 to = from + dir * magic_range;
+
+    // The beam pierces enemies (light through space) and stops at terrain / anything without
+    // take_damage. Re-raycast excluding each enemy already hit.
+    TypedArray<RID> exclude;
+    exclude.push_back(get_rid());
+    Vector3 beam_end = to;
+    int hits = 0;
+    for (int i = 0; i < 8; i++) {
+        Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(from, to);
+        q->set_collision_mask(2 | 4); // terrain (2) + enemies (4)
+        q->set_exclude(exclude);
+        Dictionary hit = space->intersect_ray(q);
+        if (hit.is_empty()) { beam_end = to; break; }
+        Vector3 hpos = hit["position"];
+        beam_end = hpos;
+        Variant cvar = hit["collider"];
+        Object *c = cvar;
+        if (c && c->has_method("take_damage")) {
+            c->call("take_damage", magic_damage, this);
+            hits++;
+            RID rid = hit["rid"];
+            exclude.push_back(rid);
+            continue; // pierce onward
+        }
+        break; // terrain / non-damageable stops the beam
+    }
+
+    overload += overload_per_cast;
+    cast_cd_timer = cast_cooldown;
+    if (overload >= overload_max) {
+        overload = overload_max;
+        overheat_timer = overheat_lockout;
+        emit_signal("overheated");
+        UtilityFunctions::print("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
+    }
+    emit_signal("magic_beam", from, beam_end, cast_element);
+    UtilityFunctions::print("[MAGIC] Refraction beam — ", hits, " hit(s). Overload ",
+        (int)overload, "/", (int)overload_max);
+}
+
+void VividPlayer::_update_magic(double delta) {
+    if (cast_cd_timer > 0.0f) cast_cd_timer -= (float)delta;
+    if (overheat_timer > 0.0f) overheat_timer -= (float)delta;
+    if (overload > 0.0f) {
+        overload -= overload_vent * (float)delta;
+        if (overload < 0.0f) overload = 0.0f;
+    }
+}
+
+// Magic form 2: conjure a short-lived wall ahead of the player (space control). Same OVERLOAD
+// resource, higher cost. The wall is a VividMagicWall (box mesh + collision) borrowing the terrain
+// material for now.
+void VividPlayer::cast_wall() {
+    if (overheat_timer > 0.0f) return;
+    if (cast_cd_timer > 0.0f) return;
+    if (!camera) return;
+    Ref<World3D> world = get_world_3d();
+    if (world.is_null()) return;
+    PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
+    if (!space) return;
+
+    Vector3 fwd = -camera->get_global_transform().basis.get_column(2);
+    fwd.y = 0.0f;
+    if (fwd.length() < 0.01f) return;
+    fwd = fwd.normalized();
+
+    Vector3 base = get_global_position() + fwd * wall_distance;
+    // Drop the wall onto the ground under the target point.
+    Ref<PhysicsRayQueryParameters3D> gq =
+        PhysicsRayQueryParameters3D::create(base + Vector3(0, 5, 0), base - Vector3(0, 30, 0));
+    gq->set_collision_mask(2); // terrain
+    TypedArray<RID> excl; excl.push_back(get_rid());
+    gq->set_exclude(excl);
+    Dictionary ghit = space->intersect_ray(gq);
+    float ground_y = base.y;
+    if (!ghit.is_empty()) { Vector3 gp = ghit["position"]; ground_y = gp.y; }
+
+    SceneTree *st = Object::cast_to<SceneTree>(get_tree());
+    Node *scene = st ? st->get_current_scene() : nullptr;
+    if (!scene) return;
+
+    VividMagicWall *wall = memnew(VividMagicWall);
+    wall->set_wall_size(wall_size);
+    wall->set_lifetime(wall_lifetime);
+    _ensure_terrain_manager();
+    if (terrain_manager && terrain_manager->get_terrain_material().is_valid()) {
+        wall->set_wall_material(terrain_manager->get_terrain_material());
+    }
+    scene->add_child(wall);
+    wall->set_global_position(Vector3(base.x, ground_y + wall_size.y * 0.5f, base.z));
+    wall->set_rotation(Vector3(0.0f, get_rotation().y, 0.0f)); // thin axis blocks `fwd`
+
+    overload += wall_overload_cost;
+    cast_cd_timer = cast_cooldown;
+    if (overload >= overload_max) {
+        overload = overload_max;
+        overheat_timer = overheat_lockout;
+        emit_signal("overheated");
+        UtilityFunctions::print("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
+    }
+    UtilityFunctions::print("[MAGIC] Conjured wall. Overload ", (int)overload, "/", (int)overload_max);
+}
+
+// ========================================================================
+// RUN LAYER (extraction): temporary carry, extract commits, fail loses. No Hub yet — the
+// extract/fail are driven by debug keys (X/Z) and emit signals a future Hub will consume.
+// ========================================================================
+
+void VividPlayer::pickup_run_item(const String &item_id) {
+    run_loot.push_back(item_id);
+    emit_signal("run_item_picked", item_id);
+    UtilityFunctions::print("[RUN] Picked up '", item_id, "' — carrying ", run_loot.size());
+}
+
+void VividPlayer::extract_run() {
+    // Commit: hand the run loot off (a future Hub connects to run_extracted to bank it into meta),
+    // then clear the run carry. Stub: we just announce + clear; meta storage lands with the Hub.
+    UtilityFunctions::print("[RUN] Extracted — ", run_loot.size(), " item(s) secured.");
+    emit_signal("run_extracted", run_loot);
+    run_loot.clear();
+}
+
+void VividPlayer::abort_run() {
+    // Fail / no-extract: run loot is LOST. Meta (runes/progress) is untouched.
+    UtilityFunctions::print("[RUN] Failed — ", run_loot.size(), " item(s) lost.");
+    emit_signal("run_failed", run_loot);
+    run_loot.clear();
+}
+
+// Forward interact ray from the camera. If the hit collider (or its owner) exposes
+// on_player_interact(player), call it deferred; otherwise emit `interacted(target)`. Loot/POI nodes
+// implement on_player_interact and call back player.pickup_run_item(...). Terrain is untouched.
+void VividPlayer::_try_interact() {
+    if (!camera) return;
+    Ref<World3D> world = get_world_3d();
+    if (world.is_null()) return;
+    PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
+    if (!space) return;
+
+    Vector3 from = camera->get_global_position();
+    Vector3 dir = -camera->get_global_transform().basis.get_column(2); // camera forward (-Z)
+    Vector3 to = from + dir * interact_range;
+
+    Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(from, to);
+    // Exclude self so we don't hit our own capsule.
+    TypedArray<RID> excl;
+    excl.push_back(get_rid());
+    q->set_exclude(excl);
+
+    Dictionary hit = space->intersect_ray(q);
+    if (hit.is_empty()) return;
+
+    Variant collider_var = hit["collider"];
+    Object *collider = collider_var; // Variant → Object*
+    if (!collider) return;
+
+    if (collider->has_method("on_player_interact")) {
+        collider->call_deferred("on_player_interact", this);
+    } else {
+        emit_signal("interacted", collider);
+    }
+}
 
 void VividPlayer::spawn_at_safe_height(const Ref<VividBiomeData> &biome_data) {
     if (biome_data.is_null()) return;

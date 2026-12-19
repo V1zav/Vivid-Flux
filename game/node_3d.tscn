@@ -1,44 +1,90 @@
 [gd_scene format=3 uid="uid://do6eadaw32lql"]
 
-[ext_resource type="Script" uid="uid://c8pl6s1mk4wdo" path="res://scripts/voxel_migration.gd" id="1_noarx"]
 [ext_resource type="Material" uid="uid://bxrbytb3e2m43" path="res://resources/shaders/terrain_material.tres" id="2_noarx"]
+[ext_resource type="Script" uid="uid://b5l674m0drbih" path="res://vfx/magic_beam_vfx.gd" id="3_a0tk4"]
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_a202f"]
-noise_type = 0
-seed = 3715
-fractal_octaves = 8
-fractal_lacunarity = 3.2
-fractal_gain = 0.4
+seed = 3714
+frequency = 0.008
+fractal_lacunarity = 2.5
+fractal_weighted_strength = 0.5
+domain_warp_enabled = true
+domain_warp_frequency = 0.0022
+domain_warp_fractal_type = 0
+domain_warp_fractal_octaves = 2
+domain_warp_fractal_lacunarity = 2.0
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_noarx"]
 noise_type = 0
-seed = 3721
+seed = 3720
 frequency = 0.015
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_detail"]
+seed = 3715
+frequency = 0.35
+fractal_octaves = 3
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_erosion"]
+seed = 3716
+frequency = 1.0
+fractal_octaves = 1
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_overhang"]
+seed = 3717
+frequency = 0.022
+fractal_octaves = 2
 
 [sub_resource type="VividBiomeData" id="VividBiomeData_noarx"]
 base_noise = SubResource("FastNoiseLite_a202f")
-seed = 3715
-plains_ratio = 20.0
-hills_ratio = 5.0
-mountains_ratio = 12.0
+height_multiplier = 34.0
+detail_noise = SubResource("FastNoiseLite_detail")
+detail_weight = 1.2
+erosion_noise = SubResource("FastNoiseLite_erosion")
+erosion_weight = 8.0
+overhang_noise = SubResource("FastNoiseLite_overhang")
+overhang_intensity = 0.09
+seed = 3714
+plains_ratio = 5.0
+hills_ratio = 2.0
+mountains_ratio = 3.0
+terrace_ratio = 0.14
+plateau_ratio = 0.11
+canyon_ratio = 0.13
+terrace_strength = 0.45
+terrace_height = 7.0
+plateau_amount = 0.8
+plateau_height = 14.0
+canyon_depth = 14.0
+canyon_width = 0.24
+basin_ratio = 0.16
+basin_depth = 16.0
+badlands_ratio = 0.16
+badlands_strength = 16.0
 cave_noise = SubResource("FastNoiseLite_noarx")
-voxel_max_depth = 16
+voxel_max_depth = 8
 use_sparse_voxel_mode = true
 
+[sub_resource type="PhysicsMaterial" id="PhysicsMaterial_noarx"]
+
 [node name="Node3D" type="Node3D" unique_id=775382909]
-script = ExtResource("1_noarx")
+
+[node name="Node3D" type="Node3D" parent="." unique_id=380769566]
 
 [node name="VividTerrainManager" type="VividTerrainManager" parent="." unique_id=894450788]
 biome_data = SubResource("VividBiomeData_noarx")
-render_distance = 3
-chunk_size = 64.0
-use_voxel_mode = true
+render_distance = 4
 terrain_material = ExtResource("2_noarx")
-seed = 3715
-player_node_path = NodePath("../Player/VividPlayer")
+seed = 3714
+player_node_path = NodePath("../VividPlayer")
 collision_radius_chunks = 3
-hysteresis_chunks = 4
-script = ExtResource("1_noarx")
+hysteresis_chunks = 10
+generate_heightmap_collisions = false
+full_voxel_distance = 2.0
+depth_aware_distance = 16.0
+voxel_lod_distance = 12.0
+voxel_mesh_algorithm = 1
+verbose_logging = true
+surface_nets_sharpness = 0.75
 
 [node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=2122762368]
 transform = Transform3D(0.97317886, 0.12630257, 0.19227725, 0, -0.8358073, 0.5490229, 0.23004973, -0.53429747, -0.81339, 0, 42.865097, 0)
@@ -46,19 +92,32 @@ light_color = Color(0.9843137, 0.9647059, 0.49803922, 1)
 light_indirect_energy = 2.0
 shadow_enabled = true
 
-[node name="Player" type="Node3D" parent="." unique_id=1369362919]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 40, 0)
+[node name="VividPickup" type="VividPickup" parent="." unique_id=1616136076]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0)
 
-[node name="VividPlayer" type="VividPlayer" parent="Player" unique_id=1207103998]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -28.165298, -19.70227, -22.04422)
+[node name="VividExtractionPoint" type="VividExtractionPoint" parent="." unique_id=2132605740]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 40, 3, 0)
+physics_material_override = SubResource("PhysicsMaterial_noarx")
+
+[node name="VividEnemy" type="VividEnemy" parent="." unique_id=122395552]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -20, 4, 0)
+
+[node name="VividPlayer" type="VividPlayer" parent="." unique_id=1207103998]
+speed = 20.0
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 5, 0)
 collision_layer = 3
 collision_mask = 3
 
-[node name="FPSLabel" type="CanvasLayer" parent="Player/VividPlayer" unique_id=1425919577]
+[node name="FPSLabel" type="CanvasLayer" parent="VividPlayer" unique_id=1425919577]
 layer = 3
 follow_viewport_enabled = true
 
-[node name="Display" type="Label" parent="Player/VividPlayer/FPSLabel" unique_id=1051277756]
+[node name="Display" type="Label" parent="VividPlayer/FPSLabel" unique_id=1051277756]
 offset_right = 40.0
 offset_bottom = 23.0
 text = "fps"
+
+[node name="Node3D2" type="Node3D" parent="." unique_id=683322845]
+script = ExtResource("3_a0tk4")
+player_path = NodePath("../VividPlayer")
+debug_log = true

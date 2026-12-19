@@ -1,0 +1,148 @@
+#ifndef VIVID_VOXEL_EDITS_H
+#define VIVID_VOXEL_EDITS_H
+
+// VividVoxelEdits — the player's deformations, as a sparse override on top of the analytic
+// density field. Replaces the old `std::unordered_map<uint32_t, uint8_t> voxel_data`.
+//
+// TWO THINGS CHANGE VERSUS THE OLD LAYER, AND BOTH MATTER:
+//
+// 1. VALUES ARE SIGNED DISTANCES, NOT A MATERIAL BYTE. The old layer stored VOXEL_AIR and the
+//    mesher slammed the density to a flat -1.0 at those samples. That is a binary mask: the
+//    iso-surface can then only pass through the middle of a cell, so a crater comes out
+//    stair-stepped and Surface Nets has no gradient to snap a crease to. Storing the brush's
+//    own signed distance gives QEF real Hermite data at the cut, which is the whole reason the
+//    sharp-feature snap exists. A blade cut lands as a flat face with a hard rim, not a
+//    quantised staircase.
+//
+// 2. KEYS ARE WORLD VOXEL COORDINATES, NOT GRID INDICES. The old key was
+//    x + y*full_res + z*full_res^2 where y was an index into a grid whose origin
+//    (world_offset.y) is derived per chunk from that chunk's own relief. An edit was therefore
+//    only meaningful relative to a grid placement that the sampler is free to recompute.
+//    World coordinates are stable under re-placement, survive save/load, and let a brush that
+//    straddles a chunk border write the same lattice points from either side.
+//
+// COMBINE RULE IS HARD CSG, DELIBERATELY. Carving is density = min(density, brush_sdf), never a
+// smooth-min. A smooth blend rounds the rim, which is exactly the "polygonal soap" look the
+// cel-shaded art direction rejects: the gradient discontinuity where the brush surface meets
+// untouched rock IS the chiselled edge, and smoothing it away deletes the feature QEF snaps to.
+//
+// X/Z lattice spacing is chunk_size/(full_res-1), which is 1.0 everywhere in this project
+// (full_res == chunk_size + 1), so the lattice is integer world coordinates. apply_to_grid()
+// takes the scale explicitly rather than assuming it.
+//
+// Worker-thread safe: apply_to_grid() takes the lock and touches nothing but POD.
+
+#include <godot_cpp/variant/basis.hpp>
+#include <godot_cpp/variant/vector3.hpp>
+#include <godot_cpp/variant/vector3i.hpp>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+
+namespace godot {
+
+// World-space AABB of lattice points an edit touched, in integer voxel coordinates.
+struct VividEditBounds {
+    Vector3i min_voxel;
+    Vector3i max_voxel; // inclusive
+    bool valid = false;
+};
+
+class VividVoxelEdits {
+public:
+    // ===== BRUSHES (hard CSG subtract) =====
+    // Each returns the lattice AABB actually written, so the caller can mark the bricks that
+    // intersect it dirty without re-deriving the brush's footprint.
+
+    // p_clip, when valid, restricts the write to that lattice AABB and the returned bounds are
+    // the CLIPPED region -- what was actually written. A chunk passes its own sampled region so
+    // that it stores only lattice points it can ever read back. Without it, every chunk a brush
+    // is coupled to keeps the whole brush, and apply_to_grid walks the entire override map on
+    // every remesh of that chunk, forever, for samples that are not in its grid.
+
+    // Explosion / spell impact. Sphere SDF: smooth surface, hard rim where it meets rock.
+    VividEditBounds carve_sphere(const Vector3 &p_center, float p_radius,
+                                 const VividEditBounds &p_clip = VividEditBounds());
+
+    // Blade cut / slab removal. Box SDF: flat faces, hard 90-degree edges. This is the brush the
+    // art direction wants for weapon cuts — a sphere can only ever leave a rounded crater,
+    // however sharp the mesher is.
+    //
+    // p_basis orients the box. An axis-aligned slab would still prove the EDGE is hard, but a
+    // cut you cannot aim is useless for judging how a slash reads against a rock face, which is
+    // the thing being evaluated. Identity basis gives the axis-aligned case.
+    VividEditBounds carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
+                              const Basis &p_basis = Basis(),
+                              const VividEditBounds &p_clip = VividEditBounds());
+
+    // ===== FOOTPRINT =====
+    // The lattice AABB a brush WOULD write, without writing it. The manager needs a brush's
+    // reach before it carves anything, in order to decide which chunks are coupled to it.
+    // carve_sphere / carve_box are defined in terms of these, so the coupling test and the
+    // carve can never disagree about how far a brush reaches -- which for an ORIENTED box is
+    // not something you can read off the half-extents.
+    static VividEditBounds sphere_bounds(const Vector3 &p_center, float p_radius);
+    static VividEditBounds box_bounds(const Vector3 &p_center, const Vector3 &p_half_extents,
+                                      const Basis &p_basis = Basis());
+
+    // ===== READ =====
+    bool is_empty() const;
+    int edit_count() const;
+
+    // ===== GRID FLOOR (cross-chunk invariant) =====
+    // The lowest world Y this chunk's density grid must reach, or +FLT_MAX when untouched.
+    // The sampler needs it because the grid is a finite slab: it must be told to reach below
+    // the deepest excavation, or the player digs straight out of the bottom of the world.
+    //
+    // WHY THIS IS NOT "the deepest edit in this chunk". Two chunks that share a border also
+    // share the cells their seam is built from -- each samples 2*step halo cells into the
+    // other. If they disagree on where the slab stops, the deeper one meshes cells the
+    // shallower one has no samples for at all, so the seam plane below the shallow floor is
+    // covered from at most one side. Where an excavation has put a surface down there, that is
+    // a hole in the floor of the shaft, one cell wide, running along the chunk border. You fall
+    // through it.
+    //
+    // The floor is therefore a property of the EXCAVATION, not of the chunk: the manager lowers
+    // it, through require_floor_y(), on every chunk whose grid can SEE the brush -- including
+    // chunks the brush wrote no lattice point into.
+    float required_floor_y() const;
+
+    // Lowers the floor without carving anything. Monotonic by construction, so a later and
+    // shallower brush can never raise it back and re-open a hole under a shaft that is still
+    // there.
+    void require_floor_y(float p_world_y);
+
+    // Applies every stored override to a density grid, in place.
+    // grid layout matches VividVoxelGrid: index = (z * size_y + y) * size_xz + x.
+    // grid_origin is the WORLD position of sample (0,0,0); scale_xz is world units per X/Z
+    // sample (Y is always 1.0). Writes through a raw pointer — Packed array set() is a
+    // GDExtension boundary ptrcall, and an edit-heavy chunk would pay one per sample.
+    void apply_to_grid(float *p_density, int p_size_xz, int p_size_y,
+                       const Vector3 &p_grid_origin, float p_scale_xz) const;
+
+    void clear();
+
+private:
+    // Packs a world voxel coordinate into one key. 21 bits per axis, signed, biased — covers
+    // +/-1,048,576 world units per axis, far past any streamed range.
+    static inline int64_t pack(int x, int y, int z) {
+        return ((int64_t)(x + (1 << 20)) << 42) |
+               ((int64_t)(y + (1 << 20)) << 21) |
+               (int64_t)(z + (1 << 20));
+    }
+
+    // Writes v at the lattice point if it carves MORE than what is already there.
+    // min() is what makes repeated overlapping brushes idempotent and order-independent.
+    void carve_at(int x, int y, int z, float v);
+
+    std::unordered_map<int64_t, float> overrides;
+    // Tracked incrementally rather than scanned: apply_to_grid already walks the whole map, and
+    // the sampler asks for this on every remesh. Lowered both by this chunk's own carves and by
+    // require_floor_y() for a neighbour's -- see the GRID FLOOR note above.
+    float floor_y = 3.4028235e38f; // FLT_MAX
+    mutable std::mutex mutex;
+};
+
+} // namespace godot
+
+#endif // VIVID_VOXEL_EDITS_H

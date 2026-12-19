@@ -1,0 +1,454 @@
+// Performance-Critical Code Examples and Optimization Opportunities
+// From VividFlux C++ Module
+
+#include <godot_cpp/classes/fast_noise_lite.hpp>
+#include <godot_cpp/classes/array_mesh.hpp>
+#include <godot_cpp/classes/worker_thread_pool.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+
+using namespace godot;
+
+// ============================================================================
+// 1. TERRAIN GENERATION - VividBiomeData::calculate_height()
+// ============================================================================
+
+// CURRENT IMPLEMENTATION (Optimized)
+// Note: This is extracted code showing optimization patterns
+float calculate_height_optimized_example(float x, float z, 
+                                        const Ref<FastNoiseLite>& base_noise,
+                                        const Ref<FastNoiseLite>& mountain_mask,
+                                        float height_multiplier,
+                                        float hills_edge,
+                                        float plains_edge) {
+    if (base_noise.is_null()) return 0.0f;
+    
+    float world_x = x;
+    float world_z = z;
+    
+    // 1. Biome mask calculation (Early Exit for Plains)
+    float biome_noise_val = base_noise->get_noise_2d(world_x * 0.05f, world_z * 0.05f);
+    float mask = (biome_noise_val + 1.0f) * 0.5f;
+    
+    // 2. Domain Warping (Cached Values)
+    float base_noise_val_05 = base_noise->get_noise_2d(world_x * 0.5f, world_z * 0.5f);
+    float base_noise_val_zx = base_noise->get_noise_2d(world_z * 0.5f, world_x * 0.5f);
+    float warp_x = base_noise_val_05 * 0.1f;
+    float warp_z = base_noise_val_zx * 0.1f;
+    
+    float d = base_noise->get_noise_2d(world_x + warp_x, world_z + warp_z);
+    float base_shape = (d + 1.0f) * 0.5f;
+    
+    // 3. Mountain Calculations (Conditional Processing)
+    float hills_h = base_shape * 15.0f;
+    
+    // Mountain-specific calculations only when needed
+    float mountains_h = 0.0f;
+    if (mask >= hills_edge) {
+        float sine_val = std::sin(d * 1.5f);
+        float smooth_sine_mountains = hills_h + ((sine_val * 0.5f) + 0.5f) * height_multiplier;
+        float ridged_noise = 1.0f - std::abs(d);
+        float mountains_base = smooth_sine_mountains + (ridged_noise * 0.3f * height_multiplier);
+
+        // Mountain Factor Calculation
+        float mountain_mask_val = mountain_mask->get_noise_2d(world_x * 0.005f, world_z * 0.005f); 
+        float mountain_factor = std::clamp((mountain_mask_val + 1.0f) * 0.5f, 0.0f, 1.0f);
+
+        // Exponential Growth Optimization (Replaced std::pow)
+        float vertical_boost = 0.0f;
+        if (mountain_factor > 0.5f) {
+            float area_strength = (mountain_factor - 0.5f) * 2.0f; 
+            float base_shape_doubled = base_shape * 2.0f;
+            float base_shape_squared = base_shape_doubled * base_shape_doubled;
+            float base_shape_cubed = base_shape_squared * base_shape_doubled;
+            vertical_boost = base_shape_cubed * area_strength * 25.0f; 
+        }
+
+        mountains_h = mountains_base + (d * d * d * height_multiplier) + vertical_boost;
+    }
+    
+    // 4. Biome Blending (Lerp)
+    float final_y = 0.0f;
+    if (mask < hills_edge) {
+        float transition_start = plains_edge - 0.05f;
+        float transition_end = hills_edge + 0.05f;
+        float t = std::clamp((mask - transition_start) / (transition_end - transition_start), 0.0f, 1.0f);
+        float smooth_t = t * t * (3.0f - 2.0f * t);
+        
+        float plains_h = base_shape * 2.0f;
+        // Note: detail_noise and erosion_noise would be passed as parameters
+        // if (detail_noise.is_valid()) plains_h += detail_noise->get_noise_2d(world_x * 0.15f, world_z * 0.15f) * 0.4f;
+        // if (erosion_noise.is_valid()) plains_h += erosion_noise->get_noise_2d(world_x * 0.005f, world_z * 0.005f) * erosion_weight;
+        plains_h = std::max(0.0f, plains_h);
+        
+        final_y = plains_h * (1.0f - smooth_t) + mountains_h * smooth_t;
+    } else {
+        final_y = mountains_h;
+    }
+    
+    // 5. Detail and Erosion
+    // Note: detail_noise and erosion_noise would be passed as parameters
+    // if (detail_noise.is_valid()) final_y += detail_noise->get_noise_2d(world_x * 0.15f, world_z * 0.15f) * 0.4f;
+    // if (erosion_noise.is_valid()) final_y += erosion_noise->get_noise_2d(world_x * 0.005f, world_z * 0.005f) * erosion_weight;
+    
+    return std::max(0.0f, final_y);
+}
+
+// OPTIMIZATION OPPORTUNITIES:
+// 1. SIMD Instructions for noise calculations
+// 2. Noise value caching in 2D grid for nearby points
+// 3. Pre-calculated lookup tables for trigonometric functions
+// 4. Spatial coherence optimization (reuse calculations for adjacent points)
+
+// ============================================================================
+// 2. MESH GENERATION - VividTerrainChunk::create_chunk_mesh_optimized()
+// ============================================================================
+
+// CURRENT IMPLEMENTATION (Optimized)
+// Note: This is extracted code showing optimization patterns
+Ref<ArrayMesh> create_chunk_mesh_optimized_example(int chunk_size, int lod_stride) {
+    PackedVector3Array vertices;
+    PackedVector3Array normals;
+    PackedVector2Array uvs;
+    PackedInt32Array indices;
+
+    const int res = chunk_size + 1; 
+    
+    // Pre-allocate arrays to avoid dynamic resizing
+    int vertex_count = ((res - 1) / lod_stride + 1) * ((res - 1) / lod_stride + 1);
+    vertices.resize(vertex_count);
+    normals.resize(vertex_count);
+    uvs.resize(vertex_count);
+    
+    int vertex_index = 0;
+    // Generate vertices with stride optimization
+    for (int z = 0; z < res; z += lod_stride) {
+        for (int x = 0; x < res; x += lod_stride) {
+            // Note: biome_data->calculate_height would be called here
+            float h = 0.0f; // Placeholder for height calculation
+            
+            vertices.set(vertex_index, Vector3((float)x, h, (float)z));
+            uvs.set(vertex_index, Vector2(x / (float)chunk_size, z / (float)chunk_size));
+            
+            // Analytical normals (no SurfaceTool overhead)
+            // Note: height calculations for neighbors would be done here
+            float h_right = 0.0f; // Placeholder
+            float h_down = 0.0f;  // Placeholder
+            Vector3 v_x = Vector3(lod_stride, h_right - h, 0).normalized();
+            Vector3 v_z = Vector3(0, h_down - h, lod_stride).normalized();
+            normals.set(vertex_index, v_z.cross(v_x));
+            
+            vertex_index++;
+        }
+    }
+
+    // Generate indices with stride consideration
+    int row_count = (res - 1) / lod_stride;
+    int col_count = (res - 1) / lod_stride;
+    int verts_in_row = col_count + 1;
+    int index_count = row_count * col_count * 6;
+    indices.resize(index_count);
+
+    int index_index = 0;
+    for (int z = 0; z < row_count; z++) {
+        for (int x = 0; x < col_count; x++) {
+            int i = z * verts_in_row + x;
+            
+            indices.set(index_index++, i);
+            indices.set(index_index++, i + 1);
+            indices.set(index_index++, i + verts_in_row);
+
+            indices.set(index_index++, i + 1);
+            indices.set(index_index++, i + verts_in_row + 1);
+            indices.set(index_index++, i + verts_in_row);
+        }
+    }
+
+    Array arrays;
+    arrays.resize(Mesh::ARRAY_MAX);
+    arrays[Mesh::ARRAY_VERTEX] = vertices;
+    arrays[Mesh::ARRAY_NORMAL] = normals;
+    arrays[Mesh::ARRAY_TEX_UV] = uvs;
+    arrays[Mesh::ARRAY_INDEX] = indices;
+
+    Ref<ArrayMesh> mesh;
+    mesh.instantiate();
+    mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
+    
+    return mesh;
+}
+
+// OPTIMIZATION OPPORTUNITIES:
+// 1. SIMD for vertex position calculations
+// 2. Pre-allocated mesh arrays with exact size calculation
+// 3. Vertex cache optimization (triangle strip instead of triangles)
+// 4. Multi-threaded mesh generation for large chunks
+// 5. GPU compute shader for mesh generation
+
+// ============================================================================
+// 3. CHUNK MANAGEMENT - VividTerrainManager::_process()
+// ============================================================================
+
+// CURRENT IMPLEMENTATION (Optimized)
+// Note: This is extracted code showing optimization patterns
+void process_chunks_optimized_example() {
+    uint64_t start_time = Time::get_singleton()->get_ticks_usec();
+    const uint64_t max_time = 2000; // 2ms time box
+
+    // 1. Collision Priority Queue Processing
+    // Note: collision_priority_queue would be a member variable
+    // if (!collision_priority_queue.is_empty()) {
+    //     while (!collision_priority_queue.is_empty() && 
+    //            (Time::get_singleton()->get_ticks_usec() - start_time) < max_time) {
+    //         VividTerrainChunk *chunk = collision_priority_queue.front()->get();
+    //         collision_priority_queue.pop_front();
+    //         
+    //         if (chunk && ObjectDB::get_instance(chunk->get_instance_id())) {
+    //             chunk->create_collision();
+    //         }
+    //     }
+    // }
+    
+    // 2. Mesh Generation Queue (Batch Processing)
+    // Note: generation_queue would be a static member variable
+    // for (int i = 0; i < 2 && (Time::get_singleton()->get_ticks_usec() - start_time) < max_time; ++i) {
+    //     if (VividTerrainChunk::generation_queue.is_empty()) break;
+
+    //     VividTerrainChunk *chunk = nullptr;
+    //     {
+    //         std::lock_guard<std::mutex> lock(godot::VividTerrainChunk::queue_mutex);
+    //         if (!godot::VividTerrainChunk::generation_queue.is_empty()) {
+    //             chunk = godot::VividTerrainChunk::generation_queue.front()->get();
+    //             godot::VividTerrainChunk::generation_queue.pop_front();
+    //         }
+    //     }
+    //     
+    //     if (chunk && ObjectDB::get_instance(chunk->get_instance_id())) {
+    //         chunk->generate_chunk_optimized();
+    //     }
+    // }
+}
+
+// OPTIMIZATION OPPORTUNITIES:
+// 1. Work-stealing thread pool for better load balancing
+// 2. Priority-based chunk processing (LOD 0 first)
+// 3. Spatial sorting of chunks for better cache locality
+// 4. Batch collision shape creation
+// 5. Memory pool for chunk instances
+
+// ============================================================================
+// 4. PLAYER MOVEMENT - VividPlayer::_physics_process()
+// ============================================================================
+
+// CURRENT IMPLEMENTATION (Optimized)
+// Note: This is extracted code showing optimization patterns
+void physics_process_optimized_example(double delta, float speed, float gravity, float jump_velocity) {
+    // Note: Engine::get_singleton() check would be here
+    // if (Engine::get_singleton()->is_editor_hint()) return;
+
+    // Input* input = Input::get_singleton();
+    // Vector3 velocity = get_velocity();
+    
+    // Input processing
+    // Vector2 input_dir = input->get_vector("ui_left", "ui_right", "ui_up", "ui_down");
+    // Vector3 direction = (get_transform().basis.xform(Vector3(input_dir.x, 0, input_dir.y))).normalized();
+
+    // Gravity and Jump
+    // if (!is_on_floor()) {
+    //     velocity.y -= gravity * (float)delta;
+    // } else {
+    //     if (input->is_action_just_pressed("ui_accept")) {
+    //         velocity.y = jump_velocity;
+    //     } else {
+    //         velocity.y = -0.1f; // Ground adherence
+    //     }
+    // }
+
+    // Movement with Lerp (Smooth acceleration)
+    // float accel = is_on_floor() ? 10.0f : 3.0f;
+    // velocity.x = Math::lerp(velocity.x, direction.x * speed, accel * (float)delta);
+    // velocity.z = Math::lerp(velocity.z, direction.z * speed, accel * (float)delta);
+
+    // set_velocity(velocity);
+    // move_and_slide();
+    
+    // FPS Update (Cached reference)
+    // if (fps_label) {
+    //     fps_label->set_text("FPS: " + String::num_int64((int64_t)Engine::get_singleton()->get_frames_per_second()));
+    // }
+    
+    // update_camera(delta);
+}
+
+// OPTIMIZATION OPPORTUNITIES:
+// 1. Input buffering for smoother movement
+// 2. Physics step interpolation for consistent movement
+// 3. Camera update optimization (only when needed)
+// 4. Collision detection optimization (broad phase)
+// 5. Movement prediction for networked games
+
+// ============================================================================
+// 5. SPAWNER OPTIMIZATION - VividSpawner::_ready()
+// ============================================================================
+
+// CURRENT IMPLEMENTATION (Optimized)
+// Note: This is extracted code showing optimization patterns
+void spawner_ready_optimized_example(int count, float radius) {
+    // Note: Engine::get_singleton() check would be here
+    // if (Engine::get_singleton()->is_editor_hint()) return;
+    // if (cube_scene.is_null()) return;
+
+    // Ref<RandomNumberGenerator> rng;
+    // rng.instantiate();
+    // rng->randomize();
+
+    // Get physics space state once
+    // World3D *world = get_world_3d().ptr();
+    // if (!world) return;
+    // PhysicsDirectSpaceState3D *space_state = world->get_direct_space_state();
+
+    // for (int i = 0; i < count; i++) {
+    //     float angle = rng->randf_range(0, Math_TAU);
+    //     float dist = rng->randf_range(0, radius);
+        
+    //     float spawn_x = cos(angle) * dist;
+    //     float spawn_z = sin(angle) * dist;
+
+    //     // Raycast setup
+    //     Vector3 ray_from(spawn_x, 100.0f, spawn_z);
+    //     Vector3 ray_to(spawn_x, -100.0f, spawn_z);
+
+    //     Ref<PhysicsRayQueryParameters3D> query = PhysicsRayQueryParameters3D::create(ray_from, ray_to);
+    //     Dictionary result = space_state->intersect_ray(query);
+
+    //     if (!result.is_empty()) {
+    //         Vector3 hit_pos = result["position"];
+    //         Node *instance = cube_scene->instantiate();
+    //         Node3D *obj = Object::cast_to<Node3D>(instance);
+    //         if (obj) {
+    //             add_child(obj);
+    //             obj->set_position(hit_pos);
+    //         }
+    //     }
+    // }
+}
+
+// OPTIMIZATION OPPORTUNITIES:
+// 1. Batch raycasting with single query
+// 2. Spatial partitioning for spawn position validation
+// 3. Object pooling for spawned instances
+// 4. Async spawning for large counts
+// 5. Culling system for off-screen objects
+
+// ============================================================================
+// 6. POTENTIAL OPTIMIZATIONS
+// ============================================================================
+
+// OPTIMIZATION 1: SIMD Noise Calculation
+/*
+// Pseudo-code for SIMD optimization
+#include <immintrin.h>
+
+void calculate_noise_batch_simd(float* x_coords, float* z_coords, float* results, int count) {
+    for (int i = 0; i < count; i += 8) {
+        __m256 x_vec = _mm256_loadu_ps(&x_coords[i]);
+        __m256 z_vec = _mm256_loadu_ps(&z_coords[i]);
+        
+        // SIMD noise calculation (if noise library supports it)
+        __m256 noise_vec = fast_noise_simd(x_vec, z_vec);
+        
+        _mm256_storeu_ps(&results[i], noise_vec);
+    }
+}
+*/
+
+// OPTIMIZATION 2: Spatial Hash for Chunk Lookup
+/*
+class SpatialHash {
+    HashMap<Vector2i, VividTerrainChunk*> grid;
+    float cell_size;
+    
+    Vector2i get_cell_coords(const Vector3& pos) {
+        return Vector2i(
+            (int)floor(pos.x / cell_size),
+            (int)floor(pos.z / cell_size)
+        );
+    }
+    
+    VividTerrainChunk* get_chunk(const Vector3& pos) {
+        Vector2i cell = get_cell_coords(pos);
+        return grid.get(cell, nullptr);
+    }
+};
+*/
+
+// OPTIMIZATION 3: Memory Pool for Chunks
+/*
+class ChunkPool {
+    List<VividTerrainChunk*> available_chunks;
+    List<VividTerrainChunk*> used_chunks;
+    
+    VividTerrainChunk* acquire() {
+        if (!available_chunks.is_empty()) {
+            VividTerrainChunk* chunk = available_chunks.front()->get();
+            available_chunks.pop_front();
+            used_chunks.push_back(chunk);
+            return chunk;
+        }
+        return memnew(VividTerrainChunk);
+    }
+    
+    void release(VividTerrainChunk* chunk) {
+        chunk->reset();
+        used_chunks.erase(chunk);
+        available_chunks.push_back(chunk);
+    }
+};
+*/
+
+// OPTIMIZATION 4: GPU Compute for Terrain Generation
+/*
+// Pseudo-code for GPU compute shader
+// compute_shader_terrain_generation.glsl
+//
+// layout(local_size_x = 16, local_size_y = 16) in;
+//
+// layout(rgba32f, binding = 0) uniform image2D height_map;
+// layout(rgba32f, binding = 1) uniform image2D normal_map;
+//
+// void main() {
+//     ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+//     
+//     // Noise calculation in shader
+//     float height = calculate_terrain_height(coord.x, coord.y);
+//     vec3 normal = calculate_normal(coord.x, coord.y);
+//     
+//     imageStore(height_map, coord, vec4(height));
+//     imageStore(normal_map, coord, vec4(normal, 1.0));
+// }
+*/
+
+// OPTIMIZATION 5: Multi-threaded Chunk Processing
+/*
+class ChunkProcessor {
+    WorkerThreadPool* pool;
+    List<ChunkTask> pending_tasks;
+    
+    void process_chunks_async() {
+        for (int i = 0; i < pending_tasks.size(); i++) {
+            ChunkTask* task = &pending_tasks[i];
+            pool->add_native_task(process_chunk_task, task, false, "ChunkGen");
+        }
+    }
+    
+    static void process_chunk_task(void* userdata) {
+        ChunkTask* task = (ChunkTask*)userdata;
+        task->chunk->generate_mesh();
+        task->completed = true;
+    }
+};
+*/
+
+// END OF FILE

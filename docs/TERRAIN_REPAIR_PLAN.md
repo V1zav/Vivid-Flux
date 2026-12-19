@@ -1,0 +1,431 @@
+# Terrain Repair Plan — Sequential Work Queue
+
+**Дата:** 2026-08-20 (audit round 5)
+**Статус:** Рабочий документ. Код НЕ изменён в этом проходе.
+**Предыдущие раунды:** P0-round1 (thread safety), P0-round2 (collision hardening), P0-round3 (Y-space unification), Seam Fix (edge-synced heights), round-4 P0-Y/STRIDE/LIFE/COL (all ☑ done 2026-08-10).
+**Текущий аудит:** round-5 — co-dev review живого репо (`cpp/src`), не устаревшего дампа. Диагноз: главные проблемы terrain core — **не «мало классов»**, а (1) гонка voxelize ∥ lod-upgrade на одном `VividSparseVoxelChunk` (`worker_task_count` = lifetime, не exclusive access), (2) мёртвый sync voxel pipeline + часть dead API chunk/save, (3) ложное расщепление streamer/generator (мешки функций над `manager->*`, не владение). Порядок: **DEAD-PIPE → RACE-EXCL** (см. `docs/ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`).
+
+---
+
+## 1. Status Snapshot
+
+### What was completed (prior rounds)
+
+| Round | What | Status |
+|---|---|---|
+| P0-round1 | Data races: `active_chunks`, `sparse_voxel_chunk`, `height_data_cache`, ObjectID pattern | ✅ Done |
+| P0-round2 | Collision hardening: removed `lod_level==0` dependency, `voxel_collision_active` flag | ✅ Done |
+| P0-round3 | Y-space unification: `world_offset.y = floor(min_height)`, dynamic surface band | ✅ Done (partial — see RC-2) |
+| Seam Fix | Edge-synced `height_data_cache` for density, MC path for FULL_VOXEL, hide heightmap | ✅ Done (partial — see RC-1, RC-2) |
+| P1 (worker) | POD snapshots, distance-driven LOD discovery, worker-safety hardening | ✅ Done |
+
+### What remains (current P0 — audit round 5)
+
+> RC-1..RC-4 (round 4) are **closed** — see §4 templates (all ☑ 2026-08-10) and BASELINE §1.8. They are historical, not active blockers.
+
+| ID | Root Cause | Severity | User symptom |
+|---|---|---|---|
+| **DEAD-PIPE** | Unreachable sync voxel mesh pipeline (`upgrade_to_voxel` → `generate_voxel_mesh*` → `generate_sparse_voxels*`, `_upgrade_voxel_lod`), 0 callers; also dead save API | **P0 (do first — 0 behaviour change)** | none directly; it hides the race by keeping a second mesher in the same files |
+| **RACE-EXCL** | voxelize ∥ lod-upgrade run on the **same** `VividSparseVoxelChunk`; `worker_task_count` guards lifetime, not exclusive access; dedup flags are per-queue | **P0** | intermittent signal 11 (this is the class the P0-LIFE scaffolding papered over, incl. "shutdown crash") |
+
+**Ordered work (replaces the round-4 list):**
+
+1. **DEAD-PIPE** — **☑ DONE 2026-08-20.** Deleted the dead sync pipeline (`upgrade_to_voxel`, `_upgrade_voxel_lod`, `generate_voxel_mesh`, `generate_voxel_mesh_at_lod`, `generate_heightmap_only_mesh`, `generate_sparse_voxels_from_heightmap/_background`, `create_chunk_mesh_optimized`, `apply_generated_data`) + optional dead code (`is_near_player`/`NEAR_VOXEL_RADIUS`, empty `_log_mesh_ready`/`_log_chunk_spawned`, save API `save_mesh_bin`/`load_mesh_bin`/`has_mesh_bin`/`get_missing_chunks`) + their `_bind_methods` bindings. **−694 lines** across 9 files; `sparse_voxel_chunk.cpp` 1189→750. `scons platform=windows` clean (full recompile + link, 0 unresolved). Live path (`generate_voxel_mesh_data`/`finalize_voxel_mesh`/`weld_vertices`/`apply_modification`) untouched; `save_voxel_deltas`/`load_voxel_deltas` + sole-caller `migrate_*` preserved (unfinished persist). Zero behaviour change.
+2. **RACE-EXCL** — **☑ DONE 2026-08-20.** Claim gate `worker_task_count.compare_exchange_strong(0→1)` at both dispatch sites (`process_voxelization_queue`, `process_lod_upgrade_queue`); CAS-fail → requeue coords (no loss, no spin, round-robin), dedup flag preserved; 8 `fetch_sub` release paths + `count==0` free-guard unchanged. One meshing worker per chunk → RC-5 closed; `worker_task_count` can no longer reach 2 (window closed by construction). Only `vivid_terrain_manager.cpp` changed; `scons` clean. ADR: `ADR_WORKER_CLAIM_GATE_AND_DEAD_PIPELINE.md`. **User soak 2026-08-20: behaves as before, no signal 11** (LOD-boundary running + rapid teleport).
+3. **Later (not now):** `player_pos` resolved once per frame and threaded through the passive scan (kills O(N) `get_player_position()` node lookups); wire `load_voxel_deltas` **if** save already writes deltas (unfinished persist, not dead code); collapse the 4 height-data cache owners (biome / chunk / sparse / manager) to a single authority.
+
+**Explicitly NOT now:** re-extract streamer/generator into "real" subsystems; rewrite the mutex hierarchy in one pass; touch biome math / Marching Cubes; data-drive player stats before a second build axis exists.
+
+---
+
+## 2. Symptom → Cause Map
+
+| User-visible symptom | Primary cause | Secondary cause | Log evidence |
+|---|---|---|---|
+| Grey voids / holes at low elevation | **RC-2** (flat-zero MC degeneracy) | — | `VOX-MESH mode=2 verts=5k-14k` but grey patches on flats |
+| Mesh visible but essentially empty (yellow grid with no surface) | **RC-1** (step mismatch) | RC-2 | `VOX-MESH mode=1 verts=96-261` |
+| Holes improve when player enters chunk | **RC-1** (step=1 forced near player) + **RC-2** (FULL_VOXEL has vertical slack) | — | Quality jumps at `chunk_dist < 1.5` |
+| Residual heightmap colliders when flag disabled | **RC-4** (split ownership) | — | `generate_heightmap_collisions set to: DISABLED` |
+| Crash (signal 11) after burst of cleanup_resources | **RC-3** (mid-execution UAF) | — | Mass cleanup log burst → hard stop |
+| Late/reactive voxel appearance | Distance-driven scan exists (P1 done) but step mismatch hides result | RC-1 | mode=1 only appears after player close |
+
+---
+
+## 3. Sequential Implementation Order
+
+**Rule: one P0 per session unless trivial. Update this table's status column when an item lands.**
+
+| Order | ID | Title | Why this order | Code touch set | Acceptance test | Depends on |
+|---|---|---|---|---|---|---|
+| 1 | **P0-Y** | Vertical slack / flat-zero origin fix | Fixes systematic lowland holes (RC-2); most user-visible symptom; no dependency on other P0s | `vivid_sparse_voxel_chunk.cpp` (origin + surface band), `vivid_marching_cubes_mesher.cpp` (density overload), possibly `vivid_biome_data.cpp` (clamp decision) | Beach chunk at height≈0: non-empty mesh, no grey lakes; `VOX-MESH mode=2 verts > 1000` on flat terrain | — | **☑ Done 2026-08-10** |
+| 2 | **P0-STRIDE** | Unified density/mesh step | Fixes DEPTH_AWARE mesh collapse (RC-1); mode=1 gives 96-261 verts → should give thousands | `vivid_sparse_voxel_chunk.cpp` (`generate_voxel_mesh_at_lod`, `generate_voxel_mesh_data`), mesher calls | DEPTH_AWARE verts scale with quality: `mode=1 verts > 2000` at step=4; no jump only at FULL_VOXEL | Prefer after P0-Y (shared origin logic) | **☑ Done 2026-08-10** |
+| 3 | **P0-LIFE** | Worker lifetime vs despawn | Stops signal-11 class crashes (RC-3); stability prerequisite for any further work | `vivid_terrain_manager.cpp` (cleanup_resources, task dispatch), `vivid_sparse_voxel_chunk.cpp` (in-flight counter) | Rapid teleport / seed switch / mass unload: 0 crashes in 30-min soak | — (can parallelize carefully) | **☑ Done 2026-08-10** |
+| 4 | **P0-COL** | Collision flag single owner | Flag DISABLE actually disables heightmap colliders (RC-4); correct gameplay behavior | `vivid_collision_manager.cpp`, `vivid_terrain_chunk.cpp` | Toggle `generate_heightmap_collisions` off → wait 10s → no heightmap shapes in debug view | — | **☑ Done 2026-08-10** |
+| 5 | **P1-HIDE** | Don't hide heightmap on empty voxel mesh | Safety net: if voxel mesh is thin/empty, keep heightmap visible | `vivid_sparse_voxel_chunk.cpp` (hide logic), mesh result handling | Empty/96-vert voxel mesh keeps heightmap mesh visible | P0-STRIDE, P0-Y |
+| 6 | **P1-API** | Dead `queue_lod_upgrade` + dedupe origin helpers | Hygiene, prevent next drift; one function owns origin | `vivid_terrain_manager.cpp`, `vivid_sparse_voxel_chunk.cpp` | Origin computed in one place; `queue_lod_upgrade` has exactly one caller (kept, not deleted — it owns the enqueue) | P0 | **☑ Done — origin half by DEAD-PIPE 2026-08-20 (`world_offset.y` written only at `vivid_sparse_voxel_chunk.cpp` P0-Y site), `queue_lod_upgrade` half 2026-09-06 (§11)** |
+| 7 | **P1-BIOME** | Density API convergence / cave_noise warn / water_level | Design consistency; document single density story | `vivid_biome_data.cpp`, `vivid_marching_cubes_mesher.cpp` | Single density entry point; `water_level` documented or wired | Design decision on clamp |
+| 8 | **P2-QUAL** | Finer voxels / materials / art pass | Perf-sensitive quality improvement | `vivid_marching_cubes_mesher.cpp`, LOD budgets | Art acceptance | Stable P0 |
+| 9 | **P2-SCALE** | Pooling, scan cost, face cache, chunk pooling limits | Scale for large render_distance | `vivid_chunk_streamer.cpp`, collision setup | Large render_distance soak (rd=8, 30 min) | P0-LIFE |
+
+---
+
+## 4. Per-Item Templates
+
+### P0-Y — Vertical Slack / Flat-Zero Origin Fix — ☑ DONE (2026-08-10)
+
+**Fix applied:**
+- `world_offset.y = std::floor(min_height) - surface_depth` (both main-thread and worker paths).
+- `surface_depth` local const (8) replaces unnamed literal passed to `generate_density_grid`.
+- No new members, no new constants in headers — reused existing `surface_depth` parameter name.
+- Build: `scons -C cpp platform=windows` — success.
+
+**Problem statement (original):**  
+On flat terrain where `calculate_height()` returns 0 (clamped by `std::max(0.0f, ...)`), `world_offset.y = floor(0) = 0`. The voxel grid sits exactly on the surface. `surface_depth=8` tries to extend below the surface but gets clamped to `y ≥ 0`. No solid voxels exist below the surface → Marching Cubes degenerates (all corners on iso level or all air) → missing geometry systematically on lowlands.
+
+**Evidence:**
+- `vivid_biome_data.cpp::calculate_height()` — `return std::max(0.0f, final_y)` confirmed
+- `vivid_sparse_voxel_chunk.cpp` — `world_offset.y = floor(min_height)` confirmed
+- User: "holes appear only at low elevation; high relief often OK"
+- `water_level` property exists but is **unused** in height/density paths
+
+**Intended approach options:**
+
+**Option A: Margin under min (recommended)**
+- When `min_height == max_height == 0`: set `world_offset.y = -surface_depth` (or a configurable margin).
+- This guarantees solid voxels below the surface even on flat terrain.
+- `surface_depth` (currently 8) becomes the minimum vertical slack.
+
+**Option B: Wire `water_level` as clamp floor**
+- `calculate_height()` returns `std::max(water_level, final_y)` instead of `std::max(0.0f, ...)`.
+- If `water_level > 0`: grid origin shifts up, surface sits above grid bottom.
+- Requires design decision: is water_level a sea floor or a visual water surface?
+
+**Risks / regressions:**
+- Option A: increases grid volume (memory, CPU) on flat terrain — bounded by `surface_depth`.
+- Option B: changes height semantics for ALL biomes — requires testing across seeds.
+- Either: may affect heightmap mesh alignment if origin shifts.
+
+**Acceptance tests:**
+1. Flat beach chunk (height=0): `VOX-MESH mode=2 verts > 1000` (not 0).
+2. Debug visualization: solid voxels visible below surface on flat terrain.
+3. High relief: unchanged behavior (regression check).
+4. Heightmap mesh aligned with voxel mesh on flat terrain.
+
+**Out of scope:**
+- Ocean/water rendering system.
+- Cave generation on flat terrain.
+- Art direction for coastal areas.
+
+**Reuse only:** `render_distance`, `chunk_size`, `collision_radius_chunks`, `surface_depth`, existing queues.
+
+---
+
+### P0-STRIDE — Unified Density/Mesh Step — ☑ DONE (2026-08-10)
+
+**Fix applied:**
+- Removed `effective_step` variable and the `effective_step = 1` hack from `generate_voxel_mesh_at_lod`.
+- Both `generate_density_grid()` and `generate_mesh()` now receive the same `step` value.
+- Worker path (`generate_voxel_mesh_data`) was already consistent — no change needed there.
+- Comment documents the stride contract: same step must drive density and mesh.
+
+**Problem statement (original):**  
+In `generate_voxel_mesh_at_lod`:
+- `effective_step` (step=1 when close to player) is passed to `generate_density_grid()`.
+- Original `step` (4 or 8) is passed to `generate_mesh()`.
+- Density grid has fine resolution but mesher interprets it with coarse step → 5×5×5 cubes → ~96-261 vertices.
+- Worker path `generate_voxel_mesh_data` may lack `effective_step` entirely.
+
+**Evidence:**
+- `vivid_sparse_voxel_chunk.cpp` lines ~464-569: `effective_step` vs `step` discrepancy confirmed
+- `VOX-MESH mode=1 verts=96-261` — incompatible with full surface mesh
+- `VOX-MESH mode=2 verts=5k-14k` — what DEPTH_AWARE should produce
+
+**Intended approach options:**
+
+**Option A: Pass `effective_step` to `generate_mesh()` (simple)**
+- Change: `generate_mesh(grid, ..., effective_step, ...)` instead of `step`.
+- Pro: minimal change, fixes immediate issue.
+- Con: density computed at step=1 but mesh built at step=1 → full resolution always → performance hit for far chunks.
+
+**Option B: Keep density at original step, remove `effective_step` hack (correct)**
+- Remove the `effective_step = 1` override entirely.
+- Density grid uses the same `step` as meshing.
+- For near-player detail: rely on FULL_VOXEL mode (step=1) at `chunk_dist < 1.5`.
+- Pro: stride contract (rule #3 from BASELINE).
+- Con: loses the "quality boost near player" without entering FULL_VOXEL.
+
+**Option C: Two-tier: coarse density + fine surface pass (future)**
+- Keep coarse step for density, add a separate fine pass for surface shell only.
+- Matches canonical pipeline (§5.2-5.3 in vision doc).
+- Pro: correct architecture.
+- Con: significant new code, defer to P2.
+
+**Recommendation:** Option B (correct stride) + ensure distance thresholds give FULL_VOXEL close enough that player never notices coarse DEPTH_AWARE.
+
+**Risks / regressions:**
+- Option A: performance regression on DEPTH_AWARE chunks near player.
+- Option B: visible quality difference between DEPTH_AWARE and FULL_VOXEL boundary.
+- Either: must verify worker path uses same step as main path.
+
+**Acceptance tests:**
+1. `DEPTH_AWARE` chunk at `chunk_dist=2`: `VOX-MESH mode=1 verts > 2000`.
+2. No visible holes in DEPTH_AWARE mesh (compare with FULL_VOXEL nearby).
+3. Worker path produces same vertex count as main thread for same inputs.
+4. Performance: DEPTH_AWARE frame time ≤ 2ms per chunk.
+
+**Out of scope:**
+- SVO / dual-contouring.
+- GPU density computation.
+- Fine surface shell as separate pass (P2-QUAL).
+
+---
+
+### P0-LIFE — Worker Lifetime vs Despawn — ☑ DONE (2026-08-10)
+
+**Fix applied:**
+- Added `std::atomic<int> worker_task_count{0}` to `VividTerrainChunk` (reused existing `std::atomic` pattern).
+- Added `DeferredSparseFree` struct + `pending_sparse_free` list + `process_pending_sparse_free()` to `VividTerrainManager`.
+- `cleanup_resources()`: checks `worker_task_count`; if > 0, defers free to pending list; if 0, frees immediately.
+- Dispatch: `worker_task_count.fetch_add(1)` before `add_native_task` (both voxelize and LOD upgrade).
+- Drain: `worker_task_count.fetch_sub(1)` after result processing (both `process_voxelization_results` and `process_lod_upgrade_results`).
+- `process_pending_sparse_free()` called from `_process()` each frame; on 30-frame timeout it KEEPS WAITING and logs a warning instead of force-freeing while `worker_task_count > 0`.
+- `worker_task_count.fetch_sub(1)` guaranteed on ALL drain paths, including early-invalid-ObjectID exits.
+- Build: `scons -C cpp platform=windows` — success.
+
+**P0-LIFE-2 residual (2026-08-10):** Force-free-on-timeout removed. If a pending sparse free exceeds 30 frames because workers are still in flight, the entry is NOT force-freed — a warning (`VIVID_LOG`) is emitted and the entry re-checked on subsequent frames. No cancellation framework was introduced; cleanup completes when the drain eventually reaches zero. Early-invalid-ObjectID result paths now decrement `worker_task_count` before returning, preventing counter leaks that would otherwise strand chunks permanently.
+
+**Problem statement (original):**  
+`cleanup_resources()` calls `sparse_voxel_chunk->queue_free()` without waiting for in-flight `_voxelize_chunk_task` / `_lod_upgrade_task`. ObjectID checks protect task start but not mid-execution use. If free happens during worker body → UAF → signal 11.
+
+**Evidence:**
+- Log burst of dozens of cleanups then hard stop → consistent with crash during unload
+- ObjectDB validation at task start only — no in-flight counter
+- `is_queued_for_deletion` reads were removed (P1) but mid-execution UAF remains
+
+**Intended approach:**
+1. Add `std::atomic<int> in_flight_workers` counter to `VividSparseVoxelChunk`.
+2. Increment before dispatch, decrement in result drain on main thread.
+3. `cleanup_resources` checks `in_flight_workers == 0` before `queue_free()`.
+4. If non-zero: defer cleanup to next frame (push back to queue).
+5. Add timeout: if deferred > 30 frames, KEEP WAITING — log warning instead of force-free while `worker_task_count > 0` (P0-LIFE-2 hardening).
+
+**Risks / regressions:**
+- Deferred cleanup increases live object count during mass despawn.
+- Timeout no longer force-frees: under persistent backlog the warning may repeat and the free is deferred until workers drain (no crash trade-off).
+- Counter decrement on ALL exit paths (including early-invalid-ObjectID result returns) is enforced — P0-LIFE-2.
+
+**Acceptance tests:**
+1. Rapid teleport (10× in 5 seconds): 0 signal-11 crashes.
+2. Seed switch during generation: 0 UAF crashes.
+3. Mass unload (despawn 50 chunks): all eventually cleaned up, no permanent leak.
+4. Log: no "deferred sparse free" warnings in normal operation; mass unload eventually frees all chunks (no permanent leak).
+
+**Out of scope:**
+- Chunk pooling limits (P2-SCALE).
+- Worker task cancellation (requires thread pool changes).
+- Semaphore-based in-flight cap (C.1 architecture roadmap).
+
+---
+
+### P0-COL — Collision Flag Single Owner — ☑ DONE (2026-08-10)
+
+**Fix applied:**
+- Added `bool heightmap_collisions_enabled` + `set_heightmap_collisions_enabled()` to `VividCollisionManager`.
+- Both `update_collisions()` and `setup_chunk_collision()` now gate `chunk->create_collision()` on the flag.
+- `VividTerrainManager::update_collisions()` syncs the flag each frame via `collision_mgr.heightmap_collisions_enabled`.
+- `VividTerrainManager::set_generate_heightmap_collisions()` sets `collision_mgr.heightmap_collisions_enabled = false` immediately on toggle-off.
+- FULL_VOXEL voxel collision path unchanged.
+- Build: `scons -C cpp platform=windows` — success.
+
+**Problem statement (original):**  
+`generate_heightmap_collisions` is checked in `vivid_terrain_chunk.cpp` but NOT in `VividCollisionManager::update_collisions()`. Manager can recreate heightmap colliders on throttled passes while user believes flag is off.
+
+**Evidence:**
+- `generate_heightmap_collisions set to: DISABLED` in logs
+- `VividCollisionManager::update_collisions()` creates heightmap colliders unconditionally
+- `setup_chunk_collision()` in chunk path respects flag, but manager path doesn't
+
+**Intended approach:**
+1. Add `generate_heightmap_collisions` check at the top of `VividCollisionManager::update_collisions()`.
+2. If flag is false: skip heightmap collision creation for all chunks.
+3. Verify `setup_chunk_collision()` also checks flag (already does — confirm).
+4. Ensure voxel collision is NOT affected by this flag (voxel collision is independent).
+
+**Risks / regressions:**
+- If flag is toggled at runtime, existing heightmap colliders should be cleaned up.
+- Must not break the `FULL_VOXEL` → heightmap → voxel collision transition.
+
+**Acceptance tests:**
+1. Set `generate_heightmap_collisions = false` in inspector → wait 10s → no `HeightMapShape3D` nodes in debug view.
+2. Toggle flag on → heightmap colliders reappear for eligible chunks.
+3. FULL_VOXEL chunks still get voxel collision regardless of flag.
+4. No regression: collision invariant (one collider per active chunk) still holds.
+
+**Out of scope:**
+- Unifying collision creation into single system (C.5 architecture roadmap).
+- Changing collision radius or per-frame budgets.
+
+---
+
+## 5. Rules of Engagement for Future Coding Agents
+
+### 0. Reuse Before Invent (hard rule, non-negotiable)
+
+Before adding ANY new member, constant, helper, queue, flag, or parameter:
+
+1. **Search** the whole terrain module (all relevant `.h` then `.cpp`):
+   - project-wide: `render_distance`, `chunk_size`, `collision_radius_chunks`,
+     `surface_depth`, `voxel_max_depth`, `world_offset`, `height_data_cache`,
+     existing step/LOD fields, in-flight/queue types, hide flags, etc.
+2. **Read the class headers** of every type you will touch
+   (`vivid_sparse_voxel_chunk.h`, `vivid_marching_cubes_mesher.h`,
+   `vivid_terrain_manager.h`, `vivid_terrain_chunk.h`, `vivid_biome_data.h`,
+   `vivid_collision_manager.h`, …) and list what already exists that matches
+   the need.
+3. **Prefer order:** existing field → existing method → extend existing method
+   with an optional arg → **only then** a new symbol.
+4. If you believe something is missing, **state the grep/header evidence** in
+   the summary. Do not invent a parallel `margin_y`, `grid_origin_y2`,
+   `surface_depth2`, new queue, or duplicate of `queue_lod_upgrade`.
+
+> Duplicating an existing variable or rewriting an existing function "from scratch"
+> under a new name is a **failed task** even if the bug appears fixed.
+
+### 1–10. Other rules
+
+1. **One P0 per session** unless items are trivially independent.
+2. **Minimal diffs** — no Part C rewrites unless item explicitly requires it.
+3. **Update this plan** status (☐→☑) when an item lands. Add date and commit hash.
+4. **After each fix:** note residual limitations honestly in BASELINE_BEHAVIOR.md.
+5. **No new architecture** without ADR document in `docs/`.
+6. **Preserve public GDScript API** and subsystem boundaries.
+7. **Workers remain free of Godot Object API** (only ObjectDB validation).
+8. **Follow existing documentation**; correct it when it is wrong.
+9. **Compile and verify** before claiming done: `scons -C cpp platform=windows`.
+10. **Update this plan** with evidence (log output, grep results) for each closed item.
+11. **One worker per chunk (exclusive access, not just lifetime).** A `VividSparseVoxelChunk` may have **at most one** meshing worker (voxelize *or* lod-upgrade) in flight. `worker_task_count` is the claim (CAS 0→1 at dispatch), not merely a free-deferral counter. Never let the two worker paths touch the same sparse chunk concurrently.
+12. **Don't split a subsystem without moving its state.** Extracting code into a class that still reads/writes `manager->*` by reference (see `streamer`/`generator`: 8-arg calls, "caller must hold the lock") buys indirection without encapsulation. If a new subsystem doesn't **own** its data (like `collision_mgr` / `persistence` do), don't extract it — leave it as a private section of the facade. Shrinking file size is not a reason to split.
+
+---
+
+## 6. Open Questions (need human design decision)
+
+| Question | Impact | Current state |
+|---|---|---|
+| Is `max(0)` height clamp intentional ocean floor? | Determines P0-Y approach (margin vs water_level) | `water_level` property exists, unused |
+| Should `water_level` drive clamp / shading / density? | Affects height pipeline semantics | Not wired to anything |
+| Target DEPTH_AWARE surface step policy? | Always step=1 vs progressive LOD | Currently broken (RC-1); step=1 near player is hack |
+| Pool `VividSparseVoxelChunk`? | Object lifecycle complexity | Currently no pool, deferred free increases count |
+| ~~When to remove `queue_lod_upgrade` dead code?~~ | — | **Resolved 2026-09-06:** not removed. Its body duplicated the passive scan's inline enqueue; the scan now calls it, so the queue has a single enqueue owner (§11). |
+
+---
+
+## 7. Architecture Roadmap (Future Work, Non-Immediate)
+
+All items below are **not for near-term coding sessions**. For long-term planning.
+
+### C.1 — Threads: Encode worker-safety in types
+- POD-only task data type (`VividWorkerSafeOps`)
+- Shared `WorkerResultQueue<T>` template
+- Cap in-flight worker tasks (semaphore/counter)
+- Lock-free SPSC/MPSC for hot result queues
+
+### C.2 — Memory
+- Bounded LRU for `VividBiomeData::heightmap_cache`
+- Single owner for raw height data
+- Buffer pools for `Packed*` arrays at high resolution
+- Pool `VividSparseVoxelChunk` like terrain chunks
+
+### C.3 — Performance (cross-ref canon §5.2-5.4)
+- Cache density grid between LOD upgrades
+- Two-phase cave scan (cheap heuristic + dense columns)
+- Surface shell + deep merge (canonical pipeline)
+- Min-heap for distance-priority queue
+
+### C.4 — Defensive Programming
+- `VIVID_ASSERT_WORKER` compile-time/runtime guard
+- Named atomic counters
+- `get_debug_stats()` Dictionary for GDScript debug overlay
+- Unit tests for pure math (Y-space, density band, sparse bounds)
+
+### C.5 — Scalability
+- Spatial index / incremental shells (replace O(N) scan)
+- Subsystem interfaces (no private state access)
+
+### C.6 — Distance Policy (Structural Priority)
+- Unified `VividDistanceTier` / `VividLODPolicy`
+- One computation on main thread, stored as POD on chunk
+- All thresholds in one config resource
+
+### C.7 — Engineering Practice
+- In-game debug overlay (per-chunk mode, collision, voxel age, LOD)
+- Compile-time / CI guard against non-`_WORKER` logs in workers
+- Regression test scenario for each closed P0
+
+---
+
+## 8. Explicit Non-Goals for Near-Term
+
+1. **Large refactors** (C.1–C.5) before P0-Y, P0-STRIDE, P0-LIFE, P0-COL are closed.
+2. **New throttling constants** — current `MAX_*_PER_FRAME` are aggressive but stable.
+3. **GPU compute shaders** — optimization, not stability.
+4. **Sparse Voxel Octree** — architectural change, after P0.
+5. **Combat / AI / VFX** — any terrain access from new systems multiplies tech debt.
+6. **Seam stitching** — important but lower priority than mesh collapse and crashes.
+7. **Voxel art quality / texturing** — defer to P2-QUAL after P0 stability.
+8. **Full Part C rewrite** (SVO, GPU density, spatial index service).
+
+---
+
+## 9. Cross-Reference
+
+- **`docs/BASELINE_BEHAVIOR.md`** — current behavior, known broken, architecture rules (contracts).
+- **`docs/VIVID_FLUX_CURRENT_VISION.md`** — product intent, terrain canon, non-goals.
+- **`docs/organization/CODE_AUDIT_2026-08-05.md`** — detailed data race analysis.
+- **`docs/ADR_VOXEL_Y_ORIGIN_AND_FLAT_TERRAIN.md`** — flat-zero degeneracy finding + decision options (when created).
+
+---
+
+## 10. Day Log — 2026-08-20 (audit round 5, both P0 landed)
+
+**Closed today (terrain core, round-5 P0):**
+- **DEAD-PIPE ☑** — removed the unreachable synchronous voxel pipeline + optional dead code + their `_bind_methods`. −694 lines / 9 files; `sparse_voxel_chunk.cpp` 1189→750. Zero behaviour change; clean `scons`.
+- **RACE-EXCL ☑** — `worker_task_count` turned into a one-worker-per-chunk claim (`compare_exchange_strong(0→1)`) at both dispatch sites; CAS-fail requeues (no loss, no spin, round-robin). Release paths + `count==0` free-guard untouched. `worker_task_count` can no longer reach 2 → RC-5 / gameplay signal-11 window closed by construction.
+
+**Verified by hand (user, 2026-08-20):** in-game behaves as before; no signal 11 (LOD-boundary running + rapid teleport). Not a TSan proof, but the race window is closed structurally.
+
+**Docs synced:** ADR (Implemented + soak note), this plan, VISION §7, BASELINE §1.8/§2.4 all agree — both round-5 P0 done; only optional soak-confirmation notes remain.
+
+**Do NOT bleed into a terrain session by accident:** don't "while I'm here" touch `vivid_marching_cubes_mesher` or `VividBiomeData` height math, don't rewrite the mutex hierarchy, don't wire `load_voxel_deltas`. Those are separate, deliberate sessions.
+
+**Next code candidate (choose one, NOT started):**
+1. `player_pos` resolved once per frame — **☑ DONE 2026-09-06** (see §11).
+2. Dead edge-voxel-sync cleanup — **☑ DONE 2026-09-06** (see §11).
+3. Gameplay slice (InputMap wiring / run-inventory types) — a clean pivot away from terrain core. **Still open.**
+
+Rule for next session: **one** of the above, or a lore/art/T-pose→texture→anim pass — never mixed with terrain-core work in the same session.
+
+---
+
+## 11. Day Log — 2026-09-06 (zero-risk sweep: dead edge-sync, dedup, player_pos)
+
+Three items, no behaviour change intended, `scons platform=windows target=template_debug` clean before and after.
+
+**1. Dead edge-voxel-sync removed** (candidate 2 of the round-5 tail).
+`compute_edge_voxel_data` / `get_edge_voxel_data` / `set_edge_voxel_data_from_neighbor` + `struct EdgeVoxelData` + the `edge_voxel_data` member: **0 callers** tree-wide and **absent from `_bind_methods`**, so unreachable from GDScript too. Its only ever caller was `generate_sparse_voxels_from_heightmap`, deleted by DEAD-PIPE. Removed together with the housekeeping resets in `cleanup_voxel_data` / `apply_modification`, and the stale comment in `vivid_terrain_manager.cpp` that still named the pair.
+`vivid_sparse_voxel_chunk.cpp` 750→661, `.h` 254→235 (**−108 lines, 2 files**). Post-check: `grep` for all four symbols = 0.
+
+**2. `queue_lod_upgrade` closed by reuse, not deletion** (P1-API tail, §6 open question).
+It was callerless — but its body was a byte-for-byte duplicate of an inline block in the passive LOD scan (`vivid_terrain_manager.cpp`). No outer lock is held there, so acquiring `lod_upgrade_queue_mutex` inside the call is the same acquisition in the same order (`manager.h:55` unaffected). The scan now calls `queue_lod_upgrade(pair.key)`; the queue has one enqueue owner again. −5 lines. Deleting the function instead would have left the duplicated dedup loop in place.
+
+**3. `player_pos` resolved once per frame** (candidate 1).
+`get_player_position()` walks the scene tree by `NodePath` on every call, and `get_chunk_distance_to_player` calls it **per invocation**. Its two consumers (`_compute_render_mode_for_chunk`, `_compute_target_voxel_lod`) are called once or twice **per chunk** by the passive LOD scan, by `queue_voxelize_chunk` (itself called per chunk from three different loops) and by the streamer prefetch loop — at `render_distance=6` that is several hundred `NodePath` resolutions per pass.
+Fix: memoize the resolved position per process frame inside `get_player_position()` (`Engine::get_process_frames()` stamp + `frame_player_position`), rather than threading a parameter through all 9 call sites. **Deviation from the wording in §1/§10** ("threaded through the passive scan"): the memo reaches every hot path including `queue_voxelize_chunk`, which parameter-threading through the two loops would have missed, and adds no second way to call the helpers. The fallback chain (player node → camera → `last_valid_player_position` → `(0,20,0)`) is preserved exactly; `last_valid_player_position` keeps its own meaning (last **successful** resolve) and is still never overwritten by the `(0,20,0)` fallback. Also hoisted the loop-invariant `get_player_position()` out of the streamer acquisition loop.
+
+**Safety argument:** every caller of `get_player_position()` is main-thread (`_process`, `update_streaming`, pregen, `spawn_batch`, the 0.1 s update timer) — verified by grep; worker tasks never touch the Node API, so the memo is not shared across threads. The player cannot move between two main-thread reads inside one frame, so every call in a frame already had to return the same value. No GDScript caller exists (`get_player_position` is bound, but `grep` over `game/` finds no `.gd` use).
+
+**Not verified from here:** in-game soak. Nothing in this sweep changes meshing, LOD thresholds, locking order or worker lifetime, but a LOD-boundary run + rapid teleport is still the cheap confirmation.
+
+---
+
+*This document is the single source of truth for terrain repair work order. Update status markers when items land.*

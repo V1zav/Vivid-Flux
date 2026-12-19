@@ -1,0 +1,152 @@
+# Функции, связанные с чанками, генерацией и удалением
+
+## VividTerrainChunk (vivid_terrain_chunk.h/cpp)
+
+### Очередь генерации и потоки
+```cpp
+// Статическая очередь генерации для размазывания нагрузки
+static List<VividTerrainChunk*> generation_queue;
+
+// Метод для обработки очереди генерации
+static void process_generation_queue();
+
+// Флаг для предотвращения дублирования в очереди
+bool is_generating = false;
+```
+
+### Основные команды генерации
+```cpp
+// Основная функция генерации чанка (асинхронная)
+void generate_chunk_optimized();
+
+// Создание меша с учетом LOD (тяжелая математика)
+Ref<ArrayMesh> create_chunk_mesh_optimized();
+
+// Финализация в основном потоке
+void _finalize_chunk_generation(Ref<ArrayMesh> p_mesh);
+
+// Получение шага генерации для LOD
+int get_lod_stride() const;
+```
+
+### Физика и коллизии
+```cpp
+// Создание коллизии (только для LOD 0)
+void create_collision();
+
+// Удаление коллизии
+void remove_collision();
+
+// Состояние для менеджера
+bool has_collision = false;
+```
+
+### Сеттеры и управление
+```cpp
+// Установка координат чанка
+void set_chunk_coords(const Vector2i &p_coords);
+
+// Установка уровня детализации
+void set_lod_level(int p_level);
+
+// Установка размера чанка
+void set_chunk_size(int p_size);
+
+// Установка биома
+void set_biome_data(const Ref<VividBiomeData> &p_data);
+
+// Установка материала
+void set_material_override(const Ref<Material> p_material);
+```
+
+### Вспомогательные функции
+```cpp
+// Логирование готовности меша
+void _log_mesh_ready(int surface_count);
+
+// Установка параметров шейдера
+void set_instance_shader_parameters();
+```
+
+## VividTerrainManager (vivid_terrain_manager.h/cpp)
+
+### Очередь коллизий
+```cpp
+// Очередь для обработки коллизий в основном потоке
+List<VividTerrainChunk*> collision_update_queue;
+```
+
+### Управление чанками
+```cpp
+// Обновление чанков вокруг игрока
+void update_chunks(const Vector3 &player_position);
+
+// Спавн чанка
+void spawn_chunk(int x, int z, const Vector3 &player_pos);
+
+// Деспавн чанка
+void despawn_chunk(int x, int z);
+
+// Расчет LOD уровня
+int calculate_lod_level(float distance);
+
+// Получение шага LOD
+int get_lod_stride(int lod_level);
+```
+
+### Потоки и асинхронность
+```cpp
+// Задача генерации в потоке
+static void _generate_chunk_task(void *p_userdata);
+
+// Отложенное обновление
+void _do_deferred_update();
+
+// Обработка очереди в основном потоке
+void _process(double delta);
+```
+
+### Сигналы и обновления
+```cpp
+// Обновление при изменении биома
+void _on_biome_data_changed();
+
+// Обновление при изменении шума
+void _on_noise_changed();
+
+// Таймер обновления
+void _on_update_timer_timeout();
+```
+
+## Основные потоки и асинхронные операции
+
+### WorkerThreadPool (в VividTerrainManager)
+```cpp
+// Использование пула потоков для генерации
+WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+pool->add_native_task(&VividTerrainManager::_generate_chunk_task, chunk, false, "TerrainUpdate");
+```
+
+### call_deferred (в VividTerrainChunk)
+```cpp
+// Отложенное выполнение в основном потоке
+call_deferred("_finalize_chunk_generation", mesh);
+call_deferred("_log_mesh_ready", mesh->get_surface_count());
+```
+
+### Очереди для размазывания нагрузки
+1. **generation_queue** - очередь генерации мешей (обрабатывается в основном потоке по 2 чанка за кадр)
+2. **collision_update_queue** - очередь обновления коллизий (обрабатывается в основном потоке по 1 чанку за кадр)
+
+## Процесс генерации чанка
+
+1. **generate_chunk_optimized()** - основная точка входа
+2. **create_chunk_mesh_optimized()** - генерация меша в основном потоке
+3. **_finalize_chunk_generation()** - финализация в основном потоке
+4. **create_collision()** - создание коллизии (только для LOD 0)
+
+## Процесс удаления чанка
+
+1. **despawn_chunk()** - удаление чанка из сцены
+2. **remove_collision()** - удаление коллизии
+3. **queue_free()** - освобождение памяти

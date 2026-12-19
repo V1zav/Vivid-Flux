@@ -1,4 +1,5 @@
 #include "vivid_world_save_system.h"
+#include "../../core/vivid_log.h"
 #include "../../data/resources/vivid_biome_data.h"
 
 #include <godot_cpp/classes/engine.hpp>
@@ -35,9 +36,7 @@ String VividWorldSaveSystem::_resolve_base_save_dir() const {
 
     #ifdef TOOLS_ENABLED
     String resolved = ProjectSettings::get_singleton()->globalize_path(user_dir);
-    UtilityFunctions::print("[PATH-DEBUG] _resolve_base_save_dir: user:// → resolved: ", resolved);
-    #else
-    UtilityFunctions::print("[PATH-DEBUG] _resolve_base_save_dir: using user:// (runtime mode)");
+    VIVID_LOG_HOT("[PATH-DEBUG] _resolve_base_save_dir: user:// → resolved: ", resolved);
     #endif
     
     return user_dir + "saves/";
@@ -48,15 +47,11 @@ String VividWorldSaveSystem::get_base_save_dir() const {
 }
 
 String VividWorldSaveSystem::get_world_dir(int64_t seed) const {
-    String path = _resolve_base_save_dir() + String("worlds/world_") + String::num_int64(seed) + String("/");
-    UtilityFunctions::print("[PATH-DEBUG] get_world_dir(seed=", seed, ") → ", path);
-    return path;
+    return _resolve_base_save_dir() + String("worlds/world_") + String::num_int64(seed) + String("/");
 }
 
 String VividWorldSaveSystem::get_chunks_dir(int64_t seed) const {
-    String path = get_world_dir(seed) + String("chunks/");
-    UtilityFunctions::print("[PATH-DEBUG] get_chunks_dir(seed=", seed, ") → ", path);
-    return path;
+    return get_world_dir(seed) + String("chunks/");
 }
 
 // ========================================================================
@@ -118,8 +113,24 @@ static String _noise_to_hash_string(const String &name, const Ref<FastNoiseLite>
     s = s + String::num_int64(noise->get_fractal_octaves()) + String(",");
     s = s + _fmt_float(noise->get_fractal_lacunarity()) + String(",");
     s = s + _fmt_float(noise->get_fractal_gain()) + String(",");
-    s = s + _fmt_float(noise->get_fractal_weighted_strength()) + String("|");
-    
+    s = s + _fmt_float(noise->get_fractal_weighted_strength()) + String(",");
+    s = s + _fmt_float(noise->get_fractal_ping_pong_strength()) + String(",");
+
+    // HASH COVERAGE FIX (2026-09-08): domain-warp and cellular settings were not hashed, so
+    // retuning them left the hash unchanged, the saved world loaded from disk, and the edits
+    // silently did nothing. Anything calculate_height() can see must be in here.
+    s = s + String::num_int64((int)noise->get_cellular_distance_function()) + String(",");
+    s = s + String::num_int64((int)noise->get_cellular_return_type()) + String(",");
+    s = s + _fmt_float(noise->get_cellular_jitter()) + String(",");
+    s = s + String::num_int64(noise->is_domain_warp_enabled() ? 1 : 0) + String(",");
+    s = s + String::num_int64((int)noise->get_domain_warp_type()) + String(",");
+    s = s + _fmt_float(noise->get_domain_warp_amplitude()) + String(",");
+    s = s + _fmt_float(noise->get_domain_warp_frequency()) + String(",");
+    s = s + String::num_int64((int)noise->get_domain_warp_fractal_type()) + String(",");
+    s = s + String::num_int64(noise->get_domain_warp_fractal_octaves()) + String(",");
+    s = s + _fmt_float(noise->get_domain_warp_fractal_lacunarity()) + String(",");
+    s = s + _fmt_float(noise->get_domain_warp_fractal_gain()) + String("|");
+
     return s;
 }
 
@@ -149,15 +160,33 @@ String VividWorldSaveSystem::compute_biome_hash(const Ref<VividBiomeData> &biome
     hash_str += String("dw=") + _fmt_float(biome->get_detail_weight()) + "|";
     hash_str += String("ew=") + _fmt_float(biome->get_erosion_weight()) + "|";
     hash_str += String("rm=") + String::num_int64((int)biome->get_refraction_mode()) + "|";
-    
+    // FANTASY SHAPING (2026-08-12): include the new shaping knobs so changing them in the Inspector
+    // invalidates the saved world and regenerates terrain (otherwise the world loads from disk and
+    // the sliders appear to do nothing).
+    hash_str += String("tr=") + _fmt_float(biome->get_terrace_ratio()) + "|";
+    hash_str += String("plr=") + _fmt_float(biome->get_plateau_ratio()) + "|";
+    hash_str += String("cr=") + _fmt_float(biome->get_canyon_ratio()) + "|";
+    hash_str += String("ts=") + _fmt_float(biome->get_terrace_strength()) + "|";
+    hash_str += String("th=") + _fmt_float(biome->get_terrace_height()) + "|";
+    hash_str += String("pa=") + _fmt_float(biome->get_plateau_amount()) + "|";
+    hash_str += String("pt=") + _fmt_float(biome->get_plateau_threshold()) + "|";
+    hash_str += String("ph=") + _fmt_float(biome->get_plateau_height()) + "|";
+    hash_str += String("cd=") + _fmt_float(biome->get_canyon_depth()) + "|";
+    hash_str += String("cw=") + _fmt_float(biome->get_canyon_width()) + "|";
+    hash_str += String("br=") + _fmt_float(biome->get_basin_ratio()) + "|";
+    hash_str += String("bd=") + _fmt_float(biome->get_basin_depth()) + "|";
+    hash_str += String("blr=") + _fmt_float(biome->get_badlands_ratio()) + "|";
+    hash_str += String("bls=") + _fmt_float(biome->get_badlands_strength()) + "|";
+
     // PROFESSIONAL NOTE: Параметры шумов (порядок фиксирован!)
     hash_str = hash_str + _noise_to_hash_string("base", biome->get_base_noise());
     hash_str = hash_str + _noise_to_hash_string("detail", biome->get_detail_noise());
     hash_str = hash_str + _noise_to_hash_string("erosion", biome->get_erosion_noise());
     hash_str = hash_str + _noise_to_hash_string("attribute", biome->get_attribute_noise());
+    hash_str = hash_str + _noise_to_hash_string("overhang", biome->get_overhang_noise());
     
     String result_hash = hash_str.md5_text();
-    UtilityFunctions::print("[SAVE-DEBUG] compute_biome_hash → ", result_hash);
+    VIVID_LOG_HOT("[SAVE-DEBUG] compute_biome_hash → ", result_hash);
     
     return result_hash;
 }
@@ -219,10 +248,10 @@ bool VividWorldSaveSystem::save_world_metadata(
     String world_dir = get_world_dir(seed);
     String meta_path = world_dir + String("metadata.json");
     
-    UtilityFunctions::print("[SAVE-DEBUG] save_world_metadata → path: ", meta_path);
+    VIVID_LOG_HOT("[SAVE-DEBUG] save_world_metadata → path: ", meta_path);
     
     if (!_ensure_directory(world_dir)) {
-        UtilityFunctions::printerr("[SAVE-DEBUG] FAILED to create world directory: ", world_dir);
+        VIVID_ERR("[SAVE-DEBUG] FAILED to create world directory: ", world_dir);
         return false;
     }
     
@@ -247,14 +276,14 @@ bool VividWorldSaveSystem::save_world_metadata(
     
     Ref<FileAccess> file = FileAccess::open(meta_path, FileAccess::WRITE);
     if (file.is_null()) {
-        UtilityFunctions::printerr("[SAVE-DEBUG] FAILED to open metadata file: ", meta_path);
+        VIVID_ERR("[SAVE-DEBUG] FAILED to open metadata file: ", meta_path);
         return false;
     }
     
     file->store_string(json_string);
     file->close();
     
-    UtilityFunctions::print("[SAVE-DEBUG] metadata.json SAVED OK → ", meta_path, " chunks=", chunk_list.size());
+    VIVID_LOG_HOT("[SAVE-DEBUG] metadata.json SAVED OK → ", meta_path, " chunks=", chunk_list.size());
     return true;
 }
 
@@ -267,17 +296,17 @@ bool VividWorldSaveSystem::load_world_metadata(int64_t expected_seed, Dictionary
     
     String meta_path = get_world_dir(expected_seed) + String("metadata.json");
     
-    UtilityFunctions::print("[LOAD-DEBUG] load_world_metadata → checking path: ", meta_path);
-    UtilityFunctions::print("[LOAD-DEBUG] File exists: ", FileAccess::file_exists(meta_path) ? "YES" : "NO");
+    VIVID_LOG_HOT("[LOAD-DEBUG] load_world_metadata → checking path: ", meta_path);
+    VIVID_LOG_HOT("[LOAD-DEBUG] File exists: ", FileAccess::file_exists(meta_path) ? "YES" : "NO");
     
     if (!FileAccess::file_exists(meta_path)) {
-        UtilityFunctions::print("[LOAD-DEBUG] metadata.json NOT FOUND at: ", meta_path);
+        VIVID_LOG_HOT("[LOAD-DEBUG] metadata.json NOT FOUND at: ", meta_path);
         return false;
     }
     
     Ref<FileAccess> file = FileAccess::open(meta_path, FileAccess::READ);
     if (file.is_null()) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] FAILED to open metadata file: ", meta_path);
+        VIVID_ERR("[LOAD-DEBUG] FAILED to open metadata file: ", meta_path);
         return false;
     }
     
@@ -288,30 +317,30 @@ bool VividWorldSaveSystem::load_world_metadata(int64_t expected_seed, Dictionary
     json.instantiate();
     Error err = json->parse(json_string);
     if (err != OK) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] Failed to parse metadata.json");
+        VIVID_ERR("[LOAD-DEBUG] Failed to parse metadata.json");
         return false;
     }
     
     Variant result = json->get_data();
     if (result.get_type() != Variant::DICTIONARY) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] metadata.json is not a valid dictionary");
+        VIVID_ERR("[LOAD-DEBUG] metadata.json is not a valid dictionary");
         return false;
     }
     
     out_meta = result;
     
     if ((int64_t)out_meta["seed"] != expected_seed) {
-        UtilityFunctions::print("[LOAD-DEBUG] Seed mismatch: expected=", expected_seed, " found=", (int64_t)out_meta["seed"]);
+        VIVID_LOG_HOT("[LOAD-DEBUG] Seed mismatch: expected=", expected_seed, " found=", (int64_t)out_meta["seed"]);
         return false;
     }
     
     int version = out_meta.has("version") ? (int)out_meta["version"] : 1;
     if (version < 2) {
-        UtilityFunctions::print("[LOAD-DEBUG] Old save version ", version, ", regenerating");
+        VIVID_LOG_HOT("[LOAD-DEBUG] Old save version ", version, ", regenerating");
         return false;
     }
     
-    UtilityFunctions::print("[LOAD-DEBUG] metadata.json LOADED OK → seed=", expected_seed, 
+    VIVID_LOG_HOT("[LOAD-DEBUG] metadata.json LOADED OK → seed=", expected_seed, 
         " chunks=", (int)out_meta["total_chunks"],
         " biome_hash=", (String)out_meta["biome_hash"]);
     return true;
@@ -324,7 +353,7 @@ bool VividWorldSaveSystem::load_world_metadata(int64_t expected_seed, Dictionary
 bool VividWorldSaveSystem::world_exists(int64_t seed) const {
     String meta_path = get_world_dir(seed) + String("metadata.json");
     bool exists = FileAccess::file_exists(meta_path);
-    UtilityFunctions::print("[PATH-DEBUG] world_exists(seed=", seed, ") → ", meta_path, " → ", exists ? "YES" : "NO");
+    VIVID_LOG_HOT("[PATH-DEBUG] world_exists(seed=", seed, ") → ", meta_path, " → ", exists ? "YES" : "NO");
     return exists;
 }
 
@@ -380,27 +409,38 @@ int VividWorldSaveSystem::get_saved_chunk_size(int64_t seed) const {
 //   - Полный мир (625 чанков + metadata + biome_params) → возвращает true → загрузка с диска
 // ========================================================================
 
+// PROFESSIONAL NOTE (CRITICAL FIX): is_world_fully_saved — проверяет РЕАЛЬНОЕ количество файлов
+//
+// Старая версия проверяла только total_chunks в metadata.json, что приводило к ложному
+// положительному результату когда metadata показывала 625 чанков, но на диске было только 309.
+//
+// Новая версия проверяет:
+//   1. metadata.json существует
+//   2. biome_params.json существует
+//   3. РЕАЛЬНОЕ количество .bin файлов в chunks/ директории
+//   4. Количество файлов >= 90% от expected_chunks (допускаем небольшие потери)
 bool VividWorldSaveSystem::is_world_fully_saved(int64_t seed) const {
     String world_dir = get_world_dir(seed);
     String meta_path = world_dir + String("metadata.json");
     String params_path = world_dir + String("biome_params.json");
+    String chunks_dir = get_chunks_dir(seed);
     
     // PROFESSIONAL NOTE: metadata.json должен существовать
     if (!FileAccess::file_exists(meta_path)) {
-        UtilityFunctions::print("[CHECK] is_world_fully_saved(seed=", seed, "): metadata.json NOT FOUND → partial");
+        VIVID_LOG("[CHECK] is_world_fully_saved(seed=", seed, "): metadata.json NOT FOUND → partial");
         return false;
     }
     
     // PROFESSIONAL NOTE: biome_params.json должен существовать
     if (!FileAccess::file_exists(params_path)) {
-        UtilityFunctions::print("[CHECK] is_world_fully_saved(seed=", seed, "): biome_params.json NOT FOUND → partial");
+        VIVID_LOG("[CHECK] is_world_fully_saved(seed=", seed, "): biome_params.json NOT FOUND → partial");
         return false;
     }
     
-    // PROFESSIONAL NOTE: Проверяем количество чанков в metadata
+    // PROFESSIONAL NOTE: Читаем metadata для получения expected_chunks
     Ref<FileAccess> file = FileAccess::open(meta_path, FileAccess::READ);
     if (file.is_null()) {
-        UtilityFunctions::print("[CHECK] is_world_fully_saved(seed=", seed, "): FAILED to open metadata → partial");
+        VIVID_LOG("[CHECK] is_world_fully_saved(seed=", seed, "): FAILED to open metadata → partial");
         return false;
     }
     
@@ -410,30 +450,53 @@ bool VividWorldSaveSystem::is_world_fully_saved(int64_t seed) const {
     Ref<JSON> json;
     json.instantiate();
     if (json->parse(json_string) != OK) {
-        UtilityFunctions::print("[CHECK] is_world_fully_saved(seed=", seed, "): FAILED to parse metadata → partial");
+        VIVID_LOG("[CHECK] is_world_fully_saved(seed=", seed, "): FAILED to parse metadata → partial");
         return false;
     }
     
     Variant result = json->get_data();
     if (result.get_type() != Variant::DICTIONARY) {
-        UtilityFunctions::print("[CHECK] is_world_fully_saved(seed=", seed, "): metadata not a dict → partial");
+        VIVID_LOG("[CHECK] is_world_fully_saved(seed=", seed, "): metadata not a dict → partial");
         return false;
     }
     
     Dictionary meta = result;
     if (!meta.has("total_chunks")) {
-        UtilityFunctions::print("[CHECK] is_world_fully_saved(seed=", seed, "): no total_chunks field → partial");
+        VIVID_LOG("[CHECK] is_world_fully_saved(seed=", seed, "): no total_chunks field → partial");
         return false;
     }
     
-    int total_chunks = (int)meta["total_chunks"];
-    // PROFESSIONAL NOTE: Для radius=12 полное количество чанков = 625 (25×25)
-    // Для других радиусов: (2*radius+1)^2. Минимум 100 для валидности.
-    const int MIN_FULL_WORLD_CHUNKS = 100;
-    bool fully_saved = (total_chunks >= MIN_FULL_WORLD_CHUNKS);
+    int expected_chunks = (int)meta["total_chunks"];
     
-    UtilityFunctions::print("[CHECK] is_world_fully_saved(seed=", seed, "): total_chunks=", total_chunks,
-        " >= ", MIN_FULL_WORLD_CHUNKS, " → ", fully_saved ? "FULL" : "PARTIAL");
+    // ===== PROFESSIONAL NOTE: РЕАЛЬНАЯ ПРОВЕРКА ФАЙЛОВ НА ДИСКЕ =====
+    // Считаем .bin файлы в chunks/ директории
+    int actual_bin_count = 0;
+    
+    if (DirAccess::dir_exists_absolute(chunks_dir)) {
+        Ref<DirAccess> dir = DirAccess::open(chunks_dir);
+        if (dir.is_valid()) {
+            dir->list_dir_begin();
+            String file_name = dir->get_next();
+            while (!file_name.is_empty()) {
+                if (!dir->current_is_dir() && file_name.ends_with(".bin")) {
+                    actual_bin_count++;
+                }
+                file_name = dir->get_next();
+            }
+            dir->list_dir_end();
+        }
+    }
+    
+    // PROFESSIONAL NOTE: Требуем минимум 90% чанков для валидности
+    // Это допускает небольшие потери из-за прерывания сохранения
+    const float MIN_COMPLETION_RATIO = 0.9f;
+    int min_required = (int)(expected_chunks * MIN_COMPLETION_RATIO);
+    bool fully_saved = (actual_bin_count >= min_required);
+    
+    VIVID_LOG("[CHECK] is_world_fully_saved(seed=", seed, "): actual=", actual_bin_count,
+        " expected=", expected_chunks, " min_required=", min_required,
+        " ratio=", (float)actual_bin_count / (float)expected_chunks,
+        " → ", fully_saved ? "FULL" : "PARTIAL");
     
     return fully_saved;
 }
@@ -442,24 +505,35 @@ bool VividWorldSaveSystem::is_world_fully_saved(int64_t seed) const {
 // PROFESSIONAL NOTE: CHUNK DATA — сохранение в binary формате
 // ========================================================================
 
+// Caller must hold io_mutex.
+String VividWorldSaveSystem::_chunks_dir_ensured(int64_t seed) const {
+    if (cached_dir_seed != seed) {
+        cached_chunks_dir = get_chunks_dir(seed);
+        cached_dir_seed = seed;
+        cached_chunks_dir_ensured = false;
+    }
+    if (!cached_chunks_dir_ensured) {
+        cached_chunks_dir_ensured = _ensure_directory(cached_chunks_dir);
+    }
+    return cached_chunks_dir;
+}
+
 bool VividWorldSaveSystem::save_chunk(int64_t seed, const Vector2i &coords, const PackedFloat32Array &height_data) {
     std::lock_guard<std::mutex> lock(io_mutex);
-    
-    String chunks_dir = get_chunks_dir(seed);
-    if (!_ensure_directory(chunks_dir)) {
-        UtilityFunctions::printerr("[SAVE-DEBUG] FAILED to create chunks dir: ", chunks_dir);
+
+    String chunks_dir = _chunks_dir_ensured(seed);
+    if (!cached_chunks_dir_ensured) {
+        VIVID_ERR("[SAVE-DEBUG] FAILED to create chunks dir: ", chunks_dir);
         return false;
     }
-    
+
     String file_path = chunks_dir + String("chunk_") +
                        String::num_int64(coords.x) + String("_") +
                        String::num_int64(coords.y) + String(".bin");
-    
-    UtilityFunctions::print("[SAVE-DEBUG] save_chunk(", coords.x, ",", coords.y, ") → ", file_path, " (", height_data.size(), " floats)");
-    
+
     Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::WRITE);
     if (file.is_null()) {
-        UtilityFunctions::printerr("[SAVE-DEBUG] FAILED to open chunk file: ", file_path);
+        VIVID_ERR("[SAVE-DEBUG] FAILED to open chunk file: ", file_path);
         return false;
     }
     
@@ -467,8 +541,7 @@ bool VividWorldSaveSystem::save_chunk(int64_t seed, const Vector2i &coords, cons
     int data_size = height_data.size();
     file->store_buffer(reinterpret_cast<const uint8_t *>(data_ptr), data_size * sizeof(float));
     file->close();
-    
-    UtilityFunctions::print("[SAVE-DEBUG] chunk SAVED OK → ", file_path);
+
     return true;
 }
 
@@ -479,21 +552,18 @@ bool VividWorldSaveSystem::save_chunk(int64_t seed, const Vector2i &coords, cons
 bool VividWorldSaveSystem::load_chunk(int64_t seed, const Vector2i &coords, PackedFloat32Array &out_data) {
     std::lock_guard<std::mutex> lock(io_mutex);
     
-    String file_path = get_chunks_dir(seed) + String("chunk_") +
+    String file_path = _chunks_dir_ensured(seed) + String("chunk_") +
                        String::num_int64(coords.x) + String("_") +
                        String::num_int64(coords.y) + String(".bin");
     
-    UtilityFunctions::print("[LOAD-DEBUG] load_chunk(", coords.x, ",", coords.y, ") → checking: ", file_path);
-    UtilityFunctions::print("[LOAD-DEBUG] File exists: ", FileAccess::file_exists(file_path) ? "YES" : "NO");
-    
     if (!FileAccess::file_exists(file_path)) {
-        UtilityFunctions::print("[LOAD-DEBUG] chunk file NOT FOUND: ", file_path);
+        VIVID_LOG_HOT("[LOAD-DEBUG] chunk file NOT FOUND: ", file_path);
         return false;
     }
     
     Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::READ);
     if (file.is_null()) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] FAILED to open chunk file: ", file_path);
+        VIVID_ERR("[LOAD-DEBUG] FAILED to open chunk file: ", file_path);
         return false;
     }
     
@@ -507,13 +577,13 @@ bool VividWorldSaveSystem::load_chunk(int64_t seed, const Vector2i &coords, Pack
     file->close();
     
     if (raw_data.size() < file_size) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] chunk file too small: ", file_path);
+        VIVID_ERR("[LOAD-DEBUG] chunk file too small: ", file_path);
         return false;
     }
     
     memcpy(data_ptr, raw_data.ptr(), file_size);
     
-    UtilityFunctions::print("[LOAD-DEBUG] chunk LOADED OK → ", file_path, " (", expected_floats, " floats)");
+    VIVID_LOG_HOT("[LOAD-DEBUG] chunk LOADED OK → ", file_path, " (", expected_floats, " floats)");
     return true;
 }
 
@@ -526,16 +596,16 @@ int VividWorldSaveSystem::load_all_chunks(int64_t seed, HashMap<Vector2i, Packed
     
     String meta_path = get_world_dir(seed) + String("metadata.json");
     
-    UtilityFunctions::print("[LOAD-DEBUG] load_all_chunks → checking metadata at: ", meta_path);
+    VIVID_LOG_HOT("[LOAD-DEBUG] load_all_chunks → checking metadata at: ", meta_path);
     
     if (!FileAccess::file_exists(meta_path)) {
-        UtilityFunctions::print("[LOAD-DEBUG] metadata.json not found, returning 0");
+        VIVID_LOG_HOT("[LOAD-DEBUG] metadata.json not found, returning 0");
         return 0;
     }
     
     Ref<FileAccess> meta_file = FileAccess::open(meta_path, FileAccess::READ);
     if (meta_file.is_null()) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] FAILED to open metadata: ", meta_path);
+        VIVID_ERR("[LOAD-DEBUG] FAILED to open metadata: ", meta_path);
         return 0;
     }
     
@@ -545,20 +615,20 @@ int VividWorldSaveSystem::load_all_chunks(int64_t seed, HashMap<Vector2i, Packed
     Ref<JSON> json;
     json.instantiate();
     if (json->parse(json_string) != OK) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] Failed to parse metadata.json");
+        VIVID_ERR("[LOAD-DEBUG] Failed to parse metadata.json");
         return 0;
     }
     
     Variant result = json->get_data();
     if (result.get_type() != Variant::DICTIONARY) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] metadata.json is not a dictionary");
+        VIVID_ERR("[LOAD-DEBUG] metadata.json is not a dictionary");
         return 0;
     }
     
     Dictionary meta = result;
     
     if (!meta.has("chunk_list")) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] metadata.json has no chunk_list");
+        VIVID_ERR("[LOAD-DEBUG] metadata.json has no chunk_list");
         return 0;
     }
     
@@ -566,7 +636,7 @@ int VividWorldSaveSystem::load_all_chunks(int64_t seed, HashMap<Vector2i, Packed
     String chunks_dir = get_chunks_dir(seed);
     int loaded = 0;
     
-    UtilityFunctions::print("[LOAD-DEBUG] Loading ", chunk_list.size(), " chunks from: ", chunks_dir);
+    VIVID_LOG_HOT("[LOAD-DEBUG] Loading ", chunk_list.size(), " chunks from: ", chunks_dir);
     
     for (int i = 0; i < chunk_list.size(); i++) {
         String coords_str = chunk_list[i];
@@ -580,7 +650,7 @@ int VividWorldSaveSystem::load_all_chunks(int64_t seed, HashMap<Vector2i, Packed
         String file_path = chunks_dir + String("chunk_") + coords_str + String(".bin");
         
         if (!FileAccess::file_exists(file_path)) {
-            UtilityFunctions::print("[LOAD-DEBUG] chunk file missing: ", file_path);
+            VIVID_LOG_HOT("[LOAD-DEBUG] chunk file missing: ", file_path);
             continue;
         }
         
@@ -604,7 +674,7 @@ int VividWorldSaveSystem::load_all_chunks(int64_t seed, HashMap<Vector2i, Packed
         loaded++;
     }
     
-    UtilityFunctions::print("[LOAD-DEBUG] load_all_chunks DONE: ", loaded, "/", chunk_list.size(), " chunks loaded into heightmap_cache");
+    VIVID_LOG_HOT("[LOAD-DEBUG] load_all_chunks DONE: ", loaded, "/", chunk_list.size(), " chunks loaded into heightmap_cache");
     return loaded;
 }
 
@@ -626,18 +696,18 @@ bool VividWorldSaveSystem::try_load_existing_world(
     const Ref<VividBiomeData> &biome,
     HashMap<Vector2i, PackedFloat32Array> &out_cache
 ) {
-    UtilityFunctions::print("[LOAD] try_load_existing_world(seed=", seed, ") — checking for valid saved world...");
+    VIVID_LOG("[LOAD] try_load_existing_world(seed=", seed, ") — checking for valid saved world...");
     
     // PROFESSIONAL NOTE: Шаг 1 — metadata.json существует?
     Dictionary meta;
     if (!load_world_metadata(seed, meta)) {
-        UtilityFunctions::print("[LOAD] try_load_existing_world: metadata.json missing or invalid → full generation required");
+        VIVID_LOG("[LOAD] try_load_existing_world: metadata.json missing or invalid → full generation required");
         return false;
     }
     
     // PROFESSIONAL NOTE: Шаг 2 — biome_hash совпадает?
     if (!validate_biome_compatibility(seed, biome)) {
-        UtilityFunctions::print("[LOAD] try_load_existing_world: biome_hash MISMATCH → full generation required");
+        VIVID_LOG("[LOAD] try_load_existing_world: biome_hash MISMATCH → full generation required");
         return false;
     }
     
@@ -646,11 +716,11 @@ bool VividWorldSaveSystem::try_load_existing_world(
     int loaded = load_all_chunks(seed, out_cache);
     
     if (loaded <= 0) {
-        UtilityFunctions::printerr("[LOAD] try_load_existing_world: biome OK but 0 chunks loaded → corrupted save? full generation required");
+        VIVID_ERR("[LOAD] try_load_existing_world: biome OK but 0 chunks loaded → corrupted save? full generation required");
         return false;
     }
     
-    UtilityFunctions::print("[PREGEN] World successfully restored from disk. Chunks in cache: ", loaded);
+    VIVID_LOG_HOT("[PREGEN] World successfully restored from disk. Chunks in cache: ", loaded);
     return true;
 }
 
@@ -664,10 +734,10 @@ bool VividWorldSaveSystem::save_biome_params(int64_t seed, const Ref<VividBiomeD
     String world_dir = get_world_dir(seed);
     String params_path = world_dir + String("biome_params.json");
     
-    UtilityFunctions::print("[SAVE-DEBUG] save_biome_params → path: ", params_path);
+    VIVID_LOG_HOT("[SAVE-DEBUG] save_biome_params → path: ", params_path);
     
     if (!_ensure_directory(world_dir)) {
-        UtilityFunctions::printerr("[SAVE-DEBUG] FAILED to create world dir: ", world_dir);
+        VIVID_ERR("[SAVE-DEBUG] FAILED to create world dir: ", world_dir);
         return false;
     }
     
@@ -676,14 +746,14 @@ bool VividWorldSaveSystem::save_biome_params(int64_t seed, const Ref<VividBiomeD
     
     Ref<FileAccess> file = FileAccess::open(params_path, FileAccess::WRITE);
     if (file.is_null()) {
-        UtilityFunctions::printerr("[SAVE-DEBUG] FAILED to open biome_params: ", params_path);
+        VIVID_ERR("[SAVE-DEBUG] FAILED to open biome_params: ", params_path);
         return false;
     }
     
     file->store_string(json_string);
     file->close();
     
-    UtilityFunctions::print("[SAVE-DEBUG] biome_params.json SAVED OK → ", params_path);
+    VIVID_LOG_HOT("[SAVE-DEBUG] biome_params.json SAVED OK → ", params_path);
     return true;
 }
 
@@ -696,17 +766,17 @@ bool VividWorldSaveSystem::load_biome_params(int64_t seed, Dictionary &out_param
     
     String params_path = get_world_dir(seed) + String("biome_params.json");
     
-    UtilityFunctions::print("[LOAD-DEBUG] load_biome_params → checking: ", params_path);
-    UtilityFunctions::print("[LOAD-DEBUG] File exists: ", FileAccess::file_exists(params_path) ? "YES" : "NO");
+    VIVID_LOG_HOT("[LOAD-DEBUG] load_biome_params → checking: ", params_path);
+    VIVID_LOG_HOT("[LOAD-DEBUG] File exists: ", FileAccess::file_exists(params_path) ? "YES" : "NO");
     
     if (!FileAccess::file_exists(params_path)) {
-        UtilityFunctions::print("[LOAD-DEBUG] biome_params.json NOT FOUND: ", params_path);
+        VIVID_LOG_HOT("[LOAD-DEBUG] biome_params.json NOT FOUND: ", params_path);
         return false;
     }
     
     Ref<FileAccess> file = FileAccess::open(params_path, FileAccess::READ);
     if (file.is_null()) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] FAILED to open biome_params: ", params_path);
+        VIVID_ERR("[LOAD-DEBUG] FAILED to open biome_params: ", params_path);
         return false;
     }
     
@@ -716,20 +786,20 @@ bool VividWorldSaveSystem::load_biome_params(int64_t seed, Dictionary &out_param
     Ref<JSON> json;
     json.instantiate();
     if (json->parse(json_string) != OK) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] Failed to parse biome_params.json");
+        VIVID_ERR("[LOAD-DEBUG] Failed to parse biome_params.json");
         return false;
     }
     
     Variant result = json->get_data();
     if (result.get_type() != Variant::DICTIONARY) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] biome_params.json is not a dictionary");
+        VIVID_ERR("[LOAD-DEBUG] biome_params.json is not a dictionary");
         return false;
     }
     
     out_params = result;
     
     String saved_hash = out_params.has("biome_hash") ? (String)out_params["biome_hash"] : "N/A";
-    UtilityFunctions::print("[LOAD-DEBUG] biome_params.json LOADED OK → biome_hash=", saved_hash);
+    VIVID_LOG_HOT("[LOAD-DEBUG] biome_params.json LOADED OK → biome_hash=", saved_hash);
     return true;
 }
 
@@ -740,16 +810,16 @@ bool VividWorldSaveSystem::load_biome_params(int64_t seed, Dictionary &out_param
 bool VividWorldSaveSystem::validate_biome_compatibility(int64_t seed, const Ref<VividBiomeData> &biome) const {
     String params_path = get_world_dir(seed) + String("biome_params.json");
     
-    UtilityFunctions::print("[LOAD-DEBUG] validate_biome_compatibility → checking: ", params_path);
+    VIVID_LOG_HOT("[LOAD-DEBUG] validate_biome_compatibility → checking: ", params_path);
     
     if (!FileAccess::file_exists(params_path)) {
-        UtilityFunctions::print("[LOAD-DEBUG] biome_params.json NOT FOUND for validation");
+        VIVID_LOG_HOT("[LOAD-DEBUG] biome_params.json NOT FOUND for validation");
         return false;
     }
     
     Ref<FileAccess> file = FileAccess::open(params_path, FileAccess::READ);
     if (file.is_null()) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] FAILED to open biome_params for validation");
+        VIVID_ERR("[LOAD-DEBUG] FAILED to open biome_params for validation");
         return false;
     }
     
@@ -759,20 +829,20 @@ bool VividWorldSaveSystem::validate_biome_compatibility(int64_t seed, const Ref<
     Ref<JSON> json;
     json.instantiate();
     if (json->parse(json_string) != OK) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] Failed to parse biome_params for validation");
+        VIVID_ERR("[LOAD-DEBUG] Failed to parse biome_params for validation");
         return false;
     }
     
     Variant result = json->get_data();
     if (result.get_type() != Variant::DICTIONARY) {
-        UtilityFunctions::printerr("[LOAD-DEBUG] biome_params is not a dictionary");
+        VIVID_ERR("[LOAD-DEBUG] biome_params is not a dictionary");
         return false;
     }
     
     Dictionary saved_params = result;
     
     if (!saved_params.has("biome_hash")) {
-        UtilityFunctions::print("[LOAD-DEBUG] biome_params has NO biome_hash field");
+        VIVID_LOG_HOT("[LOAD-DEBUG] biome_params has NO biome_hash field");
         return false;
     }
     
@@ -780,7 +850,7 @@ bool VividWorldSaveSystem::validate_biome_compatibility(int64_t seed, const Ref<
     String current_hash = compute_biome_hash(biome);
     
     bool compatible = (saved_hash == current_hash);
-    UtilityFunctions::print("[LOAD-DEBUG] validate_biome_compatibility: saved_hash=", saved_hash, 
+    VIVID_LOG_HOT("[LOAD-DEBUG] validate_biome_compatibility: saved_hash=", saved_hash, 
         " current_hash=", current_hash, " → ", compatible ? "MATCH" : "MISMATCH");
     
     return compatible;
@@ -816,7 +886,7 @@ bool VividWorldSaveSystem::save_player_data(int64_t seed, const Vector3 &positio
     file->store_string(json_string);
     file->close();
     
-    UtilityFunctions::print("[SAVE-DEBUG] player_data.json SAVED OK → ", player_path);
+    VIVID_LOG_HOT("[SAVE-DEBUG] player_data.json SAVED OK → ", player_path);
     return true;
 }
 
@@ -852,7 +922,7 @@ bool VividWorldSaveSystem::load_player_data(int64_t seed, Vector3 &out_position,
     out_position = Vector3(pos_dict["x"], pos_dict["y"], pos_dict["z"]);
     out_spectrum = player_dict["spectrum"];
     
-    UtilityFunctions::print("[LOAD-DEBUG] player_data.json LOADED OK → pos=", out_position);
+    VIVID_LOG_HOT("[LOAD-DEBUG] player_data.json LOADED OK → pos=", out_position);
     return true;
 }
 
@@ -869,10 +939,10 @@ bool VividWorldSaveSystem::delete_world_folder(int64_t seed) {
     
     String world_dir = get_world_dir(seed);
     
-    UtilityFunctions::print("[SAVE-DEBUG] delete_world_folder(seed=", seed, ") → deleting: ", world_dir);
+    VIVID_LOG_HOT("[SAVE-DEBUG] delete_world_folder(seed=", seed, ") → deleting: ", world_dir);
     
     if (!DirAccess::dir_exists_absolute(world_dir)) {
-        UtilityFunctions::print("[SAVE-DEBUG] World dir does not exist, nothing to delete: ", world_dir);
+        VIVID_LOG_HOT("[SAVE-DEBUG] World dir does not exist, nothing to delete: ", world_dir);
         return true;
     }
     
@@ -900,7 +970,7 @@ bool VividWorldSaveSystem::delete_world_folder(int64_t seed) {
     DirAccess::remove_absolute(world_dir + String("player_data.json"));
     DirAccess::remove_absolute(world_dir);
     
-    UtilityFunctions::print("[SAVE-DEBUG] World folder ", seed, " DELETED OK from: ", world_dir);
+    VIVID_LOG_HOT("[SAVE-DEBUG] World folder ", seed, " DELETED OK from: ", world_dir);
     return true;
 }
 
@@ -912,7 +982,7 @@ bool VividWorldSaveSystem::delete_world_folder(int64_t seed) {
 // ========================================================================
 
 void VividWorldSaveSystem::clear_caches_for_seed(int64_t seed) {
-    UtilityFunctions::print("[SAVE-DEBUG] clear_caches_for_seed(seed=", seed, ") — memory caches cleared (disk NOT affected)");
+    VIVID_LOG_HOT("[SAVE-DEBUG] clear_caches_for_seed(seed=", seed, ") — memory caches cleared (disk NOT affected)");
     // PROFESSIONAL NOTE: Метод вызывается из VividTerrainManager, который чистит
     // heightmap_cache и edge_height_cache. Здесь мы только логируем.
     // При необходимости можно расширить для очистки внутренних кэшей save_system.
@@ -925,7 +995,7 @@ void VividWorldSaveSystem::clear_caches_for_seed(int64_t seed) {
 // ========================================================================
 
 void VividWorldSaveSystem::delete_saved_world(int64_t seed) {
-    UtilityFunctions::print("[SAVE-DEBUG] delete_saved_world(seed=", seed, ") — manual deletion requested");
+    VIVID_LOG_HOT("[SAVE-DEBUG] delete_saved_world(seed=", seed, ") — manual deletion requested");
     delete_world_folder(seed);
 }
 
@@ -958,7 +1028,7 @@ bool VividWorldSaveSystem::save_voxel_deltas(int64_t seed, const Vector2i &coord
     file->store_buffer(compressed_deltas);
     file->close();
     
-    UtilityFunctions::print("[VOXEL-SAVE] voxel deltas saved: ", file_path, " (", compressed_deltas.size(), " bytes)");
+    VIVID_LOG("[VOXEL-SAVE] voxel deltas saved: ", file_path, " (", compressed_deltas.size(), " bytes)");
     return true;
 }
 
@@ -983,77 +1053,26 @@ PackedByteArray VividWorldSaveSystem::load_voxel_deltas(int64_t seed, const Vect
 }
 
 // ========================================================================
-// PROFESSIONAL NOTE: MESH BIN — сохранение готового меша (instant load)
-// ========================================================================
-
-bool VividWorldSaveSystem::save_mesh_bin(int64_t seed, const Vector2i &coords, const PackedByteArray &mesh_data) {
-    std::lock_guard<std::mutex> lock(io_mutex);
-    
-    String meshes_dir = get_world_dir(seed) + String("meshes/");
-    if (!_ensure_directory(meshes_dir)) return false;
-    
-    String file_path = meshes_dir + String("chunk_") +
-                       String::num_int64(coords.x) + String("_") +
-                       String::num_int64(coords.y) + String(".mesh.bin");
-    
-    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::WRITE);
-    if (file.is_null()) return false;
-    
-    file->store_buffer(mesh_data);
-    file->close();
-    
-    UtilityFunctions::print("[MESH-SAVE] mesh binary saved: ", file_path, " (", mesh_data.size(), " bytes)");
-    return true;
-}
-
-PackedByteArray VividWorldSaveSystem::load_mesh_bin(int64_t seed, const Vector2i &coords) {
-    std::lock_guard<std::mutex> lock(io_mutex);
-    
-    String file_path = get_world_dir(seed) + String("meshes/chunk_") +
-                       String::num_int64(coords.x) + String("_") +
-                       String::num_int64(coords.y) + String(".mesh.bin");
-    
-    if (!FileAccess::file_exists(file_path)) {
-        return PackedByteArray();
-    }
-    
-    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::READ);
-    if (file.is_null()) return PackedByteArray();
-    
-    PackedByteArray data = file->get_buffer(file->get_length());
-    file->close();
-    
-    return data;
-}
-
-bool VividWorldSaveSystem::has_mesh_bin(int64_t seed, const Vector2i &coords) const {
-    String file_path = get_world_dir(seed) + String("meshes/chunk_") +
-                       String::num_int64(coords.x) + String("_") +
-                       String::num_int64(coords.y) + String(".mesh.bin");
-    return FileAccess::file_exists(file_path);
-}
-
-// ========================================================================
 // PROFESSIONAL NOTE: MIGRATION — конвертация старых heightmap в воксельные дельты
 // ========================================================================
 
 int VividWorldSaveSystem::migrate_old_heightmaps_to_voxel_deltas(int64_t seed, const Ref<VividBiomeData> &biome) {
-    UtilityFunctions::print("[MIGRATE] Starting migration of old heightmaps to voxel deltas for seed: ", seed);
+    VIVID_LOG("[MIGRATE] Starting migration of old heightmaps to voxel deltas for seed: ", seed);
     
     if (!biome.is_valid()) {
-        UtilityFunctions::printerr("[MIGRATE] biome is INVALID — cannot migrate");
+        VIVID_ERR("[MIGRATE] biome is INVALID — cannot migrate");
         return 0;
     }
     
     String chunks_dir = get_chunks_dir(seed);
     if (!DirAccess::dir_exists_absolute(chunks_dir)) {
-        UtilityFunctions::print("[MIGRATE] No chunks directory found — nothing to migrate");
+        VIVID_LOG("[MIGRATE] No chunks directory found — nothing to migrate");
         return 0;
     }
     
     Ref<DirAccess> dir = DirAccess::open(chunks_dir);
     if (dir.is_null()) {
-        UtilityFunctions::printerr("[MIGRATE] FAILED to open chunks dir: ", chunks_dir);
+        VIVID_ERR("[MIGRATE] FAILED to open chunks dir: ", chunks_dir);
         return 0;
     }
     
@@ -1087,7 +1106,7 @@ int VividWorldSaveSystem::migrate_old_heightmaps_to_voxel_deltas(int64_t seed, c
                     
                     if (save_voxel_deltas(seed, coords, compressed)) {
                         migrated++;
-                        UtilityFunctions::print("[MIGRATE] Migrated chunk (", cx, ",", cz, ")");
+                        VIVID_LOG("[MIGRATE] Migrated chunk (", cx, ",", cz, ")");
                     }
                 }
             }
@@ -1105,41 +1124,8 @@ int VividWorldSaveSystem::migrate_old_heightmaps_to_voxel_deltas(int64_t seed, c
         marker->close();
     }
     
-    UtilityFunctions::print("[MIGRATE] Migration complete! Migrated ", migrated, " chunks");
+    VIVID_LOG("[MIGRATE] Migration complete! Migrated ", migrated, " chunks");
     return migrated;
-}
-
-// ========================================================================
-// PROFESSIONAL NOTE: GET MISSING CHUNKS — список чанков для прегенерации
-// ========================================================================
-
-Array VividWorldSaveSystem::get_missing_chunks(int64_t seed, int pregen_radius) const {
-    Array missing;
-    
-    String chunks_dir = get_chunks_dir(seed);
-    bool chunks_dir_exists = DirAccess::dir_exists_absolute(chunks_dir);
-    
-    for (int dz = -pregen_radius; dz <= pregen_radius; dz++) {
-        for (int dx = -pregen_radius; dx <= pregen_radius; dx++) {
-            Vector2i coords(dx, dz);
-            
-            // Проверяем наличие файла чанка
-            String file_path = chunks_dir + String("chunk_") +
-                               String::num_int64(dx) + String("_") +
-                               String::num_int64(dz) + String(".bin");
-            
-            if (!chunks_dir_exists || !FileAccess::file_exists(file_path)) {
-                // Добавляем как Dictionary с координатами
-                Dictionary chunk_info;
-                chunk_info["x"] = dx;
-                chunk_info["z"] = dz;
-                missing.append(chunk_info);
-            }
-        }
-    }
-    
-    UtilityFunctions::print("[MISSING] Found ", missing.size(), " missing chunks for radius ", pregen_radius);
-    return missing;
 }
 
 // ========================================================================
@@ -1161,9 +1147,5 @@ void VividWorldSaveSystem::_bind_methods() {
     // PROFESSIONAL NOTE: Voxel save/load bindings
     ClassDB::bind_method(D_METHOD("save_voxel_deltas", "seed", "coords", "compressed_deltas"), &VividWorldSaveSystem::save_voxel_deltas);
     ClassDB::bind_method(D_METHOD("load_voxel_deltas", "seed", "coords"), &VividWorldSaveSystem::load_voxel_deltas);
-    ClassDB::bind_method(D_METHOD("save_mesh_bin", "seed", "coords", "mesh_data"), &VividWorldSaveSystem::save_mesh_bin);
-    ClassDB::bind_method(D_METHOD("load_mesh_bin", "seed", "coords"), &VividWorldSaveSystem::load_mesh_bin);
-    ClassDB::bind_method(D_METHOD("has_mesh_bin", "seed", "coords"), &VividWorldSaveSystem::has_mesh_bin);
     ClassDB::bind_method(D_METHOD("migrate_old_heightmaps_to_voxel_deltas", "seed", "biome"), &VividWorldSaveSystem::migrate_old_heightmaps_to_voxel_deltas);
-    ClassDB::bind_method(D_METHOD("get_missing_chunks", "seed", "pregen_radius"), &VividWorldSaveSystem::get_missing_chunks);
 }

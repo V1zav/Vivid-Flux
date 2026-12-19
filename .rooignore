@@ -1,0 +1,67 @@
+# ============================================
+# Vivid Flux — Roo Code ignore
+# ============================================
+
+# Скомпилированные бинарники и объектники
+*.dll
+*.so
+*.dylib
+*.lib
+*.a
+*.obj
+*.o
+*.exp
+*.pdb
+*.ilk
+bin/
+build/
+.vs/
+out/
+
+# Godot временные и служебные папки
+.godot/
+.import/
+export/
+*.import
+
+# Тяжёлые ресурсы (текстуры, сцены, ресурсы)
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.tga
+*.exr
+*.hdr
+*.tres
+*.tscn
+*.scn
+*.res
+*.mesh
+*.material
+*.wav
+*.ogg
+*.mp3
+
+# Системные и IDE-файлы
+.DS_Store
+Thumbs.db
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.idea/
+.vscode/
+*.code-workspace
+
+# Git и прочее
+.git/
+.gitignore
+*.log
+*.tmp
+*.temp
+__pycache__/
+*.pyc
+
+# godot-cpp (обычно не нужно читать целиком агенту)
+godot-cpp/bin/
+godot-cpp/gen/

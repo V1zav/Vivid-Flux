@@ -7,6 +7,7 @@
 
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/variant/vector3i.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
@@ -18,11 +19,16 @@
 #include <mutex>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
+#include "vivid_voxel_edits.h"
 
 namespace godot {
     class VividBiomeData;
     class VividTerrainManager;
     struct VividVoxelModification;
+    // Only ever held as pointers here; the definitions are included in the .cpp.
+    class StaticBody3D;
+    class CollisionShape3D;
 }
 
 namespace godot {
@@ -61,17 +67,39 @@ private:
     Ref<VividBiomeData> biome_data;
     VividTerrainManager *terrain_manager = nullptr;
     
-    // PROFESSIONAL NOTE: Sparse voxel storage
-    // Key: local coordinates within chunk (x + y*full_res + z*full_res*full_res)
-    // Value: material_id (0 = air, 1 = stone, etc.)
-    std::unordered_map<uint32_t, uint8_t> voxel_data;
-    mutable std::mutex voxel_data_mutex;
+    // Player deformations for this chunk: a sparse signed-distance override applied over the
+    // analytic density field. Owns its own mutex.
+    //
+    // Replaces `std::unordered_map<uint32_t, uint8_t> voxel_data`, which stored a material byte
+    // per carved sample. That store was also unreachable in practice — its only writer was
+    // set_voxel(), and nothing in the project called it — so swapping it cannot change existing
+    // behaviour. See vivid_voxel_edits.h for why signed distances rather than a binary mask.
+    VividVoxelEdits edits;
+
+    // ===== PERSISTENT BRICK COLLISION =====
+    // The body and its per-brick shapes SURVIVE a remesh. Rebuilding them wholesale is what
+    // kept the stutter alive after the collision was already split into bricks: splitting the
+    // BVH into N small trees does not help if all N are still rebuilt on every edit. Keeping
+    // the nodes lets a deformation touch only the shapes whose brick actually changed.
+    StaticBody3D *collision_body = nullptr;
+    std::unordered_map<int64_t, CollisionShape3D *> brick_shapes;
+    // Bricks a brush has written since the last collision update. Main-thread only: brushes are
+    // applied from gameplay and consumed in _setup_voxel_collision, both on the main thread, so
+    // this needs no lock (unlike `edits`, which a worker reads).
+    std::unordered_set<int64_t> dirty_bricks;
     
     // PROFESSIONAL NOTE: Heightmap cache (from parent class compatibility)
     PackedFloat32Array height_data_cache;
     
     // PROFESSIONAL NOTE: Mesh instance for voxel geometry
     MeshInstance3D *mesh_instance = nullptr;
+
+    // MATERIAL FIX (2026-08-12): the terrain material is assigned in
+    // get_or_create_sparse_voxel_chunk() BEFORE the deferred add_child, i.e. before
+    // NOTIFICATION_ENTER_TREE creates mesh_instance — so set_material_override() was a no-op
+    // and the voxel mesh rendered with Godot's default material (looked wrong vs the heightmap
+    // mesh). We now cache the material and (re)apply it whenever mesh_instance becomes valid.
+    Ref<Material> material_override_cache;
     
     // PROFESSIONAL NOTE: Generation state
     std::atomic<bool> is_generating{false};
@@ -80,14 +108,17 @@ private:
     // PROFESSIONAL NOTE: LOD support
     int lod_level = 0;
     
-    // PROFESSIONAL NOTE (pre-alpha-0.15): Progressive Voxel Refinement
-    // Tracks the LOD of the currently displayed voxel mesh.
-    // Initially generates at low LOD (fast), then upgrades to full quality.
-    int current_voxel_lod = 3; // Start at lowest LOD (will be upgraded)
-    bool is_low_lod_mesh = true;
+    // PROFESSIONAL NOTE (pre-alpha-0.16): Hybrid render mode
+    // Determines how this chunk is rendered based on distance to player
+    int voxel_render_mode = 0; // 0=HEIGHTMAP_ONLY, 1=DEPTH_AWARE, 2=FULL_VOXEL
+    float distance_to_player = 0.0f; // Cached distance for render mode selection
     
-    static const int INITIAL_VOXEL_LOD = 3; // step=8, ~5x5x5 cubes — instant
-    static const int MAX_VOXEL_LOD = 0;     // step=1, full quality
+    // PROFESSIONAL NOTE: Tracks the LOD of the currently displayed voxel mesh.
+    // ATOMIC (2026-08-11): written by CPU-only mesh gen that may run on a worker thread
+    // (generate_voxel_mesh_data) and read on the main thread (LOD maintenance / dedup guard).
+    // Atomic load/store prevents torn reads that previously corrupted LOD decisions.
+    std::atomic<int> current_voxel_lod{3};   // 0 = finest (step=1), INITIAL_VOXEL_LOD = coarsest
+    std::atomic<bool> is_low_lod_mesh{true};
     
     // PROFESSIONAL NOTE (pre-alpha-0.15 FINAL): Lazy sparse voxel data
     // Only create the full sparse voxel structure when actually needed (in voxelize task)
@@ -99,15 +130,6 @@ private:
     bool is_queued_for_voxelize_flag = false;
     bool is_queued_for_upgrade_flag = false;
     
-    // PROFESSIONAL NOTE: Edge data for seamless chunk boundaries
-    struct EdgeVoxelData {
-        std::vector<uint8_t> right_edge;  // x = chunk_size
-        std::vector<uint8_t> front_edge;  // z = chunk_size
-        std::vector<uint8_t> top_edge;    // y = chunk_size
-        bool valid = false;
-    };
-    EdgeVoxelData edge_voxel_data;
-    
     // PROFESSIONAL NOTE: World offset for this chunk
     Vector3 world_offset;
 
@@ -116,6 +138,11 @@ protected:
     void _notification(int p_what);
 
 public:
+    // PROFESSIONAL NOTE (P1.3): Public LOD constants — VividTerrainManager worker
+    // tasks reference these when dispatching voxelization/LOD-upgrade jobs.
+    static const int INITIAL_VOXEL_LOD = 3; // step=8, ~5x5x5 cubes — instant
+    static const int MAX_VOXEL_LOD = 0;     // step=1, full quality
+
     VividSparseVoxelChunk();
     ~VividSparseVoxelChunk();
     
@@ -137,40 +164,56 @@ public:
     void set_heightmap_data(const PackedFloat32Array &p_data);
     PackedFloat32Array get_heightmap_data() const { return height_data_cache; }
     
-    // ===== SPARSE VOXEL GENERATION =====
-    // PROFESSIONAL NOTE: Generate sparse voxels below heightmap surface
-    // This is the main hybrid generation method
-    void generate_sparse_voxels_from_heightmap();
-    
-    // PROFESSIONAL NOTE: Background generation via WorkerThreadPool
-    void generate_sparse_voxels_background();
     
     // PROFESSIONAL NOTE: Cleanup resources on destruction
     void cleanup_voxel_data();
     
-    // ===== VOXEL DATA ACCESS =====
-    // PROFESSIONAL NOTE: Thread-safe voxel access
-    uint8_t get_voxel(int local_x, int local_y, int local_z) const;
-    void set_voxel(int local_x, int local_y, int local_z, uint8_t material);
+    // ===== DEFORMATION =====
+    // Hard CSG brushes. Coordinates are WORLD space — a brush that straddles a chunk border is
+    // applied to each chunk it touches, and each stores only its own lattice points.
+    // Returns the world voxel AABB written, so the caller can mark the bricks it dirtied.
+    VividEditBounds carve_sphere(const Vector3 &p_center, float p_radius);
+    VividEditBounds carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
+                              const Basis &p_basis = Basis());
+    bool has_edits() const { return !edits.is_empty(); }
+
+    // CROSS-CHUNK FLOOR. Lowers the depth this chunk's density slab must reach, WITHOUT
+    // carving anything. The manager calls it on every chunk a brush is coupled to, which is a
+    // strictly wider set than the chunks the brush wrote a lattice point into -- see the GRID
+    // FLOOR note in vivid_voxel_edits.h for the hole that opens when two neighbours disagree.
+    void require_floor_y(float p_world_y) { edits.require_floor_y(p_world_y); }
+
+    // Worst-case world distance a chunk's density grid reaches BEYOND its own X/Z footprint.
+    // Surface Nets samples a halo of 2*step cells on each side (the MICRO-GAP FIX inside
+    // generate_voxel_mesh_data), so two chunks are COUPLED -- they share the samples their seam
+    // is built from -- exactly when their footprints come within this distance of each other.
+    // This is the radius a brush has to be broadcast over, and it is far wider than the two
+    // world units the brush code used to assume.
+    //
+    // Taken at the COARSEST lod rather than a chunk's live one on purpose: a chunk that is fine
+    // today gets re-meshed coarse when the player walks away, and it would then read halo cells
+    // whose edits it was never given.
+    static float max_grid_halo_world(int p_chunk_size);
+
+private:
+    // The lattice AABB this chunk can ever sample: its own X/Z footprint widened by the halo.
+    // Brushes are clipped to it so a chunk stores only the edits it can read back.
+    VividEditBounds _sampled_region() const;
+
+public:
+
+    // Brick key shared by the brush and the collision bucketing. They MUST agree, or a brush
+    // would mark one brick dirty and the bucketer would rebuild a different one.
+    // X/Z are chunk-local (mesh space), Y is world — matching how the mesher emits vertices.
+    static int64_t brick_key(int64_t bx, int64_t by, int64_t bz) {
+        return ((bx + 0x40000) << 40) | ((by + 0x40000) << 20) | (bz + 0x40000);
+    }
     
-    // PROFESSIONAL NOTE: Check if voxel exists at position
-    bool has_voxel(int local_x, int local_y, int local_z) const;
-    
-    // PROFESSIONAL NOTE: Get/set voxels using Vector3i
-    uint8_t get_voxel_at(const Vector3i &local_pos) const;
-    void set_voxel_at(const Vector3i &local_pos, uint8_t material);
-    
-    // ===== MODIFICATION SYSTEM =====
-    // PROFESSIONAL NOTE: Apply player modifications to sparse voxels
-    void apply_modification(const VividVoxelModification &mod);
-    
-    // ===== MESH GENERATION =====
-    // PROFESSIONAL NOTE: Generate mesh from sparse voxels using Marching Cubes
-    void generate_voxel_mesh();
-    
-    // PROFESSIONAL NOTE (pre-alpha-0.15): Progressive Voxel Refinement
-    // Generate mesh at specific LOD level. Low LODs skip welding/normals for speed.
-    void generate_voxel_mesh_at_lod(int target_lod);
+    // PROFESSIONAL NOTE (pre-alpha-0.16): Render mode accessors
+    void set_voxel_render_mode(int p_mode) { voxel_render_mode = p_mode; }
+    int get_voxel_render_mode() const { return voxel_render_mode; }
+    void set_distance_to_player(float p_dist) { distance_to_player = p_dist; }
+    float get_distance_to_player() const { return distance_to_player; }
     
     // PROFESSIONAL NOTE: Check if this chunk needs LOD upgrade
     bool needs_lod_upgrade() const { return current_voxel_lod > MAX_VOXEL_LOD && is_low_lod_mesh; }
@@ -182,25 +225,31 @@ public:
                             const PackedVector2Array &uvs,
                             const PackedInt32Array &indices);
     
-    // PROFESSIONAL NOTE: Deferred LOD upgrade (main thread)
-    void _upgrade_voxel_lod();
-    
-    // ===== EDGE SYNCHRONIZATION =====
-    // PROFESSIONAL NOTE: Compute edge data for seamless boundaries
-    void compute_edge_voxel_data();
-    
-    // PROFESSIONAL NOTE: Get edge data for neighbor synchronization
-    EdgeVoxelData get_edge_voxel_data() const { return edge_voxel_data; }
-    
-    // PROFESSIONAL NOTE: Set edge data from neighbor
-    void set_edge_voxel_data_from_neighbor(const EdgeVoxelData &edge_data);
-    
-    // ===== UTILITY =====
-    // PROFESSIONAL NOTE: Convert 3D local coords to hash key
-    uint32_t coords_to_key(int x, int y, int z) const;
-    
-    // PROFESSIONAL NOTE: Convert hash key to 3D local coords
-    Vector3i key_to_coords(uint32_t key) const;
+    // ===== P0.4: CPU-ONLY MESH GENERATION (worker thread safe) =====
+    // PROFESSIONAL NOTE: This is the CPU-only version of generate_voxel_mesh_at_lod().
+    // It does NOT call any Godot API (no UtilityFunctions::print, no Time::get_singleton,
+    // no call_deferred, no mesh_instance->set_mesh). It only produces mesh data.
+    // Worker thread calls this, pushes result to VoxelizationResult queue,
+    // main thread calls finalize_voxel_mesh() with the result.
+    //
+    // Parameters:
+    //   target_lod — LOD level to generate at
+    //   render_mode — VoxelRenderMode (computed in main thread, passed in)
+    //   mesh_algorithm — VoxelMeshAlgorithm (snapshotted in main thread, passed in)
+    //   sharpness — Surface Nets feature snap, 0..1. Ignored by the Marching-Cubes path.
+    //   out_vertices, out_normals, out_uvs, out_indices — output mesh data
+    //   out_has_mesh — true if mesh was generated, false if empty
+    void generate_voxel_mesh_data(
+        int target_lod,
+        int render_mode,
+        int mesh_algorithm,
+        float sharpness,
+        PackedVector3Array &out_vertices,
+        PackedVector3Array &out_normals,
+        PackedVector2Array &out_uvs,
+        PackedInt32Array &out_indices,
+        bool &out_has_mesh
+    );
     
     // PROFESSIONAL NOTE: Get world position from local coords
     Vector3 get_world_position(int local_x, int local_y, int local_z) const;
@@ -208,6 +257,9 @@ public:
     // ===== STATE =====
     bool is_generating_voxels() const { return is_generating.load(); }
     bool should_abort() const { return abort_generation.load(); }
+    // Set from the shutdown barrier so a running mesh task bails at its next check instead of
+    // being waited out in full.
+    void request_abort() { abort_generation.store(true); }
     
     // ===== MATERIAL =====
     void set_material_override(const Ref<Material> p_material);
@@ -217,11 +269,14 @@ public:
     // from finalize_voxel_mesh() which may run on a background thread.
     // get_children() and add_child() are NOT thread-safe — must be main thread.
     void _setup_voxel_collision(Ref<ArrayMesh> p_mesh);
+private:
+    // Converts a brush's world-voxel AABB into brick keys and records them as dirty.
+    void _mark_dirty_bricks(const VividEditBounds &p_bounds);
+    // Brick size in world units, derived from chunk_size — no magic number at the call sites.
+    float _brick_world_size() const;
+public:
     void _cleanup_voxel_collision();
     
-    // ===== DEBUG =====
-    int get_voxel_count() const;
-    void print_voxel_stats() const;
 };
 
 }

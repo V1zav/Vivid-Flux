@@ -29,6 +29,17 @@ class VividWorldSaveSystem : public Node {
 private:
     // PROFESSIONAL NOTE: Мьютекс для потокобезопасного доступа к файловой системе
     mutable std::mutex io_mutex;
+
+    // SAVE-PATH MEMO (2026-09-08): get_chunks_dir() rebuilt three Strings (and logged two
+    // lines) on every single chunk write, and save_chunk() then stat'ed the directory each
+    // time. Pregenerating a radius-12 world is 625 writes, so that was ~1900 String builds
+    // and 625 filesystem stats for one constant path. Cached per seed; -1 = nothing cached.
+    mutable int64_t cached_dir_seed = -1;
+    mutable String cached_chunks_dir;
+    mutable bool cached_chunks_dir_ensured = false;
+    // Returns the chunks dir for `seed`, creating it on first use for that seed.
+    // Caller must hold io_mutex.
+    String _chunks_dir_ensured(int64_t seed) const;
     
     // PROFESSIONAL NOTE: Кэш текущего мира для быстрого доступа
     int64_t current_world_seed = -1;
@@ -164,18 +175,6 @@ public:
     // Возвращает пустой PackedByteArray если файл не существует
     PackedByteArray load_voxel_deltas(int64_t seed, const Vector2i &coords);
     
-    // PROFESSIONAL NOTE: Сохраняет готовый меш в binary формате (vertices + normals + indices + colors)
-    // Формат: meshes/{seed}/chunk_{x}_{z}.mesh.bin (compressed)
-    // Позволяет мгновенно загружать воксельные меши без перегенерации
-    bool save_mesh_bin(int64_t seed, const Vector2i &coords, const PackedByteArray &mesh_data);
-    
-    // PROFESSIONAL NOTE: Загружает готовый меш из binary файла
-    // Возвращает пустой PackedByteArray если файл не существует
-    PackedByteArray load_mesh_bin(int64_t seed, const Vector2i &coords);
-    
-    // PROFESSIONAL NOTE: Проверяет наличие сохранённого меша для чанка
-    bool has_mesh_bin(int64_t seed, const Vector2i &coords) const;
-
     // PROFESSIONAL NOTE: Возвращает seed текущего загруженного мира
     int64_t get_current_world_seed() const { return current_world_seed; }
     
@@ -186,8 +185,6 @@ public:
     // Конвертирует heightmap данные в модификации (carve_to_height) для совместимости
     int migrate_old_heightmaps_to_voxel_deltas(int64_t seed, const Ref<VividBiomeData> &biome);
     
-    // PROFESSIONAL NOTE: Возвращает список чанков, которых нет в сохранении (для прегенерации)
-    Array get_missing_chunks(int64_t seed, int pregen_radius) const;
 };
 
 }
