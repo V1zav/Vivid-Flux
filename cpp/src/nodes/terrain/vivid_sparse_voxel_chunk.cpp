@@ -95,6 +95,7 @@ void VividSparseVoxelChunk::cleanup_voxel_data() {
     is_generating.store(false);
 
     edits.clear();
+    base_cache = BaseDensityCache(); // releases the memory (pooled nodes are reused)
     // A cleared store is not "unsaved": it must never be persisted over the chunk's real file.
     // (Persisting is the owner's job and happens BEFORE this, in VividTerrainChunk.)
     persisted_edit_revision = edits.revision();
@@ -485,10 +486,43 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
         // that the first REFERENCED cell has a full centred gradient window on both sides.
         // Scales with step, so it holds at any chunk_size and any LOD.
         const int halo = 2 * step;
-        VividVoxelGrid grid = VividVoxelSampler::sample_chunk(
-            biome_data.ptr(), height_data_cache, full_res, chunk_size,
-            world_offset, step, avg_surface_y, surface_depth, grid_h, halo);
-        if (!grid.is_valid()) return;
+        // BASE-CACHE: same placement + same heights + same biome → copy, don't re-sample.
+        uint64_t height_hash = 1469598103934665603ull; // FNV-1a over the height bytes
+        {
+            const uint8_t *b = (const uint8_t *)height_data_cache.ptr();
+            const size_t nb = (size_t)height_data_cache.size() * sizeof(float);
+            for (size_t i = 0; i < nb; i++) height_hash = (height_hash ^ b[i]) * 1099511628211ull;
+        }
+        BaseDensityCache &bc = base_cache;
+        const bool cache_hit = !bc.density.empty() && bc.step == step && bc.halo == halo &&
+                               bc.size_y == grid_h && bc.height_hash == height_hash &&
+                               bc.biome == (const void *)biome_data.ptr() &&
+                               bc.world_origin.y == world_offset.y;
+        VividVoxelGrid grid;
+        if (cache_hit) {
+            grid.size_xz = bc.size_xz;
+            grid.size_y = bc.size_y;
+            grid.halo = bc.halo;
+            grid.world_origin = bc.world_origin;
+            grid.scale_xz = bc.scale_xz;
+            grid.density.resize((int64_t)bc.density.size());
+            std::memcpy(grid.density.ptrw(), bc.density.data(), bc.density.size() * sizeof(float));
+        } else {
+            grid = VividVoxelSampler::sample_chunk(
+                biome_data.ptr(), height_data_cache, full_res, chunk_size,
+                world_offset, step, avg_surface_y, surface_depth, grid_h, halo);
+            if (!grid.is_valid()) return;
+            bc.density.resize((size_t)grid.density.size());
+            std::memcpy(bc.density.data(), grid.density.ptr(), bc.density.size() * sizeof(float));
+            bc.size_xz = grid.size_xz;
+            bc.size_y = grid.size_y;
+            bc.halo = halo;
+            bc.step = step;
+            bc.world_origin = grid.world_origin;
+            bc.scale_xz = grid.scale_xz;
+            bc.height_hash = height_hash;
+            bc.biome = (const void *)biome_data.ptr();
+        }
 
         // Player deformations, applied as a hard CSG subtract over the analytic field.
         //

@@ -157,6 +157,24 @@ private:
     // PROFESSIONAL NOTE: World offset for this chunk
     Vector3 world_offset;
 
+    // ===== BASE-CACHE (2026-12-20) =====
+    // The density grid BEFORE edits from the last Surface Nets sample. Sampling the noise is
+    // ~75% of a remesh (measured: 5.4 ms sample vs 1.9 ms mesh vs ~0 ms apply edits), and a
+    // brush changes only the edits — so a re-mesh at the same grid placement copies this and
+    // re-applies the edits instead of re-sampling. Keyed by everything the sample depends on;
+    // a deeper excavation floor (taller grid) or new heights simply miss and re-sample.
+    // Ownership: touched only inside generate_voxel_mesh_data, i.e. by the one worker holding
+    // this chunk's claim (claim-gate); cleared in cleanup_voxel_data, which EXIT_TREE runs only
+    // after waiting out a claimed worker. ~230 KB per voxel chunk.
+    struct BaseDensityCache {
+        std::vector<float> density;
+        int size_xz = 0, size_y = 0, halo = 0, step = 0;
+        Vector3 world_origin;
+        float scale_xz = 1.0f;
+        uint64_t height_hash = 0;
+        const void *biome = nullptr;
+    } base_cache;
+
 protected:
     static void _bind_methods();
     void _notification(int p_what);
