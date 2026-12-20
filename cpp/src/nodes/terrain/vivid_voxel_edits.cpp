@@ -320,6 +320,65 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size) {
     return true;
 }
 
+namespace {
+// Vertical line (x, *, z) against a primitive: the [lo, hi] range of y inside it. false if the
+// line misses. Box: slab test in the box's local frame.
+bool column_span(const Vector3 &c, const Vector3 &half, uint32_t shape, const Basis &inv,
+                 float x, float z, float &lo, float &hi) {
+    if (shape == 0) { // sphere
+        const float dx = x - c.x, dz = z - c.z;
+        const float r2 = half.x * half.x - dx * dx - dz * dz;
+        if (r2 < 0.0f) return false;
+        const float s = std::sqrt(r2);
+        lo = c.y - s;
+        hi = c.y + s;
+        return true;
+    }
+    // local(t) = a + t*d for world point (x, t, z)
+    const Vector3 a = inv.xform(Vector3(x - c.x, -c.y, z - c.z));
+    const Vector3 d = inv.xform(Vector3(0.0f, 1.0f, 0.0f));
+    float t0 = -1e30f, t1 = 1e30f;
+    for (int i = 0; i < 3; i++) {
+        if (std::abs(d[i]) < 1e-8f) {
+            if (std::abs(a[i]) > half[i]) return false;
+            continue;
+        }
+        float ta = (-half[i] - a[i]) / d[i];
+        float tb = (half[i] - a[i]) / d[i];
+        if (ta > tb) std::swap(ta, tb);
+        t0 = std::max(t0, ta);
+        t1 = std::min(t1, tb);
+        if (t0 > t1) return false;
+    }
+    lo = t0;
+    hi = t1;
+    return true;
+}
+} // namespace
+
+float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    float h = p_height;
+    for (int pass = 0; pass < 8; pass++) {
+        bool changed = false;
+        for (const Primitive &q : prims) {
+            // Only where this chunk's copy of the brush was allowed to write (clipped AABB).
+            if (p_x < (float)q.bounds.min_voxel.x || p_x > (float)q.bounds.max_voxel.x ||
+                p_z < (float)q.bounds.min_voxel.z || p_z > (float)q.bounds.max_voxel.z) {
+                continue;
+            }
+            float lo, hi;
+            if (!column_span(q.center, q.half, q.shape, q.inv_basis, p_x, p_z, lo, hi)) continue;
+            if (lo < h - 1e-4f && h <= hi + 1e-4f) {
+                h = lo;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+    return h;
+}
+
 float VividVoxelEdits::required_floor_y() const {
     std::lock_guard<std::mutex> lock(mutex);
     return floor_y;

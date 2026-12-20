@@ -459,6 +459,8 @@ void VividVoxelJobs::process_voxelization_results() {
                 result.edit_revision
             );
             VIVID_LOG_HOT("[VOX-MESH] NO MESH generated for chunk ", chunk->get_chunk_coords());
+            // EDIT-HM: the heightmap is the visible surface — carve it with the chunk's edits.
+            chunk->refresh_carved_heightmap();
         }
 
         chunk->is_voxelized = true;

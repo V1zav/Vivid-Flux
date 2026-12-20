@@ -174,7 +174,13 @@ void VividTerrainChunk::compute_edge_heights_from_data() {
 // ========================================================================
 // PROFESSIONAL NOTE: ПОСТРОЕНИЕ МЕША ИЗ КЭША
 // ========================================================================
-void VividTerrainChunk::build_mesh_from_cache() {
+void VividTerrainChunk::refresh_carved_heightmap() {
+    if (!sparse_voxel_chunk || generation_state.load() != MESH_BUILT) return;
+    if (sparse_voxel_chunk->get_edits().revision() == heightmap_edit_revision) return;
+    build_mesh_from_cache(false);
+}
+
+void VividTerrainChunk::build_mesh_from_cache(bool p_requeue_voxelize) {
     const int full_res = (int)chunk_size + 1;
     
     if (height_data_cache.size() != full_res * full_res) {
@@ -185,6 +191,23 @@ void VividTerrainChunk::build_mesh_from_cache() {
 
     const int stride = get_lod_stride();
     int num_steps = (int)chunk_size / stride;
+
+    // Raw pointer: PackedFloat32Array::operator[] is a GDExtension call per read.
+    const float *src = height_data_cache.ptr();
+    std::vector<float> carved;
+    heightmap_edit_revision = sparse_voxel_chunk ? sparse_voxel_chunk->get_edits().revision() : 0;
+    if (sparse_voxel_chunk && !sparse_voxel_chunk->get_edits().is_empty()) {
+        carved.resize((size_t)full_res * full_res);
+        const float ox = (float)chunk_coords.x * (float)chunk_size;
+        const float oz = (float)chunk_coords.y * (float)chunk_size;
+        for (int z = 0; z < full_res; z++) {
+            for (int x = 0; x < full_res; x++) {
+                const int i = z * full_res + x;
+                carved[i] = sparse_voxel_chunk->get_edits().carve_height(ox + (float)x, oz + (float)z, src[i]);
+            }
+        }
+        src = carved.data();
+    }
 
     PackedVector3Array vertices;
     PackedVector3Array normals;
@@ -202,7 +225,7 @@ void VividTerrainChunk::build_mesh_from_cache() {
             if (hz >= full_res) hz = full_res - 1;
             int h_idx = hz * full_res + hx;
 
-            float h = height_data_cache[h_idx];
+            float h = src[h_idx];
 
             vertices.append(Vector3(x_local, h, z_local));
             uvs.append(Vector2(x_local / chunk_size, z_local / chunk_size));
@@ -212,8 +235,8 @@ void VividTerrainChunk::build_mesh_from_cache() {
             if (hx_next >= full_res) hx_next = full_res - 1;
             if (hz_next >= full_res) hz_next = full_res - 1;
             
-            float h_x = height_data_cache[hz * full_res + hx_next];
-            float h_z = height_data_cache[hz_next * full_res + hx];
+            float h_x = src[hz * full_res + hx_next];
+            float h_z = src[hz_next * full_res + hx];
             
             Vector3 v_x((float)stride, h_x - h, 0.0f);
             Vector3 v_z(0.0f, h_z - h, (float)stride);
@@ -263,7 +286,7 @@ void VividTerrainChunk::build_mesh_from_cache() {
 
     // Heights now exist: (re-)queue voxelization — a dispatch attempted before this point was
     // dropped for lack of height data.
-    if (terrain_manager && terrain_manager->get_use_voxel_mode()) {
+    if (p_requeue_voxelize && terrain_manager && terrain_manager->get_use_voxel_mode()) {
         terrain_manager->queue_voxelize_chunk(chunk_coords);
     }
 }

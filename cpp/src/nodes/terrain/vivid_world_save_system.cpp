@@ -7,6 +7,7 @@
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/json.hpp>
+#include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
@@ -1030,6 +1031,22 @@ bool VividWorldSaveSystem::save_voxel_deltas(int64_t seed, const Vector2i &coord
     
     VIVID_LOG("[VOXEL-SAVE] voxel deltas saved: ", file_path, " (", compressed_deltas.size(), " bytes)");
     return true;
+}
+
+std::vector<Vector2i> VividWorldSaveSystem::list_voxel_delta_chunks(int64_t seed) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    std::vector<Vector2i> out;
+    const String dir = get_world_dir(seed) + String("voxel_deltas/");
+    if (!DirAccess::dir_exists_absolute(dir)) return out; // no edits saved yet
+    const PackedStringArray files = DirAccess::get_files_at(dir);
+    for (int64_t i = 0; i < files.size(); i++) {
+        const String f = files[i];
+        if (!f.begins_with("chunk_") || !f.ends_with(".delta")) continue;
+        const PackedStringArray parts = f.trim_prefix("chunk_").trim_suffix(".delta").split("_");
+        if (parts.size() != 2 || !parts[0].is_valid_int() || !parts[1].is_valid_int()) continue;
+        out.push_back(Vector2i((int)parts[0].to_int(), (int)parts[1].to_int()));
+    }
+    return out;
 }
 
 PackedByteArray VividWorldSaveSystem::load_voxel_deltas(int64_t seed, const Vector2i &coords) {

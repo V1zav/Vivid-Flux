@@ -322,6 +322,8 @@ public:
     bool commit_collider(ColliderPlan &p_plan);
     bool has_dirty_bricks() const { return !dirty_bricks.empty(); }
     bool has_collider() const { return collision_body.is_valid(); }
+    // Read-only view of this chunk's terrain edits (EDIT-HM: the heightmap mesh carves with it).
+    const VividVoxelEdits &get_edits() const { return edits; }
 private:
     // Converts a brush's world-voxel AABB into brick keys and records them as dirty at the
     // store's current revision.

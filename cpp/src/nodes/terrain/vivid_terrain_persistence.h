@@ -5,6 +5,7 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
+#include <godot_cpp/templates/hash_set.hpp>
 #include <godot_cpp/templates/list.hpp>
 #include <cstdint>
 #include <mutex>
@@ -64,11 +65,18 @@ public:
     // KB. load returns false when there is no file or it is not a valid edit blob.
     bool save_voxel_edits(int seed, const Vector2i &coords, const std::vector<uint8_t> &raw);
     bool load_voxel_edits(int seed, const Vector2i &coords, std::vector<uint8_t> &out_raw);
+    // EDIT-HM: whether this chunk has saved edits, without touching its file. Backed by one
+    // listing of voxel_deltas/ per seed, kept current by save_voxel_edits. Lets a far chunk
+    // that renders only a heightmap still load its edits and show its craters after a reload.
+    bool has_voxel_edits(int seed, const Vector2i &coords);
 
     static const int MAX_DEFERRED_JOBS_PER_FRAME = 4;
 
 private:
     VividWorldSaveSystem *save_system_ref = nullptr;
+    HashSet<Vector2i> edited_chunks;
+    int edited_chunks_seed = 0;
+    bool edited_chunks_loaded = false;
     List<DeferredJob> deferred_job_queue;
     std::mutex deferred_job_queue_mutex;
 };

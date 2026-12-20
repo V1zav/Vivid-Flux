@@ -135,7 +135,14 @@ public:
     uint32_t heightmap_epoch = 0;
     
     // PROFESSIONAL NOTE: Build mesh from height_data_cache (works for any LOD)
-    void build_mesh_from_cache();
+    // EDIT-HM: when the sparse layer holds terrain edits, the mesh uses the carved heights
+    // (VividVoxelEdits::carve_height) — far chunks that render no voxels still show craters.
+    // p_requeue_voxelize=false when called from the voxel result path (would loop).
+    void build_mesh_from_cache(bool p_requeue_voxelize = true);
+    // Rebuilds the heightmap mesh if the sparse layer's edits changed since it was built.
+    // Main thread. Called when the voxel pass leaves the heightmap as the visible surface.
+    void refresh_carved_heightmap();
+    uint32_t heightmap_edit_revision = 0; // edits revision the heightmap mesh was carved with
 
     void set_chunk_coords(const Vector2i &p_coords);
     Vector2i get_chunk_coords() const { return chunk_coords; }

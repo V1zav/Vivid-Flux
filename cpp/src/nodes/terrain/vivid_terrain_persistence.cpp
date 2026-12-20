@@ -127,9 +127,21 @@ bool VividTerrainPersistence::save_voxel_edits(int seed, const Vector2i &coords,
     std::memcpy(file.ptrw() + 4, packed.ptr(), (size_t)packed.size());
 
     const bool ok = save_system_ref->save_voxel_deltas(seed, coords, file);
+    if (ok && edited_chunks_loaded && edited_chunks_seed == seed) edited_chunks.insert(coords);
     VIVID_LOG("[EDIT-PERSIST] save chunk ", coords, ok ? " ok " : " FAILED ", (int64_t)raw.size(),
               " -> ", file.size(), " bytes");
     return ok;
+}
+
+bool VividTerrainPersistence::has_voxel_edits(int seed, const Vector2i &coords) {
+    if (!save_system_ref) return false;
+    if (!edited_chunks_loaded || edited_chunks_seed != seed) {
+        edited_chunks.clear();
+        for (const Vector2i &c : save_system_ref->list_voxel_delta_chunks(seed)) edited_chunks.insert(c);
+        edited_chunks_seed = seed;
+        edited_chunks_loaded = true;
+    }
+    return edited_chunks.has(coords);
 }
 
 bool VividTerrainPersistence::load_voxel_edits(int seed, const Vector2i &coords,

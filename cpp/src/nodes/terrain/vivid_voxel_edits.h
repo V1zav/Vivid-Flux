@@ -141,6 +141,17 @@ public:
 
     void clear();
 
+    // ===== SECOND REPRESENTATION: HEIGHTMAP (EDIT-HM, 2026-12-20) =====
+    // The surface height at world (x, z) after the stored primitives are subtracted from a
+    // heightfield whose surface was p_height: wherever a primitive's vertical span at (x, z)
+    // contains the surface, the surface drops to the bottom of that span (repeated until no
+    // primitive applies). A primitive entirely below the surface is a cave and does not change
+    // the height. Used by far chunks that render a heightmap mesh instead of voxels, so a
+    // spell landing far away is still visible. Baked lattice samples are not consulted (they
+    // only exist past MAX_PRIMITIVES or from old saves) — such chunks show their cuts once
+    // they become voxel chunks.
+    float carve_height(float p_x, float p_z, float p_height) const;
+
     // ===== REVISION (EDIT-REV) =====
     // Bumped by every change to the stored state: a carve that wrote anything, a floor that
     // actually moved, clear(), deserialize(). A mesh built from this store is stamped with the

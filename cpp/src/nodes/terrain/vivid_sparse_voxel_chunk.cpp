@@ -608,7 +608,9 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
         if (mesh_instance && mesh_instance->is_inside_tree()) {
             mesh_instance->call_deferred("set_mesh", Ref<ArrayMesh>());
         }
-        // No voxel surface → the parent heightmap mesh is the visible surface.
+        // No voxel surface → the parent heightmap mesh is the visible surface. (It is re-carved
+        // with the edits by the result handler, EDIT-HM — not here: this layer is added to the
+        // tree deferred and a fast worker can land before it has a parent.)
         if (VividTerrainChunk *pc = Object::cast_to<VividTerrainChunk>(get_parent())) {
             pc->call_deferred("set_hide_heightmap_mesh", false);
         }

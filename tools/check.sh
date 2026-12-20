@@ -3,7 +3,7 @@
 # game/logs/check/<step>.txt (git-ignored).
 #
 #   bash vividflux/tools/check.sh            # build + gdscript parse + resources + unit tests
-#   bash vividflux/tools/check.sh --smoke    # + terrain smoke: carve/verify/cleanup, quitfar x4
+#   bash vividflux/tools/check.sh --smoke    # + terrain smoke: carve/verify/cleanup, quitfar x4, farcarve
 #   bash vividflux/tools/check.sh --nobuild  # skip scons (DLL already current)
 #
 # Exit code 0 = all green. Stops at the first failing step.
@@ -61,6 +61,9 @@ if [ $SMOKE = 1 ]; then
   [ "$restored" -ge 1 ] || fail "smoke verify: nothing restored" smoke
   for d in 0 1 2 3; do godot $S quitfar quiet $d >> "$OUT/smoke.txt" 2>&1 || fail "smoke quitfar $d (crash? logs/fault.txt)" smoke; done
   godot $S cleanup >> "$OUT/smoke.txt" 2>&1
-  echo "ok   smoke (carve/verify restored=$restored, quitfar x4)"
+  godot $S farcarve quiet hm >> "$OUT/smoke.txt" 2>&1 || fail "smoke farcarve (far heightmap chunk shows no crater)" smoke
+  godot $S farcarve quiet hm reload >> "$OUT/smoke.txt" 2>&1 || fail "smoke farcarve reload (far crater not restored)" smoke
+  godot $S cleanup >> "$OUT/smoke.txt" 2>&1
+  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, farcarve)"
 fi
 echo "ALL GREEN"

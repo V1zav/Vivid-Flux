@@ -180,6 +180,23 @@ void test_edits_primitives() {
     VividVoxelEdits many;
     for (int i = 0; i <= VividVoxelEdits::MAX_PRIMITIVES; i++) many.carve_sphere(Vector3((float)i * 0.25f, 0, 0), 1.0f);
     check(many.primitive_count() == 0 && !many.is_empty(), "edits.auto_bake_past_limit");
+
+    // EDIT-HM: heightfield carve. Sphere r=3 at (0,5,0), surface at 6.
+    VividVoxelEdits h;
+    h.carve_sphere(Vector3(0, 5, 0), 3.0f);
+    std::snprintf(buf, sizeof(buf), "centre %.3f edge %.3f out %.3f",
+                  h.carve_height(0, 0, 6.0f), h.carve_height(2, 0, 6.0f), h.carve_height(4, 0, 6.0f));
+    check(std::abs(h.carve_height(0, 0, 6.0f) - 2.0f) < 1e-4f &&
+          std::abs(h.carve_height(2, 0, 6.0f) - (5.0f - std::sqrt(5.0f))) < 1e-4f &&
+          h.carve_height(4, 0, 6.0f) == 6.0f, "edits.carve_height_sphere", buf);
+    // A brush fully below the surface is a cave: height unchanged.
+    check(h.carve_height(0, 0, 9.0f) == 9.0f, "edits.carve_height_cave_ignored");
+    // Rotated box (45 deg about Y), surface inside its vertical span -> drops to its bottom.
+    VividVoxelEdits hb;
+    hb.carve_box(Vector3(0, 4, 0), Vector3(2, 1, 2), Basis(Vector3(0, 1, 0), 0.785398f));
+    std::snprintf(buf, sizeof(buf), "%.3f / %.3f", hb.carve_height(0, 0, 4.5f), hb.carve_height(2.5f, 0, 4.5f));
+    check(std::abs(hb.carve_height(0, 0, 4.5f) - 3.0f) < 1e-4f &&
+          std::abs(hb.carve_height(2.5f, 0, 4.5f) - 3.0f) < 1e-4f, "edits.carve_height_box", buf);
 }
 
 // ---------------------------------------------------------------- meshers

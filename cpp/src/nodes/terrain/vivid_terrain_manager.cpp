@@ -265,8 +265,11 @@ void VividTerrainManager::_process(double delta) {
                 int target_mode = (int)_compute_render_mode_for_chunk(pair.key);
 
                 if (!ch->is_voxelized) {
-                    // First voxelization only for chunks that actually get a voxel surface.
-                    if (target_mode != (int)HEIGHTMAP_ONLY) {
+                    // First voxelization only for chunks that actually get a voxel surface —
+                    // or that have saved edits (EDIT-HM): the pass creates the sparse layer,
+                    // which restores the edits, and the empty HEIGHTMAP_ONLY result re-carves
+                    // the heightmap mesh, so a far crater survives a reload.
+                    if (target_mode != (int)HEIGHTMAP_ONLY || persistence.has_voxel_edits(seed, pair.key)) {
                         queue_voxelize_chunk(pair.key);
                     }
                     continue;

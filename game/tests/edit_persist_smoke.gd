@@ -20,6 +20,10 @@ extends SceneTree
 ## quitfar: HM-WORKER regression. Jumps far outside the pregenerated area (every visible chunk
 ##          needs a worker-computed heightmap) and quits QUIT_DELAY frames later (third
 ##          argument, default 2) while those tasks are still running. Pass = clean exit.
+## farcarve: carves a sphere 3 chunks from the player and checks the chunk's VISIBLE mesh
+##          (voxel layer or heightmap) has its lowest vertex near the crater floor. Third arg
+##          "hm" lowers depth_aware_distance so that chunk renders as HEIGHTMAP_ONLY. Fourth arg
+##          "reload": no carve, the crater must come back from the saved edits.
 ## A second argument "quiet" turns verbose terrain logging off — use it for any timing run,
 ## per-chunk log lines cost real main-thread time.
 ## Results go to logs/vividflux.log (grep EDIT-PERSIST / SMOKE). Exit code 0 = ran to the end.
@@ -117,6 +121,24 @@ func _process(delta: float) -> bool:
 			_player.global_position = Vector3(5000.0, 60.0, 5000.0)
 		if _frame == WARMUP_FRAMES + 1 + delay:
 			quit(0)
+	elif _mode == "farcarve":
+		if _frame == 2 and args_get(2, "") == "hm":
+			_manager.set("depth_aware_distance", 1.5)
+		var cs: int = _manager.get("chunk_size")
+		if _frame == WARMUP_FRAMES and _player:
+			var x := _player.global_position.x + 3.5 * cs
+			var z := _player.global_position.z + 0.5
+			var biome = _manager.call("get_biome_data")
+			var h := float(biome.call("get_terrain_info", x, z)["height"])
+			_probe = Vector3(x, h, z)
+			if args_get(3, "") != "reload":  # reload: only check the crater restored from disk
+				_manager.call("deform_sphere", _probe, 5.0)
+		if _frame == WARMUP_FRAMES + SETTLE_FRAMES:
+			var low := _lowest_visible_vertex(_probe, 1.5)
+			var expect := _probe.y - 5.0
+			var ok := not is_nan(low) and absf(low - expect) < 1.5
+			print("SMOKE farcarve %s lowest %.2f (surface %.2f, expected ~%.2f)" % ["PASS" if ok else "FAIL", low, _probe.y, expect])
+			quit(0 if ok else 3)
 	elif _mode == "walk":
 		if _frame >= WARMUP_FRAMES and _player:
 			_walk_time += delta
@@ -140,6 +162,26 @@ func _process(delta: float) -> bool:
 	elif _frame == WARMUP_FRAMES:
 		quit(0)
 	return false
+
+# Lowest vertex Y, within p_radius (XZ) of p_at, over every VISIBLE MeshInstance3D under the
+# terrain manager (heightmap meshes and voxel layers alike).
+func _lowest_visible_vertex(p_at: Vector3, p_radius: float) -> float:
+	var low := INF
+	var stack: Array[Node] = [_manager]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		stack.append_array(n.get_children())
+		var mi := n as MeshInstance3D
+		if mi == null or mi.mesh == null or not mi.is_visible_in_tree():
+			continue
+		var xf := mi.global_transform
+		for si in mi.mesh.get_surface_count():
+			var verts: PackedVector3Array = mi.mesh.surface_get_arrays(si)[Mesh.ARRAY_VERTEX]
+			for v in verts:
+				var w := xf * v
+				if Vector2(w.x - p_at.x, w.z - p_at.z).length() <= p_radius:
+					low = minf(low, w.y)
+	return low if low != INF else NAN
 
 func args_get(i: int, fallback: String) -> String:
 	var a := OS.get_cmdline_user_args()

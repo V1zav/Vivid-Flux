@@ -16,6 +16,7 @@
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
 #include <mutex>
+#include <vector>
 
 namespace godot {
 
@@ -173,6 +174,8 @@ public:
     // PROFESSIONAL NOTE: Загружает воксельные дельты для чанка
     // Возвращает пустой PackedByteArray если файл не существует
     PackedByteArray load_voxel_deltas(int64_t seed, const Vector2i &coords);
+    // Chunk coords that have a voxel_deltas file (one directory listing). Not bound.
+    std::vector<Vector2i> list_voxel_delta_chunks(int64_t seed);
     
     // PROFESSIONAL NOTE: Возвращает seed текущего загруженного мира
     int64_t get_current_world_seed() const { return current_world_seed; }
