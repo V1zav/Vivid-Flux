@@ -124,6 +124,64 @@ void test_edits_serialize() {
     check(c.deserialize(eb.data(), eb.size()) && c.is_empty(), "edits.roundtrip_empty");
 }
 
+void test_edits_primitives() {
+    // One brush = one record, whatever its size.
+    VividVoxelEdits big;
+    big.carve_sphere(Vector3(0, 0, 0), 20.0f);
+    check(big.edit_count() == 1 && big.primitive_count() == 1, "edits.prim_one_record_per_brush");
+    const std::vector<uint8_t> blob = big.serialize();
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%d bytes", (int)blob.size());
+    check(blob.size() < 200, "edits.prim_blob_small", buf);
+
+    // Primitive and its baked lattice form give the same grid at scale 1.
+    VividVoxelEdits a, b;
+    a.carve_sphere(Vector3(2.3f, 6.1f, -1.7f), 3.4f);
+    a.carve_box(Vector3(5, 7, 2), Vector3(2.5f, 1.2f, 0.8f), Basis(Vector3(0, 1, 0), 0.7f));
+    b.carve_sphere(Vector3(2.3f, 6.1f, -1.7f), 3.4f);
+    b.carve_box(Vector3(5, 7, 2), Vector3(2.5f, 1.2f, 0.8f), Basis(Vector3(0, 1, 0), 0.7f));
+    b.bake_primitives();
+    check(b.primitive_count() == 0 && b.edit_count() > 100, "edits.bake_produces_samples");
+    Grid ga(20, 16, 1.0f), gb(20, 16, 1.0f);
+    a.apply_to_grid(ga.d.data(), 20, 16, Vector3(-6, 0, -9), 1.0f);
+    b.apply_to_grid(gb.d.data(), 20, 16, Vector3(-6, 0, -9), 1.0f);
+    float maxd = 0.0f;
+    for (size_t i = 0; i < ga.d.size(); i++) maxd = std::max(maxd, std::abs(ga.d[i] - gb.d[i]));
+    std::snprintf(buf, sizeof(buf), "max diff %.6f", maxd);
+    check(maxd < 1e-5f, "edits.bake_equivalent", buf);
+
+    // Finer-than-lattice grid (scale 0.5): every sample inside the sphere is carved, including
+    // the half-integer ones the old lattice-sample store could not reach.
+    VividVoxelEdits f;
+    f.carve_sphere(Vector3(0, 5, 0), 2.0f);
+    Grid g(17, 12, 1.0f);
+    f.apply_to_grid(g.d.data(), 17, 12, Vector3(-4, 0, -4), 0.5f);
+    // sample (gx=9 -> x=0.5, gy=5, gz=8 -> z=0): distance 0.5 from centre -> sdf -1.5
+    std::snprintf(buf, sizeof(buf), "v=%.3f", g.at(9, 5, 8));
+    check(std::abs(g.at(9, 5, 8) - (-1.5f)) < 1e-4f, "edits.prim_exact_at_fine_grid", buf);
+
+    // Legacy v1 blob (samples only) still loads: one sample at (3, 4, 5) = -2.
+    std::vector<uint8_t> v1(16 + 12);
+    uint8_t *p = v1.data();
+    auto put32 = [&](uint32_t v) { std::memcpy(p, &v, 4); p += 4; };
+    put32(0x31454656u); put32(1u);
+    const float fl = 4.0f; std::memcpy(p, &fl, 4); p += 4;
+    put32(1u);
+    const int64_t key = ((int64_t)(3 + (1 << 20)) << 42) | ((int64_t)(4 + (1 << 20)) << 21) | (int64_t)(5 + (1 << 20));
+    std::memcpy(p, &key, 8); p += 8;
+    const float val = -2.0f; std::memcpy(p, &val, 4);
+    VividVoxelEdits legacy;
+    const bool ok = legacy.deserialize(v1.data(), v1.size());
+    Grid gl(8, 8, 1.0f);
+    legacy.apply_to_grid(gl.d.data(), 8, 8, Vector3(0, 0, 0), 1.0f);
+    check(ok && legacy.edit_count() == 1 && gl.at(3, 4, 5) == -2.0f, "edits.legacy_v1_loads");
+
+    // Auto-bake past MAX_PRIMITIVES keeps the store bounded.
+    VividVoxelEdits many;
+    for (int i = 0; i <= VividVoxelEdits::MAX_PRIMITIVES; i++) many.carve_sphere(Vector3((float)i * 0.25f, 0, 0), 1.0f);
+    check(many.primitive_count() == 0 && !many.is_empty(), "edits.auto_bake_past_limit");
+}
+
 // ---------------------------------------------------------------- meshers
 
 template <typename M>
@@ -236,6 +294,7 @@ int VividSelfTest::run() {
     test_edits_basic();
     test_edits_floor_revision();
     test_edits_serialize();
+    test_edits_primitives();
     test_surface_nets_plane();
     test_surface_nets_bricks_match_full();
     test_marching_cubes_plane();

@@ -31,6 +31,18 @@
 // takes the scale explicitly rather than assuming it.
 //
 // Worker-thread safe: apply_to_grid() takes the lock and touches nothing but POD.
+//
+// STORAGE = PRIMITIVES (EDIT-PRIM, 2026-12-20). A brush is stored as the shape itself (sphere /
+// oriented box + the lattice AABB it may write, clipped to the chunk) and its SDF is evaluated
+// at apply time, at whatever resolution the grid has. It used to be stored as one SDF sample
+// per lattice point: a radius-3 sphere was ~2.5k entries per chunk, a 50 m crater would have
+// been millions, and a coarse LOD grid could only use the lattice points that happened to land
+// on it. Now any brush is one record, and the same record serves a full-detail grid, a step-4
+// LOD grid, or a far heightmap.
+//   Lattice samples still exist as the second representation: blobs saved before EDIT-PRIM
+//   load into it, and when a chunk accumulates more than MAX_PRIMITIVES brushes they are baked
+//   into it (bounded apply cost: sum of brush volumes instead of an unbounded list).
+//   At scale 1 both representations give identical grids (unit test edits.bake_equivalent).
 
 #include <godot_cpp/variant/basis.hpp>
 #include <godot_cpp/variant/vector3.hpp>
@@ -88,7 +100,13 @@ public:
 
     // ===== READ =====
     bool is_empty() const;
+    // Stored records: primitives + baked lattice samples.
     int edit_count() const;
+    int primitive_count() const;
+    // Bakes every primitive into lattice samples (identical result at scale 1). Called
+    // automatically past MAX_PRIMITIVES; public for tests.
+    void bake_primitives();
+    static const int MAX_PRIMITIVES = 512;
 
     // ===== GRID FLOOR (cross-chunk invariant) =====
     // The lowest world Y this chunk's density grid must reach, or +FLT_MAX when untouched.
@@ -134,11 +152,13 @@ public:
     uint32_t revision() const;
 
     // ===== PERSISTENCE (EDIT-PERSIST) =====
-    // Flat little-endian blob: magic 'VFE1', u32 version, f32 floor_y, u32 count, then count x
-    // (i64 packed key, f32 value). World-space keys make it valid for any later grid placement.
-    // Godot-free on purpose: compression and file I/O belong to the caller.
+    // Flat little-endian blob, version 2: magic 'VFE2', u32 version, f32 floor_y,
+    // u32 primitive count, u32 sample count, then primitives (u32 shape, f32 centre[3],
+    // f32 half[3], f32 basis[9], i32 bounds[6]) and samples (i64 packed key, f32 value).
+    // Version 1 ('VFE1': samples only) is still read. Godot-free on purpose: compression and
+    // file I/O belong to the caller.
     std::vector<uint8_t> serialize() const;
-    // Replaces the whole store. Rejects anything that is not a well-formed version-1 blob and
+    // Replaces the whole store. Rejects anything that is not a well-formed v1/v2 blob and
     // leaves the store untouched in that case.
     bool deserialize(const uint8_t *p_data, size_t p_size);
 
@@ -154,6 +174,21 @@ private:
     // Writes v at the lattice point if it carves MORE than what is already there.
     // min() is what makes repeated overlapping brushes idempotent and order-independent.
     void carve_at(int x, int y, int z, float v);
+
+    enum PrimShape : uint32_t { PRIM_SPHERE = 0, PRIM_BOX = 1 };
+    struct Primitive {
+        uint32_t shape = PRIM_SPHERE;
+        Vector3 center;
+        Vector3 half;          // sphere: x = radius
+        Basis basis;           // box orientation
+        Basis inv_basis;       // derived, not stored
+        VividEditBounds bounds; // lattice AABB this primitive may write (already clipped)
+        float sdf(const Vector3 &p) const;
+        bool same_as(const Primitive &o) const;
+    };
+    void add_primitive(Primitive &p_prim); // caller holds the lock
+    void bake_locked();
+    std::vector<Primitive> prims;
 
     std::unordered_map<int64_t, float> overrides;
     // Tracked incrementally rather than scanned: apply_to_grid already walks the whole map, and

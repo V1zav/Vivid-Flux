@@ -205,6 +205,8 @@ public:
     void report_collision_rebuild(const Vector2i &p_coords, uint64_t p_bvh_usec, int p_face_count);
     // Called by VividVoxelJobs when a chunk's post-deformation mesh reaches the screen. The
     // manager owns the clock because it owns the brush that started it.
+    // Drops a pending brush timestamp (chunk evicted before its remesh landed).
+    void forget_deform(const Vector2i &p_coords) { deform_pending_usec.erase(p_coords); }
     void report_remesh_applied(const Vector2i &p_coords, int p_tri_count, int p_render_mode);
 
 private:

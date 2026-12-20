@@ -188,6 +188,9 @@ void VividChunkStreamer::update_streaming(
     // the file of every chunk leaving range: synchronous main-thread I/O, up to 4 files a frame,
     // for bytes already on disk (the 3-5 ms "persist" spikes in [PERF]).
     for (const Vector2i &coords : chunks_to_evict) {
+        // A brush timestamp for a chunk leaving range would be "measured" when it streams back
+        // in, seconds later — a bogus DEFORM-PERF latency.
+        manager->forget_deform(coords);
         if (manager->active_chunks.has(coords)) {
             VividTerrainChunk *chunk = manager->active_chunks[coords];
             if (chunk) {
