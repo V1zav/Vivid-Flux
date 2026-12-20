@@ -2,6 +2,7 @@
 #include "vivid_terrain_chunk.h"
 #include "vivid_terrain_manager.h"
 #include "../../core/vivid_log.h"
+#include "../../core/vivid_profiler.h"
 #include "../../data/resources/vivid_biome_data.h"
 
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -162,6 +163,9 @@ void VividChunkStreamer::update_streaming(
 
     int radius = is_editor_mode ? hysteresis_chunks : render_distance;
 
+    // SLOW-STREAM diagnostic: per-step wall time, logged only when the whole pass is slow.
+    const uint64_t t_begin = vivid_prof::now_usec();
+
     // Step 1: IDENTIFY required coords
     HashMap<Vector2i, bool> required_coords;
     for (int dz = -radius; dz <= radius; dz++) {
@@ -178,14 +182,12 @@ void VividChunkStreamer::update_streaming(
         }
     }
 
+    // No save here. A heightmap is immutable once produced (terrain edits live in the sparse
+    // layer's VividVoxelEdits), and every heightmap_cache entry is either read from disk or was
+    // queued for saving when it was generated (_pregen_store_chunk). Eviction used to re-write
+    // the file of every chunk leaving range: synchronous main-thread I/O, up to 4 files a frame,
+    // for bytes already on disk (the 3-5 ms "persist" spikes in [PERF]).
     for (const Vector2i &coords : chunks_to_evict) {
-        if (manager->save_system) {
-            std::lock_guard<std::mutex> lock(manager->heightmap_cache_mutex);
-            if (manager->heightmap_cache.has(coords)) {
-                manager->persistence.enqueue_save_job(coords, manager->heightmap_cache[coords]);
-            }
-        }
-
         if (manager->active_chunks.has(coords)) {
             VividTerrainChunk *chunk = manager->active_chunks[coords];
             if (chunk) {
@@ -206,12 +208,13 @@ void VividChunkStreamer::update_streaming(
         VIVID_LOG_HOT("[STREAMING] Evicted ", chunks_to_evict.size(), " chunks");
     }
 
+    const uint64_t t_evicted = vivid_prof::now_usec();
+
     // Step 3: ACQUISITION
+    // spawn_chunk resolves the heightmap itself: memory cache first, then disk, then
+    // generation. This loop used to read the file from disk BEFORE that, for every new chunk —
+    // a redundant synchronous read (~0.4 ms each) even when the heightmap was already cached.
     int spawned = 0;
-    int loaded_from_disk = 0;
-    int generated_new = 0;
-    int expected_size = chunk_size + 1;
-    expected_size *= expected_size;
 
     // Loop-invariant: the player cannot move while this pass spawns chunks.
     Vector3 acquisition_player_pos = manager->get_player_position();
@@ -221,32 +224,15 @@ void VividChunkStreamer::update_streaming(
             Vector2i coords(current_chunk.x + dx, current_chunk.y + dz);
             if (manager->active_chunks.has(coords)) continue;
 
-            String source = "GENERATION";
-            bool loaded = false;
-            if (manager->save_system) {
-                PackedFloat32Array disk_data;
-                if (manager->save_system->load_chunk(seed, coords, disk_data) && disk_data.size() == expected_size) {
-                    std::lock_guard<std::mutex> lock(manager->heightmap_cache_mutex);
-                    manager->heightmap_cache[coords] = disk_data;
-                    manager->heightmap_cache_lru.push_back(coords);
-                    loaded = true;
-                    loaded_from_disk++;
-                    source = "DISK";
-                }
-            }
-
-            if (!loaded) {
-                generated_new++;
-            }
-
             spawn_chunk(coords.x, coords.y, acquisition_player_pos, chunk_size, seed,
                         is_editor_mode, voxel_mode);
             spawned++;
         }
     }
 
-    VIVID_LOG_HOT("[STREAMING] Acquisition complete: ", spawned, " chunks (",
-        loaded_from_disk, " from disk, ", generated_new, " new)");
+    VIVID_LOG_HOT("[STREAMING] Acquisition complete: ", spawned, " chunks");
+
+    const uint64_t t_acquired = vivid_prof::now_usec();
 
     // Step 4: VOXELIZATION WITH HYBRID MODE
     // PROFESSIONAL NOTE: enable_voxelization now ONLY gates this step.
@@ -268,6 +254,8 @@ void VividChunkStreamer::update_streaming(
         }
         VIVID_LOG_HOT("[VOX-QUEUE] update_streaming queued ", voxels_queued, " chunks for voxelization (prefetch radius: ", voxel_prefetch_radius, ")");
     }
+
+    const uint64_t t_voxq = vivid_prof::now_usec();
 
     // Step 5: DYNAMIC LOD REFRESH
     Vector3 player_pos = manager->get_player_position();
@@ -297,6 +285,8 @@ void VividChunkStreamer::update_streaming(
         }
     }
 
+    const uint64_t t_lod = vivid_prof::now_usec();
+
     // Step 6: IMMEDIATE COLLISION
     // PROFESSIONAL NOTE: Respect generate_heightmap_collisions flag.
     if (manager->generate_heightmap_collisions && player_pos != Vector3()) {
@@ -306,6 +296,14 @@ void VividChunkStreamer::update_streaming(
             if (chunk->generation_state.load() != VividTerrainChunk::MESH_BUILT) continue;
             manager->collision_mgr.setup_chunk_collision(chunk, chunk->get_lod_level());
         }
+    }
+
+    const uint64_t t_end = vivid_prof::now_usec();
+    if (t_end - t_begin > 5000) {
+        VIVID_LOG("[SLOW-STREAM] ", (t_end - t_begin) / 1000.0, " ms: evict ", chunks_to_evict.size(), " ",
+                  (t_evicted - t_begin) / 1000.0, " | acquire ", spawned, " ", (t_acquired - t_evicted) / 1000.0,
+                  " | voxq ", (t_voxq - t_acquired) / 1000.0,
+                  " | lod ", (t_lod - t_voxq) / 1000.0, " | col ", (t_end - t_lod) / 1000.0);
     }
 
     // Step 7: GROUND DETECTION
@@ -417,13 +415,6 @@ void VividChunkStreamer::despawn_chunk(int x, int z, int chunk_size) {
                 std::lock_guard<std::mutex> lock(manager->generation_queue_mutex);
                 manager->generation_queue.erase(chunk);
             }
-            {
-                std::lock_guard<std::mutex> lock(manager->background_generation_queue_mutex);
-                ObjectID chunk_id = static_cast<ObjectID>(chunk->get_instance_id());
-                for (List<VividTerrainChunk::ChunkGenerationData>::Element *E = manager->background_generation_queue.front(); E; E = E->next()) {
-                    if (E->get().chunk_id == chunk_id) { manager->background_generation_queue.erase(E); break; }
-                }
-            }
             chunk->remove_collision();
             chunk->generation_state.store(VividTerrainChunk::PENDING);
             chunk->hide();
@@ -456,8 +447,8 @@ void VividChunkStreamer::clear_all() {
         manager->generation_queue.clear();
     }
     {
-        std::lock_guard<std::mutex> lock(manager->background_generation_queue_mutex);
-        manager->background_generation_queue.clear();
+        std::lock_guard<std::mutex> lock(manager->jobs.heightmap_result_queue_mutex);
+        manager->jobs.heightmap_result_queue.clear();
     }
 
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : manager->active_chunks) {

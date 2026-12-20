@@ -1,0 +1,253 @@
+#include "vivid_self_test.h"
+
+#ifdef VIVID_VERBOSE
+
+#include "../core/vivid_log.h"
+#include "../nodes/terrain/vivid_marching_cubes_mesher.h"
+#include "../nodes/terrain/vivid_surface_nets_mesher.h"
+#include "../nodes/terrain/vivid_voxel_edits.h"
+
+#include <godot_cpp/core/class_db.hpp>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace godot {
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+void check(bool p_ok, const char *p_name, const char *p_detail = "") {
+    g_checks++;
+    if (!p_ok) g_failures++;
+    vivid_log::write_fmt(p_ok ? vivid_log::LEVEL_INFO : vivid_log::LEVEL_ERROR, "[TEST] %s %s %s",
+                         p_ok ? "PASS" : "FAIL", p_name, p_detail);
+}
+
+// Density convention (VividVoxelEdits / meshers): > 0 solid, < 0 air. Grid layout
+// [(z * size_y + y) * size_xz + x], Y is one world unit per sample.
+struct Grid {
+    int sx, sy;
+    std::vector<float> d;
+    Grid(int p_sx, int p_sy, float p_fill) : sx(p_sx), sy(p_sy), d((size_t)p_sx * p_sy * p_sx, p_fill) {}
+    float &at(int x, int y, int z) { return d[((size_t)z * sy + y) * sx + x]; }
+};
+
+// Flat ground at world height h: solid below, air above.
+Grid plane_grid(int p_sx, int p_sy, float p_h) {
+    Grid g(p_sx, p_sy, 0.0f);
+    for (int z = 0; z < p_sx; z++)
+        for (int y = 0; y < p_sy; y++)
+            for (int x = 0; x < p_sx; x++) g.at(x, y, z) = p_h - (float)y;
+    return g;
+}
+
+// ---------------------------------------------------------------- VividVoxelEdits
+
+void test_edits_basic() {
+    VividVoxelEdits e;
+    check(e.is_empty() && e.revision() == 0, "edits.empty_initial");
+
+    const Vector3 c(0.5f, 5.5f, 0.5f);
+    e.carve_sphere(c, 3.0f);
+    check(!e.is_empty() && e.edit_count() > 0, "edits.carve_writes");
+    check(e.revision() == 1, "edits.carve_bumps_revision");
+    check(e.required_floor_y() <= c.y - 3.0f, "edits.floor_tracks_carve");
+
+    const int count = e.edit_count();
+    e.carve_sphere(c, 3.0f);
+    check(e.edit_count() == count, "edits.repeat_carve_idempotent_count");
+
+    // Grid 16^3 at origin (-8,0,-8), solid everywhere: the crater must be air at its centre and
+    // leave far samples untouched.
+    Grid g(16, 16, 1.0f);
+    e.apply_to_grid(g.d.data(), 16, 16, Vector3(-8, 0, -8), 1.0f);
+    check(g.at(8, 5, 8) < 0.0f, "edits.apply_centre_is_air");
+    check(g.at(0, 15, 0) == 1.0f && g.at(15, 0, 15) == 1.0f, "edits.apply_far_untouched");
+
+    // Hard subtract never ADDS material: applying to air keeps air.
+    Grid air(16, 16, -5.0f);
+    e.apply_to_grid(air.d.data(), 16, 16, Vector3(-8, 0, -8), 1.0f);
+    bool all_air = true;
+    for (float v : air.d) all_air = all_air && v <= -5.0f;
+    check(all_air, "edits.apply_never_adds_material");
+}
+
+void test_edits_floor_revision() {
+    VividVoxelEdits e;
+    e.require_floor_y(10.0f);
+    const uint32_t r0 = e.revision();
+    e.require_floor_y(20.0f); // higher: no change
+    check(e.revision() == r0, "edits.floor_raise_no_bump");
+    e.require_floor_y(5.0f);
+    check(e.revision() == r0 + 1 && e.required_floor_y() == 5.0f, "edits.floor_lower_bumps");
+    e.clear();
+    check(e.is_empty() && e.revision() == r0 + 2, "edits.clear_bumps");
+}
+
+void test_edits_serialize() {
+    VividVoxelEdits a;
+    a.carve_sphere(Vector3(-100.5f, -3.0f, 200.25f), 2.5f); // negative coords exercise pack()
+    a.carve_box(Vector3(4, 8, 4), Vector3(2, 1, 3), Basis(Vector3(0, 1, 0), 0.6f));
+    const std::vector<uint8_t> blob = a.serialize();
+
+    VividVoxelEdits b;
+    const bool ok = b.deserialize(blob.data(), blob.size());
+    check(ok && b.edit_count() == a.edit_count(), "edits.roundtrip_count");
+    check(b.required_floor_y() == a.required_floor_y(), "edits.roundtrip_floor");
+    check(b.revision() > 0, "edits.deserialize_bumps");
+
+    // Same carve result through apply_to_grid, sample for sample.
+    Grid ga(12, 12, 1.0f), gb(12, 12, 1.0f);
+    const Vector3 origin(-106, -9, 194);
+    a.apply_to_grid(ga.d.data(), 12, 12, origin, 1.0f);
+    b.apply_to_grid(gb.d.data(), 12, 12, origin, 1.0f);
+    check(ga.d == gb.d, "edits.roundtrip_grid_identical");
+    bool carved = false;
+    for (float v : ga.d) carved = carved || v < 0.0f;
+    check(carved, "edits.negative_coords_land_in_grid");
+
+    // Corrupt input must be rejected and leave the store as it was.
+    std::vector<uint8_t> bad = blob;
+    bad[0] ^= 0xFF;
+    const int before = b.edit_count();
+    check(!b.deserialize(bad.data(), bad.size()) && b.edit_count() == before, "edits.reject_bad_magic");
+    check(!b.deserialize(blob.data(), blob.size() - 3) && b.edit_count() == before, "edits.reject_truncated");
+    check(!b.deserialize(blob.data(), 4), "edits.reject_header_only");
+
+    VividVoxelEdits empty;
+    const std::vector<uint8_t> eb = empty.serialize();
+    VividVoxelEdits c;
+    check(c.deserialize(eb.data(), eb.size()) && c.is_empty(), "edits.roundtrip_empty");
+}
+
+// ---------------------------------------------------------------- meshers
+
+template <typename M>
+bool mesh_indices_valid(const M &p_mesh) {
+    const int vc = p_mesh.vertices.size();
+    const int ic = p_mesh.indices.size();
+    if (ic == 0 || ic % 3 != 0) return false;
+    const int32_t *idx = p_mesh.indices.ptr();
+    for (int i = 0; i < ic; i++)
+        if (idx[i] < 0 || idx[i] >= vc) return false;
+    return true;
+}
+
+void test_surface_nets_plane() {
+    // Production layout: chunk 16, step 1, halo 2 on both sides (see generate_voxel_mesh_data).
+    const int chunk = 16, halo = 2, sx = chunk + 1 + 2 * halo, sy = 17;
+    const float h = 5.3f;
+    Grid g = plane_grid(sx, sy, h);
+    VividSurfaceNetsMesher::MeshData m =
+        VividSurfaceNetsMesher::generate_mesh(g.d.data(), sx, sx - 1, 1, 0.0f, sy, 0.0f, halo, halo);
+
+    check(m.vertices.size() > 0, "sn.plane_not_empty");
+    check(mesh_indices_valid(m), "sn.plane_indices_valid");
+    check(m.normals.size() == m.vertices.size(), "sn.plane_normals_per_vertex");
+
+    float max_dy = 0.0f, max_nerr = 0.0f, min_x = 1e9f, max_x = -1e9f;
+    for (int i = 0; i < m.vertices.size(); i++) {
+        const Vector3 v = m.vertices[i];
+        const Vector3 n = m.normals[i];
+        max_dy = std::max(max_dy, std::abs(v.y - h));
+        max_nerr = std::max(max_nerr, (n - Vector3(0, 1, 0)).length());
+        min_x = std::min(min_x, std::min(v.x, v.z));
+        max_x = std::max(max_x, std::max(v.x, v.z));
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "max |y-h| = %.4f", max_dy);
+    check(max_dy < 0.02f, "sn.plane_vertices_on_surface", buf);
+    std::snprintf(buf, sizeof(buf), "max |n-up| = %.4f", max_nerr);
+    check(max_nerr < 0.02f, "sn.plane_normals_up", buf);
+    std::snprintf(buf, sizeof(buf), "xz range [%.2f, %.2f]", min_x, max_x);
+    // Dual grid: vertices sit at cell centres, and the chunk owns the cell straddling its min
+    // border, so a flat plane spans [-0.5, chunk - 0.5]. The neighbour places its last vertex at
+    // the same world point (its local chunk - 0.5), which is what closes the seam.
+    check(std::abs(min_x + 0.5f) < 0.01f && std::abs(max_x - ((float)chunk - 0.5f)) < 0.01f,
+          "sn.plane_local_space", buf);
+
+    // Winding faces outward: geometric normal of each triangle points up.
+    int bad_wind = 0;
+    for (int i = 0; i + 2 < m.indices.size(); i += 3) {
+        const Vector3 a = m.vertices[m.indices[i]], b = m.vertices[m.indices[i + 1]],
+                      c = m.vertices[m.indices[i + 2]];
+        // Godot front faces are clockwise: (c-a) x (b-a) is the outward normal.
+        if ((c - a).cross(b - a).y <= 0.0f) bad_wind++;
+    }
+    std::snprintf(buf, sizeof(buf), "%d wrong", bad_wind);
+    check(bad_wind == 0, "sn.plane_winding_outward", buf);
+}
+
+void test_surface_nets_bricks_match_full() {
+    // A carved plane, so bricks see a non-trivial surface. Union of 8^3 bricks == whole mesh.
+    const int chunk = 16, halo = 2, sx = chunk + 1 + 2 * halo, sy = 17;
+    Grid g = plane_grid(sx, sy, 8.4f);
+    VividVoxelEdits e;
+    e.carve_sphere(Vector3(8.5f, 8.0f, 8.5f), 4.0f);
+    e.apply_to_grid(g.d.data(), sx, sy, Vector3(-halo, 0, -halo), 1.0f);
+
+    VividSurfaceNetsMesher::MeshData full =
+        VividSurfaceNetsMesher::generate_mesh(g.d.data(), sx, sx - 1, 1, 0.0f, sy, 0.6f, halo, halo);
+    int brick_tris = 0;
+    const int B = 8;
+    for (int bz = 0; bz < sx; bz += B)
+        for (int by = 0; by < sy; by += B)
+            for (int bx = 0; bx < sx; bx += B) {
+                const int lo[3] = {bx, by, bz};
+                const int hi[3] = {bx + B, by + B, bz + B};
+                VividSurfaceNetsMesher::MeshData m = VividSurfaceNetsMesher::generate_brick_mesh(
+                    g.d.data(), sx, sx - 1, 1, 0.0f, sy, 0.6f, halo, halo, lo, hi);
+                brick_tris += m.indices.size() / 3;
+            }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "full %d bricks %d", (int)(full.indices.size() / 3), brick_tris);
+    check(full.indices.size() > 0 && brick_tris == full.indices.size() / 3, "sn.bricks_union_equals_full", buf);
+}
+
+void test_marching_cubes_plane() {
+    const int chunk = 16, res = chunk + 1, sy = 17;
+    const float h = 5.3f;
+    Grid g = plane_grid(res, sy, h);
+    VividMarchingCubesMesher::MeshData m =
+        VividMarchingCubesMesher::generate_mesh(g.d.data(), res, chunk, 1, Vector3(), 1, sy);
+    check(m.vertices.size() > 0, "mc.plane_not_empty");
+    check(mesh_indices_valid(m), "mc.plane_indices_valid");
+    float max_dy = 0.0f;
+    for (int i = 0; i < m.vertices.size(); i++) max_dy = std::max(max_dy, std::abs(m.vertices[i].y - h));
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "max |y-h| = %.4f", max_dy);
+    check(max_dy < 0.02f, "mc.plane_vertices_on_surface", buf);
+
+    Grid empty(res, sy, -1.0f);
+    VividMarchingCubesMesher::MeshData none =
+        VividMarchingCubesMesher::generate_mesh(empty.d.data(), res, chunk, 1, Vector3(), 1, sy);
+    check(none.indices.size() == 0, "mc.all_air_empty");
+}
+
+} // namespace
+
+int VividSelfTest::run() {
+    g_failures = 0;
+    g_checks = 0;
+    test_edits_basic();
+    test_edits_floor_revision();
+    test_edits_serialize();
+    test_surface_nets_plane();
+    test_surface_nets_bricks_match_full();
+    test_marching_cubes_plane();
+    vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
+                         "[TEST] done: %d checks, %d failed", g_checks, g_failures);
+    return g_failures;
+}
+
+void VividSelfTest::_bind_methods() {
+    ClassDB::bind_static_method("VividSelfTest", D_METHOD("run"), &VividSelfTest::run);
+}
+
+} // namespace godot
+
+#endif // VIVID_VERBOSE

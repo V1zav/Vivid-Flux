@@ -70,6 +70,7 @@ private:
 
     // PROFESSIONAL NOTE: Compute edge heights from current height_data_cache
     void compute_edge_heights_from_data();
+    void _build_from_heights(); // edge sync + publish + heightmap mesh; every heightmap source
 
 protected:
     static void _bind_methods();
@@ -105,20 +106,6 @@ public:
         bool valid = false;
     };
     
-    struct ChunkGenerationData {
-        ObjectID chunk_id;
-        PackedVector3Array vertices;
-        PackedVector3Array normals;
-        PackedVector2Array uvs;
-        PackedInt32Array indices;
-        PackedFloat32Array height_data;
-        EdgeHeights edge_heights;
-        int lod_level;
-        bool valid;
-        
-        ChunkGenerationData() : valid(false) {}
-    };
-
     // PROFESSIONAL NOTE: Static utility for edge synchronization — eliminates code duplication
     static void sync_chunk_edges(PackedFloat32Array &data, int full_res,
                                   const Vector2i &coords,
@@ -128,9 +115,6 @@ public:
         ObjectID id;
         Ref<ArrayMesh> mesh;
     };
-    
-    bool load_from_cache();
-    void save_to_cache();
     
     void _on_collision_ready();
 
@@ -145,8 +129,10 @@ public:
     
     void _finalize_chunk_generation(Ref<ArrayMesh> p_mesh);
     
-    void generate_chunk_data();
-    void finalize_chunk_mesh(const ChunkGenerationData &data);
+    // HM-WORKER: main-thread landing point for a heightmap computed by VividVoxelJobs.
+    void apply_generated_heightmap(const PackedFloat32Array &p_heights);
+    // Bumped by every heightmap request; a result carrying an older epoch is stale. Main thread.
+    uint32_t heightmap_epoch = 0;
     
     // PROFESSIONAL NOTE: Build mesh from height_data_cache (works for any LOD)
     void build_mesh_from_cache();

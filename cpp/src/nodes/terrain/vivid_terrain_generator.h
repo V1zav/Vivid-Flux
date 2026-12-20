@@ -15,13 +15,12 @@ class VividTerrainManager;
 class VividBiomeData;
 
 // PROFESSIONAL NOTE: VoxelRenderMode is defined in vivid_terrain_chunk.h
-// (included above via VividTerrainChunk::ChunkGenerationData).
+// (included above).
 
 // ========================================================================
 // VividTerrainGenerator — generation logic, pregeneration spiral, LOD calc.
 //
-// QUEUES OWNERSHIP: generation_queue and background_generation_queue
-// are owned by the facade (VividTerrainManager). This subsystem receives
+// QUEUES OWNERSHIP: generation_queue is owned by the facade (VividTerrainManager). This subsystem receives
 // references to them in process_* methods. The mutexes are also owned by
 // the facade — caller must hold the lock before calling process_*.
 //
@@ -43,9 +42,6 @@ public:
     void process_generation_queue(
         int max_per_frame,
         List<VividTerrainChunk*> &queue);
-    void process_background_queue(
-        int max_per_frame,
-        List<VividTerrainChunk::ChunkGenerationData> &queue);
 
     // === Pregeneration ===
     void pregenerate_world(const Vector3 &player_pos, bool is_editor_mode,
@@ -69,7 +65,6 @@ public:
     bool generation_scheduled = false;
     bool _force_full_regeneration = false;
 
-    static const int MAX_FINALIZE_PER_FRAME = 1;
     static const int CHUNKS_PER_FRAME = 8;
 
     // Chunks whose raw heightmaps are computed in parallel per pregeneration frame.

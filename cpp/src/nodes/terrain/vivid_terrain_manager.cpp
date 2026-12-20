@@ -1,6 +1,7 @@
 #include "vivid_terrain_manager.h"
 #include "vivid_terrain_chunk.h"
 #include "../../core/vivid_log.h"
+#include "../../core/vivid_profiler.h"
 
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
@@ -103,6 +104,13 @@ void VividTerrainManager::_ready() {
     // Without this, process_voxelization_queue() never runs and voxels never appear.
     set_process(true);
 
+#ifdef VIVID_VERBOSE
+    // F1 profiler: per-frame render CPU/GPU time next to the terrain sections in [PERF].
+    if (!is_editor_mode && get_viewport()) {
+        vivid_prof::set_render_viewport(get_viewport()->get_viewport_rid());
+    }
+#endif
+
     if (!save_system->is_inside_tree()) {
         add_child(save_system);
         save_system->set_current_world_seed(static_cast<int64_t>(seed));
@@ -190,11 +198,17 @@ void VividTerrainManager::_process(double delta) {
 
     if (!is_inside_tree()) return;
 
+    VIVID_PROF_FRAME();
+    VIVID_PROF_SCOPE(TERRAIN);
+
     // While the world is pregenerating there is no gameplay frame budget to protect, and the
     // per-frame save cap was the throttle that stretched world generation over hundreds of
     // frames. Burst-drain it until the queue is done.
     const bool pregen_active = !generator.pregen_queue.is_empty();
-    persistence.process_deferred_jobs(seed, pregen_active);
+    {
+        VIVID_PROF_SCOPE(PERSIST);
+        persistence.process_deferred_jobs(seed, pregen_active);
+    }
 
     // PROFESSIONAL NOTE: enable_voxelization controls ONLY the voxel pipeline.
     // Heightmap generation, streaming, mesh creation and collisions must continue
@@ -202,11 +216,13 @@ void VividTerrainManager::_process(double delta) {
 
     // Pregeneration queue
     if (!generator.pregen_queue.is_empty()) {
+        VIVID_PROF_SCOPE(PREGEN);
         generator.process_pregen_queue();
     }
 
     // Generation queue (LOD changes) — pass facade's queue by reference
     {
+        VIVID_PROF_SCOPE(GEN_QUEUE);
         std::lock_guard<std::mutex> lock(generation_queue_mutex);
         generator.process_generation_queue(2, generation_queue);
     }
@@ -218,15 +234,10 @@ void VividTerrainManager::_process(double delta) {
 
         if (current_chunk != last_player_chunk) {
             last_player_chunk = current_chunk;
+            VIVID_PROF_SCOPE(STREAMING);
             update_streaming(current_chunk);
             VIVID_LOG_HOT("[STREAMING] Player entered chunk ", current_chunk, " — triggering update_streaming()");
         }
-    }
-
-    // Background finalize — pass facade's queue by reference
-    {
-        std::lock_guard<std::mutex> lock(background_generation_queue_mutex);
-        generator.process_background_queue(MAX_FINALIZE_PER_FRAME, background_generation_queue);
     }
 
     // Passive LOD-maintenance scan (2026-08-11 rewrite): converge every active chunk to the
@@ -238,6 +249,7 @@ void VividTerrainManager::_process(double delta) {
     static int passive_scan_counter = 0;
     passive_scan_counter++;
     if (enable_voxelization && use_voxel_mode && !is_editor_mode && passive_scan_counter % 15 == 0) {
+        VIVID_PROF_SCOPE(LOD_SCAN);
         Vector3 ppos = get_player_position();
         if (ppos != Vector3()) {
             Vector2i pchunk = world_to_chunk_coords(ppos.x, ppos.z);
@@ -283,10 +295,16 @@ void VividTerrainManager::_process(double delta) {
     jobs.process_frame();
 
     // P0-LIFE: Drain deferred sparse_voxel_chunk frees
-    jobs.process_pending_sparse_free();
+    {
+        VIVID_PROF_SCOPE(SPARSE_FREE);
+        jobs.process_pending_sparse_free();
+    }
 
     // Collision throttling
-    update_collisions();
+    {
+        VIVID_PROF_SCOPE(HM_COLLISION);
+        update_collisions();
+    }
 }
 
 // ========================================================================
@@ -307,11 +325,6 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
     streamer.update_streaming(current_chunk, is_editor_mode, render_distance,
                               hysteresis_chunks, chunk_size, seed,
                               use_voxel_mode ? 1 : 0, collision_radius_chunks);
-}
-
-void VividTerrainManager::process_background_queue() {
-    std::lock_guard<std::mutex> lock(background_generation_queue_mutex);
-    generator.process_background_queue(MAX_FINALIZE_PER_FRAME, background_generation_queue);
 }
 
 void VividTerrainManager::update_collisions() {
@@ -903,6 +916,7 @@ void VividTerrainManager::set_use_voxel_mode(bool p_enabled) {
 void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
                                        const Vector3 &p_extents, const Basis &p_basis) {
     if (chunk_size <= 0) return;
+    VIVID_PROF_SCOPE(BRUSH);
 
     const uint64_t t0 = Time::get_singleton()->get_ticks_usec();
 

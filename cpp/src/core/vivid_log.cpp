@@ -1,12 +1,15 @@
 #include "vivid_log.h"
+#include "vivid_crash.h"
 
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -180,6 +183,8 @@ void write(Level p_level, const godot::String &p_message) {
     }
     if (need_path) {
         std::string path = resolve_path_main_thread();
+        // Debug builds: the fault reporter writes next to the log (logs/fault.txt).
+        vivid_crash::install(fs::u8path(path).parent_path().u8string());
         std::lock_guard<std::mutex> lock(s.mutex);
         s.path_utf8 = std::move(path);
         s.path_resolved = true;
@@ -223,7 +228,18 @@ void write_fmt(Level p_level, const char *p_fmt, ...) {
     write_raw(p_level, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
 }
 
+size_t crash_copy_pending(char *p_dst, size_t p_cap) {
+    Sink &s = sink();
+    std::unique_lock<std::mutex> lock(s.mutex, std::try_to_lock);
+    if (!lock.owns_lock() || p_cap == 0) return 0;
+    // Keep the newest lines if the buffer is larger than the destination.
+    const size_t n = std::min(s.pending.size(), p_cap);
+    std::memcpy(p_dst, s.pending.data() + (s.pending.size() - n), n);
+    return n;
+}
+
 void shutdown() {
+    vivid_crash::uninstall(); // handler code lives in this DLL; never leave it registered
     Sink &s = sink();
     std::thread to_join;
     {

@@ -15,17 +15,27 @@ extends SceneTree
 ##          every 60 frames, carving right before each hop, so carved chunks are evicted with
 ##          meshing workers in flight (must save) and re-streamed on the way back (must restore).
 ##          Pass = clean exit (no signal 11, no hang) and no [E] lines in the log.
+## walk:    F1 baseline route. Moves the player along +X at WALK_SPEED for WALK_SECONDS (crosses
+##          ~10 chunk borders), no carving. Read the [PERF] / [SLOW-STREAM] lines.
+## quitfar: HM-WORKER regression. Jumps far outside the pregenerated area (every visible chunk
+##          needs a worker-computed heightmap) and quits QUIT_DELAY frames later (third
+##          argument, default 2) while those tasks are still running. Pass = clean exit.
+## A second argument "quiet" turns verbose terrain logging off — use it for any timing run,
+## per-chunk log lines cost real main-thread time.
 ## Results go to logs/vividflux.log (grep EDIT-PERSIST / SMOKE). Exit code 0 = ran to the end.
 
 const TEST_SEED := 424242
 const WARMUP_FRAMES := 240
 const SETTLE_FRAMES := 120
+const WALK_SPEED := 12.0
+const WALK_SECONDS := 25.0
 
 var _mode := "carve"
 var _frame := 0
 var _manager: Node = null
 var _player: Node3D = null
 var _brushes_left := 0
+var _walk_time := 0.0
 
 func _initialize() -> void:
 	var args := OS.get_cmdline_user_args()
@@ -44,11 +54,11 @@ func _initialize() -> void:
 		quit(2)
 		return
 	_manager.set("seed", TEST_SEED)
-	_manager.set("verbose_logging", true)
+	_manager.set("verbose_logging", not args.has("quiet"))
 	root.add_child(scene)
 	_player = _find_by_class(scene, "VividPlayer") as Node3D
 
-func _process(_delta: float) -> bool:
+func _process(delta: float) -> bool:
 	_frame += 1
 	if _mode == "carve":
 		if _frame == WARMUP_FRAMES:
@@ -73,9 +83,35 @@ func _process(_delta: float) -> bool:
 				_player.global_position += Vector3(hop, 0.0, hop * 0.5)
 		if t == 600:
 			quit(0)
+	elif _mode == "quitfar":
+		var delay := int(args_get(2, "2"))
+		if _frame == WARMUP_FRAMES and _player:
+			_player.global_position = Vector3(5000.0, 60.0, 5000.0)
+		if _frame == WARMUP_FRAMES + 1 + delay:
+			quit(0)
+	elif _mode == "walk":
+		if _frame >= WARMUP_FRAMES and _player:
+			_walk_time += delta
+			# Ride the surface: set XZ and put the feet on the analytic height, so the run is
+			# the same every time regardless of colliders (this is a streaming route, not a
+			# physics test).
+			var p := _player.global_position + Vector3(WALK_SPEED * delta, 0.0, 0.0)
+			var biome = _manager.call("get_biome_data")
+			if biome:
+				p.y = float(biome.call("get_terrain_info", p.x, p.z)["height"]) + 1.0
+			_player.global_position = p
+			_player.set("velocity", Vector3.ZERO)
+			if _frame % 600 == 0:
+				print("SMOKE walk t=%.1f pos=%s" % [_walk_time, p])
+			if _walk_time >= WALK_SECONDS:
+				quit(0)
 	elif _frame == WARMUP_FRAMES:
 		quit(0)
 	return false
+
+func args_get(i: int, fallback: String) -> String:
+	var a := OS.get_cmdline_user_args()
+	return a[i] if a.size() > i else fallback
 
 func _remove_tree(path: String) -> int:
 	var removed := 0

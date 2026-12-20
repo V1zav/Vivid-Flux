@@ -34,6 +34,7 @@
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
 #include <godot_cpp/templates/list.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
@@ -45,6 +46,7 @@
 namespace godot {
 
 class VividTerrainManager;
+class VividTerrainChunk;
 
 class VividVoxelJobs {
 public:
@@ -144,6 +146,34 @@ public:
     List<LodUpgradeResult> lod_upgrade_result_queue;
     std::mutex lod_upgrade_result_queue_mutex;
     void process_lod_upgrade_results();
+
+    // ===== HEIGHTMAP (chunks outside the pregenerated area) =====
+    // HM-WORKER (2026-12-20). A chunk with no heightmap in memory or on disk gets its raw
+    // heightmap computed on the pool (VividTerrainGenerator::fill_raw_heightmap, the same pure
+    // function the parallel pregen uses). The task gets a POD payload and never touches the
+    // chunk; the main thread applies the result. Replaces VividTerrainChunk::generate_chunk_data,
+    // which ran on a worker with a raw `this` — no claim, not counted in workers_in_flight — and
+    // read/wrote chunk fields while the main thread could evict, recycle or free the chunk
+    // (intermittent signal 11 at quit when the player stood near the pregen edge).
+    //
+    // Not a claim: a chunk without heights cannot be voxelized (dispatch checks the height
+    // size), so it never overlaps a meshing worker. Counted in workers_in_flight like every
+    // other terrain task, so the shutdown barrier covers it.
+    // Stale results (chunk evicted, recycled to other coords, or re-requested) are dropped by
+    // the epoch/coords/state check in process_heightmap_results.
+    struct HeightmapResult {
+        ObjectID chunk_id;
+        uint32_t epoch = 0;
+        Vector2i coords;
+        PackedFloat32Array heights;
+    };
+    List<HeightmapResult> heightmap_result_queue;
+    std::mutex heightmap_result_queue_mutex;
+    // Main thread. Takes the chunk's GENERATING state as already set by the caller.
+    void queue_heightmap(VividTerrainChunk *p_chunk);
+    // Main thread. Applies results until HEIGHTMAP_APPLY_BUDGET_USEC is spent (at least one).
+    void process_heightmap_results();
+    static const uint64_t HEIGHTMAP_APPLY_BUDGET_USEC = 2000;
 
     // SHUTDOWN BARRIER (2026-09-08): true count of meshing tasks that exist but have not
     // finished running. Distinct from VividTerrainChunk::worker_task_count, which is a CLAIM:

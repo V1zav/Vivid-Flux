@@ -2,7 +2,10 @@
 #include "vivid_terrain_manager.h"
 #include "vivid_terrain_chunk.h"
 #include "vivid_sparse_voxel_chunk.h"
+#include "vivid_terrain_generator.h"
+#include "../../data/resources/vivid_biome_data.h"
 #include "../../core/vivid_log.h"
+#include "../../core/vivid_profiler.h"
 
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/time.hpp>
@@ -29,10 +32,11 @@ struct VividWorkerFlightGuard {
 // One call from the facade each frame. Dispatch first so this frame's work is already on the
 // pool, then finalize whatever came back — the order the pipeline has always run in.
 void VividVoxelJobs::process_frame() {
-    process_voxelization_queue();
-    process_lod_upgrade_queue();
-    process_voxelization_results();
-    process_lod_upgrade_results();
+    { VIVID_PROF_SCOPE(VOX_DISPATCH); process_voxelization_queue(); }
+    { VIVID_PROF_SCOPE(LOD_DISPATCH); process_lod_upgrade_queue(); }
+    { VIVID_PROF_SCOPE(VOX_FINALIZE); process_voxelization_results(); }
+    { VIVID_PROF_SCOPE(LOD_FINALIZE); process_lod_upgrade_results(); }
+    { VIVID_PROF_SCOPE(HM_APPLY); process_heightmap_results(); }
 }
 
 void VividVoxelJobs::forget_chunk(const Vector2i &coords) {
@@ -690,6 +694,90 @@ void VividVoxelJobs::process_lod_upgrade_results() {
         }
 
         finalized++;
+    }
+}
+
+// ========================================================================
+// HEIGHTMAP (HM-WORKER) — see the header for why this is not a chunk method any more.
+// ========================================================================
+namespace {
+struct HeightmapTaskData {
+    ObjectID manager_id;
+    ObjectID chunk_id;
+    uint32_t epoch = 0;
+    Vector2i coords;
+    int chunk_size = 0;
+    // Owned reference: keeps the biome alive for the task. The manager holds another, so the
+    // last release never happens on the worker.
+    Ref<VividBiomeData> biome;
+};
+} // namespace
+
+void VividVoxelJobs::queue_heightmap(VividTerrainChunk *p_chunk) {
+    if (!p_chunk || !manager || !manager->biome_data.is_valid()) return;
+
+    HeightmapTaskData *task = memnew(HeightmapTaskData);
+    task->manager_id = manager->get_instance_id();
+    task->chunk_id = p_chunk->get_instance_id();
+    task->epoch = ++p_chunk->heightmap_epoch;
+    task->coords = p_chunk->get_chunk_coords();
+    task->chunk_size = p_chunk->get_chunk_size();
+    task->biome = manager->biome_data;
+
+    // Counted on the main thread at dispatch, released by the worker on every exit.
+    workers_in_flight.fetch_add(1);
+    WorkerThreadPool::get_singleton()->add_native_task(
+        [](void *p_userdata) {
+            HeightmapTaskData *t = static_cast<HeightmapTaskData *>(p_userdata);
+            VividTerrainManager *mgr = Object::cast_to<VividTerrainManager>(ObjectDB::get_instance(t->manager_id));
+            if (!mgr) { memdelete(t); return; } // only after the barrier drained; see _voxelize_chunk_task
+            VividWorkerFlightGuard flight_guard(mgr);
+
+            const int full_res = t->chunk_size + 1;
+            HeightmapResult r;
+            r.chunk_id = t->chunk_id;
+            r.epoch = t->epoch;
+            r.coords = t->coords;
+            r.heights.resize(full_res * full_res);
+            VividTerrainGenerator::fill_raw_heightmap(t->coords, t->chunk_size, t->biome.ptr(),
+                                                      r.heights.ptrw());
+            {
+                std::lock_guard<std::mutex> lock(mgr->jobs.heightmap_result_queue_mutex);
+                mgr->jobs.heightmap_result_queue.push_back(r);
+            }
+            memdelete(t);
+        },
+        task, true);
+}
+
+void VividVoxelJobs::process_heightmap_results() {
+    const uint64_t t0 = vivid_prof::now_usec();
+    bool applied_one = false;
+    while (true) {
+        if (applied_one && vivid_prof::now_usec() - t0 >= HEIGHTMAP_APPLY_BUDGET_USEC) break;
+        HeightmapResult r;
+        {
+            std::lock_guard<std::mutex> lock(heightmap_result_queue_mutex);
+            if (heightmap_result_queue.is_empty()) break;
+            r = heightmap_result_queue.front()->get();
+            heightmap_result_queue.pop_front();
+        }
+
+        VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(ObjectDB::get_instance(r.chunk_id));
+        // Stale if the chunk died, left the tree, was evicted (state reset to PENDING, abort
+        // set), was recycled to other coords, or a newer request superseded this one.
+        if (!chunk || chunk->is_queued_for_deletion() || !chunk->is_inside_tree() ||
+            chunk->abort_generation.load() ||
+            chunk->generation_state.load() != VividTerrainChunk::GENERATING ||
+            chunk->heightmap_epoch != r.epoch || chunk->get_chunk_coords() != r.coords) {
+            continue;
+        }
+
+        // Same serial tail as a pregenerated chunk: edge sync, memory cache, save job. The
+        // chunk then builds exactly as if the heightmap had come from the cache.
+        manager->generator._pregen_store_chunk(r.coords, chunk->get_chunk_size(), r.heights);
+        chunk->apply_generated_heightmap(r.heights);
+        applied_one = true;
     }
 }
 

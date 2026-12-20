@@ -430,7 +430,7 @@ Fix: memoize the resolved position per process frame inside `get_player_position
 
 ---
 
-## 12. Очередь 2026-12-19 (после ревизии кода)
+## 12. Очередь 2026-12-19 (после ревизии кода; F1 — 2026-12-20)
 
 Порядок; по одному пункту, каждый — отдельный проверяемый шаг. Детали и места в коде — `TECH_STATUS.md` §5.
 
@@ -439,8 +439,13 @@ Fix: memoize the resolved position per process frame inside `get_player_position
 2. ✅ **WORKER-ID** (2026-12-19) — sparse-слой создаётся, настраивается (coords/size/heights/mode) и его `ObjectID` фиксируется на главном потоке при отправке; воркер узел чанка не читает. Попутно: sparse-слою теперь проставляется `terrain_manager` (раньше null → защита EXIT_TREE `wait_for_workers` была мёртвой).
 3. ✅ **EDIT-PERSIST** (2026-12-19) — `VividVoxelEdits::serialize/deserialize` (блоб `VFE1`), zstd в `VividTerrainPersistence::save/load_voxel_edits` → существующие `save_voxel_deltas` / `load_voxel_deltas`. Сохранение: EXIT_TREE sparse-слоя, перед сменой seed, в `begin_shutdown`; только при изменившейся ревизии. Загрузка: при создании sparse-слоя. Мёртвая миграция (писала JSON в те же `.delta`) и `voxel_migration.gd` удалены.
    Проверка (headless, `game/tests/edit_persist_smoke.gd`): carve → 4 чанка сохранены, verify → 4 восстановлены, игрок стоит в кратере; teleport ±300 ×10 с ударом перед каждым прыжком → 50 ударов, 60 сохранений, 52 восстановления, 0 `[E]`, чистый выход.
-4. **PERF-HUD** — тайминги кадра по частям; бюджеты `MAX_*_PER_FRAME` → в мс.
-5. **TESTS** — doctest для мешеров и `VividVoxelEdits` (численные модели из ADR_TERRAFORM §1, §5).
+4. ✅ **PERF** (2026-12-20) — `src/core/vivid_profiler.{h,cpp}`: секции главного потока (`VIVID_PROF_SCOPE`), раз в 2 с строка `[PERF]` в лог: кадр avg/p99/max, кадры >6.94/16.7 мс, render cpu/gpu (RenderingServer), каждая секция «ср./худший кадр (вызовы)». `[SLOW-STREAM]` — разбивка `update_streaming` при >5 мс. Маршрут для замеров: `edit_persist_smoke.gd -- walk quiet` (25 с по +X, ~10 границ чанков, рендер). Что нашёл профайлер и исправлено:
+   - `update_streaming` читал файл высот с диска для каждого нового чанка, даже если он в кэше (потом `spawn_chunk` брал кэш) — 81 чанк: 60 → 17 мс;
+   - выгрузка чанка пересохраняла его неизменную карту высот (синхронная запись, до 4 файлов/кадр) — `persist` 3–5 мс → 0;
+   - высоты вне прегена считались на воркере с сырым `this` и нигде не сохранялись → **HM-WORKER**: задача в `VividVoxelJobs` (POD + ObjectID, `workers_in_flight`, эпоха против устаревших результатов), результат → `_pregen_store_chunk` (кэш + сохранение) → общий `_build_from_heights`; применение в бюджете 2 мс/кадр. Удалены `ChunkGenerationData`, `background_generation_queue`, дубль меш-билдера.
+   Бюджеты остальных очередей в мс — не сделано: по замерам узкое место — коллайдеры (TECH_STATUS §5 п.15), их бюджет — вместе с F2.
+5. ✅ **TESTS** (2026-12-20) — внутри движка, без внешних зависимостей: `VividSelfTest` (только debug), `game/tests/unit_tests.gd`, код возврата = число упавших проверок. 32 проверки: CSG/ревизии/сериализация `VividVoxelEdits` (в т.ч. порча блоба, отрицательные координаты), Surface Nets (плоскость: высота, нормали, намотка, локальное пространство, объединение бриков = целый меш), MC.
+   Плюс **DTOR-UAF**: `~VividSparseVoxelChunk` обращался к уже освобождённому дочернему `mesh_instance` (Godot удаляет детей на PREDELETE, до деструктора) — плавающий signal 11. Найден `src/core/vivid_crash.cpp`: debug-сборка с PDB, VEH пишет символизированный стек + несброшенный хвост лога в `game/logs/fault.txt`. Регрессия: `edit_persist_smoke.gd -- quitfar quiet <0..3>` — было ~1/6, стало 0/24.
 6. Далее — план производительности TECH_STATUS §4 (воксели только где нужно → occluder'ы/тени/visibility_range → GPU-срез → брики меша).
 
 ---

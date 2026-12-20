@@ -38,6 +38,9 @@ import sys
 # cross-platform compatibility.
 
 env = SConscript("godot-cpp/SConstruct")
+# Own copy: flags appended below must not leak into the godot-cpp library target (that would
+# rebuild godot-cpp with them).
+env = env.Clone()
 
 # ==============================================================================
 # PROFESSIONAL NOTE: Preprocessor definitions
@@ -52,6 +55,12 @@ env.Append(CPPDEFINES=["VIVID_FLUX_MODULE"])
 # VIVID_VERBOSE is explicitly defined. VIVID_ERR is always active.
 if env.get("target", "template_debug") == "template_debug":
     env.Append(CPPDEFINES=["VIVID_VERBOSE"])
+    # Debug builds always carry a PDB, and the fault reporter (src/core/vivid_crash.cpp) uses
+    # dbghelp to symbolize a crash stack with it -> game/logs/fault.txt.
+    if env["platform"] == "windows" and env.get("is_msvc", False):
+        env.Append(CCFLAGS=["/Zi", "/FS"])
+        env.Append(LINKFLAGS=["/DEBUG:FULL"])
+        env.Append(LIBS=["dbghelp"])
 
 # ==============================================================================
 # PROFESSIONAL NOTE: Include paths
@@ -72,6 +81,7 @@ env.Append(CPPPATH=[
     "#src/nodes/poi",
     "#src/nodes/enemy",
     "#src/nodes/magic",
+    "#src/tests",
 ])
 
 # ==============================================================================
@@ -92,6 +102,7 @@ sources += Glob("src/nodes/spawner/*.cpp")
 sources += Glob("src/nodes/poi/*.cpp")
 sources += Glob("src/nodes/enemy/*.cpp")
 sources += Glob("src/nodes/magic/*.cpp")
+sources += Glob("src/tests/*.cpp")  # in-engine unit tests; compiled empty unless VIVID_VERBOSE
 
 # ==============================================================================
 # PROFESSIONAL NOTE: Output library path

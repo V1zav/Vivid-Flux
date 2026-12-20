@@ -54,7 +54,7 @@ class VividBiomeData;
 //   Worker threads NEVER touch active_chunks, Godot Object API, or caches.
 //   Worker threads produce POD results → command queues → main thread finalizes.
 //   Lock order: edge_cache_mutex → heightmap_cache_mutex → chunk_data_mutex
-//               → generation_queue_mutex → background_generation_queue_mutex
+//               → generation_queue_mutex
 //               → dedup_mutex → voxelization_queue_mutex
 //               → voxelization_result_queue_mutex → lod_upgrade_queue_mutex
 //               → lod_upgrade_result_queue_mutex
@@ -166,14 +166,11 @@ public:
     // ===== GENERATION QUEUES (kept on facade for voxel worker access) =====
     List<VividTerrainChunk*> generation_queue;
     std::mutex generation_queue_mutex;
-    List<VividTerrainChunk::ChunkGenerationData> background_generation_queue;
-    std::mutex background_generation_queue_mutex;
 
     // ===== SUBSYSTEM-FACING ORCHESTRATION =====
     void update_chunks(const Vector3 &player_position);
     void update_streaming(const Vector2i &current_chunk);
     void start_generation();
-    void process_background_queue();
     void update_collisions();
     Vector2i world_to_chunk_coords(float world_x, float world_z) const;
     Vector2i _world_to_grid(const Vector3 &world_pos);
@@ -346,7 +343,6 @@ public:
     void pregenerate_world(const Vector3 &player_pos);
 
     static const int CHUNKS_PER_BATCH = 35;
-    static const int MAX_FINALIZE_PER_FRAME = 4;
 
 private:
     NodePath player_node_path;

@@ -146,30 +146,6 @@ void VividTerrainGenerator::process_generation_queue(
     }
 }
 
-void VividTerrainGenerator::process_background_queue(
-    int max_per_frame,
-    List<VividTerrainChunk::ChunkGenerationData> &queue)
-{
-    int finalized = 0;
-    while (finalized < max_per_frame) {
-        if (queue.is_empty()) break;
-        VividTerrainChunk::ChunkGenerationData data = queue.front()->get();
-        queue.pop_front();
-        VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(ObjectDB::get_instance(data.chunk_id));
-        if (!chunk || chunk->is_queued_for_deletion() || chunk->abort_generation.load() || !chunk->is_inside_tree()) {
-            VIVID_LOG("[TERRAIN] Chunk invalid/aborted, skipping finalize");
-            continue;
-        }
-        if (chunk->generation_state.load() != VividTerrainChunk::DATA_READY) continue;
-        chunk->finalize_chunk_mesh(data);
-        if (data.edge_heights.valid) {
-            std::lock_guard<std::mutex> elock(manager->edge_cache_mutex);
-            manager->edge_height_cache[chunk->get_chunk_coords()] = data.edge_heights;
-        }
-        finalized++;
-    }
-}
-
 // ========================================================================
 // Pregeneration
 // ========================================================================

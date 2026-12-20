@@ -8,6 +8,7 @@
 #include "vivid_voxel_modification.h"
 #include "../../data/resources/vivid_biome_data.h"
 #include "../../core/vivid_log.h"
+#include "../../core/vivid_profiler.h"
 
 #include <godot_cpp/classes/surface_tool.hpp>
 
@@ -36,9 +37,13 @@ VividSparseVoxelChunk::VividSparseVoxelChunk() {
     // Minimal constructor — no SceneTree operations here
 }
 
-VividSparseVoxelChunk::~VividSparseVoxelChunk() {
-    cleanup_voxel_data();
-}
+// DTOR-UAF (2026-12-20): the destructor touches NO node. Godot frees a node's children on
+// NOTIFICATION_PREDELETE, before this destructor body runs, so mesh_instance / collision_body
+// already point at freed memory here. It used to call cleanup_voxel_data(), whose
+// mesh_instance->is_inside_tree() read that memory — an intermittent signal 11 at quit and on
+// chunk frees (logs/fault.txt: ~VividSparseVoxelChunk -> cleanup_voxel_data -> is_inside_tree).
+// Cleanup happens on EXIT_TREE; plain data members free themselves.
+VividSparseVoxelChunk::~VividSparseVoxelChunk() {}
 
 // ========================================================================
 // PROFESSIONAL NOTE: _notification — lifecycle management
@@ -669,6 +674,7 @@ void VividSparseVoxelChunk::_setup_voxel_collision(const PackedVector3Array &p_v
                                                    const PackedInt32Array &p_indices,
                                                    int64_t p_edit_revision) {
     if (p_indices.size() < 3 || !is_inside_tree()) return;
+    VIVID_PROF_SCOPE(COLLIDER);
     const uint32_t mesh_revision = (uint32_t)p_edit_revision;
 
     // Only FULL_VOXEL chunks carry voxel collision; the rest have no collider to update.

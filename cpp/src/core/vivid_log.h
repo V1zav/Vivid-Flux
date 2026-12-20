@@ -58,6 +58,10 @@ void write_fmt(Level p_level, const char *p_fmt, ...)
 #endif
     ;
 
+// Fault reporter only (vivid_crash): copies the not-yet-flushed buffer into p_dst without
+// blocking — returns 0 if the sink mutex is held. Never allocates.
+size_t crash_copy_pending(char *p_dst, size_t p_cap);
+
 // Flushes the pending buffer and stops the writer thread. Called from module uninitialize;
 // later writes are dropped rather than racing a torn-down sink.
 void shutdown();
