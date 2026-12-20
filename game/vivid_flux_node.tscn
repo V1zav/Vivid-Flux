@@ -1,6 +1,6 @@
 [gd_scene format=3 uid="uid://bvhk303var1f1"]
 
-[ext_resource type="VividElementData" path="res://fire_element.tres" id="1_2tn6j"]
+[ext_resource type="VividElementData" uid="uid://blgj34opt0410" path="res://resources/elements/fire_element.tres" id="1_2tn6j"]
 
 [sub_resource type="BoxMesh" id="BoxMesh_o0npy"]
 lightmap_size_hint = Vector2i(14, 21)

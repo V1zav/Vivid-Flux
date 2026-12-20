@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# check.sh — one command before handing work over. Short summary on stdout, full output in
+# game/logs/check/<step>.txt (git-ignored).
+#
+#   bash vividflux/tools/check.sh            # build + gdscript parse + resources + unit tests
+#   bash vividflux/tools/check.sh --smoke    # + terrain smoke: carve/verify/cleanup, quitfar x4
+#   bash vividflux/tools/check.sh --nobuild  # skip scons (DLL already current)
+#
+# Exit code 0 = all green. Stops at the first failing step.
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(dirname "$HERE")"
+GAME="$REPO/game"
+GODOT="${GODOT:-$REPO/../Godot_v4.6.1-stable_mono_win64/Godot_v4.6.1-stable_mono_win64_console.exe}"
+OUT="$GAME/logs/check"
+mkdir -p "$OUT"
+SMOKE=0; BUILD=1
+for a in "$@"; do
+  case "$a" in --smoke) SMOKE=1;; --nobuild) BUILD=0;; esac
+done
+
+fail() { echo "FAIL $1 (see $OUT/$2.txt)"; tail -n 15 "$OUT/$2.txt"; exit 1; }
+godot() { timeout "${T:-120}" "$GODOT" --headless --path "$GAME" "$@"; }
+
+# 1. build (debug: VIVID_VERBOSE, PDB, VividSelfTest). Note: the editor holds the DLL.
+if [ $BUILD = 1 ]; then
+  (cd "$REPO/cpp" && scons platform=windows target=template_debug -j8) > "$OUT/build.txt" 2>&1 || fail build build
+  grep -qE "error C|error LNK|fatal error" "$OUT/build.txt" && fail build build
+  echo "ok   build ($(grep -c 'warning C' "$OUT/build.txt") warnings)"
+fi
+
+# 2. GDScript parse (every .gd, parse only)
+: > "$OUT/gdscript.txt"; n=0; bad=0
+while IFS= read -r f; do
+  r="res://${f#$GAME/}"; n=$((n+1))
+  if ! godot --check-only -s "$r" >> "$OUT/gdscript.txt" 2>&1; then bad=$((bad+1)); echo "  ^ $r" >> "$OUT/gdscript.txt"; fi
+done < <(find "$GAME" -name "*.gd" -not -path "*/.godot/*" -not -path "*/addons/*")
+grep -qE "SCRIPT ERROR|Parse Error|^ERROR:" "$OUT/gdscript.txt" && bad=$((bad+1))
+[ $bad = 0 ] || fail gdscript gdscript
+echo "ok   gdscript ($n files)"
+
+# 3. every scene/resource loads and instantiates (UIDs, ext_resources, scripts)
+godot -s res://tests/resource_check.gd > "$OUT/resources.txt" 2>&1 || fail resources resources
+# A missing ext_resource does not fail the load — Godot only prints ERROR. Treat any as failure.
+grep -q "^ERROR:" "$OUT/resources.txt" && fail "resources (ERROR lines)" resources
+echo "ok   $(grep -o 'RESCHECK done.*' "$OUT/resources.txt")"
+
+# 4. unit tests (C++ VividSelfTest; results also in logs/vividflux.log [TEST])
+godot -s res://tests/unit_tests.gd > "$OUT/unit.txt" 2>&1 || { grep "\[TEST\] FAIL" "$GAME/logs/vividflux.log" >> "$OUT/unit.txt"; fail unit unit; }
+echo "ok   $(grep -o 'TEST\] done.*' "$GAME/logs/vividflux.log")"
+
+# 5. terrain smoke (optional, ~2 min)
+if [ $SMOKE = 1 ]; then
+  S="-s res://tests/edit_persist_smoke.gd --"
+  : > "$OUT/smoke.txt"
+  for m in cleanup carve verify; do
+    godot $S $m >> "$OUT/smoke.txt" 2>&1 || fail "smoke $m" smoke
+    grep -q "\[E\]" "$GAME/logs/vividflux.log" && { grep "\[E\]" "$GAME/logs/vividflux.log" >> "$OUT/smoke.txt"; fail "smoke $m [E]" smoke; }
+  done
+  restored=$(grep -c "EDIT-PERSIST\] restored" "$GAME/logs/vividflux.log")
+  [ "$restored" -ge 1 ] || fail "smoke verify: nothing restored" smoke
+  for d in 0 1 2 3; do godot $S quitfar quiet $d >> "$OUT/smoke.txt" 2>&1 || fail "smoke quitfar $d (crash? logs/fault.txt)" smoke; done
+  godot $S cleanup >> "$OUT/smoke.txt" 2>&1
+  echo "ok   smoke (carve/verify restored=$restored, quitfar x4)"
+fi
+echo "ALL GREEN"

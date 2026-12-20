@@ -82,6 +82,13 @@
 | 15 | Коллайдеры не в бюджете кадра | `_setup_voxel_collision` через `call_deferred` | несколько сборок в одном кадре складываются: `collider` до 5–7 мс/кадр на маршруте. Решать вместе с п.12 (F2: очередь + `PhysicsServer3D`, бюджет в мс) |
 | 16 | LOD-смена высотного меша — мёртвая | `generation_queue` → `generate_chunk_optimized` | метод выходит сразу при `MESH_BUILT`, т.е. смена LOD у готового чанка ничего не перестраивает; очередь держит сырые `VividTerrainChunk*`. Решить: удалить или сделать настоящий rebuild |
 | 11 | `water_level` не используется | `VividBiomeData` | мёртвая ручка инспектора |
+| 17 | Godot-слой: поиск игрока обходом дерева | `VividEnemy::_ensure_player`, `VividPlayer` (менеджер), `magic_beam_vfx.gd` | `find_children("*", "VividPlayer")` по всей сцене — каждый кадр, пока игрок не найден (×число врагов). Заменить группой (`add_to_group("player")` + `get_first_node_in_group`) или ссылкой, выданной спавнером. Плюс жёсткий путь `../../VividTerrainManager` в игроке |
+| 18 | Debug-HUD перестраивается каждый физический кадр | `VividPlayer::_update_debug_hud` | конкатенация строк + `get_terrain_info` (шум) + `Label::set_text` (перешейпинг текста) на каждом тике. Троттлинг ~10 Гц |
+| 19 | Ввод — сырые keycode, InputMap пуст | `VividPlayer::_input` (17 `KEY_*`) | в `project.godot` только `ui_*`. Ребайнд, геймпад и BDO-комбо требуют действий InputMap; нужно до системы комбо |
+| 20 | Конфиг мира встроен в сцену | `node_3d.tscn` → `sub_resource VividBiomeData` + 5 `FastNoiseLite` | 3 файла `.tres` биомов (`data/MainBiome`, `new_vivid_biome_data`, `resources/biomes/test_biome`) лежат рядом, главной сценой не используются. Вынести рабочий биом в один `.tres`, лишние — в архив |
+| 21 | Легаси-сцены и классы | `vivid_flux_node.tscn` ×2, `VividTerrain`, `VividFluxNode`, `VividSpawner` | старый монолитный террейн/демо-сцены; корневая копия ссылалась на несуществующий `res://fire_element.tres` (починено 2026-12-20, нашёл `tests/resource_check.gd`). Решить: удалить или пометить как демо |
+| 22 | Пулинга эффектов нет | `VividPlayer::cast_wall` → `memnew(VividMagicWall)` + `queue_free` по таймеру в `_process` | при частых кастах — аллокации нод/мешей. Пул + Timer/Tween вместо `_process` — вместе с F4 (VFX-пул) |
+| 23 | Секция `[dotnet]` при отсутствии C# | `project.godot` | mono-сборка Godot без единого `.cs`; не ошибка, но тянет .NET. Можно перейти на обычную сборку |
 
 ## 6. Технические non-goals
 
