@@ -8,6 +8,7 @@
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/material.hpp>
+#include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector3i.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
@@ -26,8 +27,6 @@ namespace godot {
     class VividTerrainManager;
     struct VividVoxelModification;
     // Only ever held as pointers here; the definitions are included in the .cpp.
-    class StaticBody3D;
-    class CollisionShape3D;
 }
 
 namespace godot {
@@ -80,8 +79,17 @@ private:
     // kept the stutter alive after the collision was already split into bricks: splitting the
     // BVH into N small trees does not help if all N are still rebuilt on every edit. Keeping
     // the nodes lets a deformation touch only the shapes whose brick actually changed.
-    StaticBody3D *collision_body = nullptr;
-    std::unordered_map<int64_t, CollisionShape3D *> brick_shapes;
+    //
+    // COL-SERVER (2026-12-20): one PhysicsServer3D static body per chunk and one concave shape
+    // per brick, held as RIDs — no StaticBody3D / CollisionShape3D nodes. The nodes cost ~90%
+    // of a rebuild (creation + tree insertion; set_faces itself was 0.2 of 3.3 ms) and, with
+    // Debug -> Visible Collision Shapes on, Godot built a debug mesh per shape node (x6).
+    // Debug visualisation of these colliders is therefore not drawn by the editor.
+    // Body shape indices are dense: shape_keys[i] is the brick of body shape i; removal swaps
+    // the last shape into the hole.
+    RID collision_body;
+    std::unordered_map<int64_t, RID> brick_shapes;
+    std::vector<int64_t> shape_keys;
     // Bricks a brush has written that the collider does not reflect yet, each mapped to the
     // edit revision that last dirtied it. Main-thread only: brushes are applied from gameplay
     // and consumed in _setup_voxel_collision, both on the main thread, so this needs no lock
@@ -295,16 +303,25 @@ public:
     // ===== MATERIAL =====
     void set_material_override(const Ref<Material> p_material);
     
-    // ===== COLLISION (deferred, main-thread only) =====
-    // PROFESSIONAL NOTE (pre-alpha-0.15): These are called via call_deferred
-    // from finalize_voxel_mesh() which may run on a background thread.
-    // get_children() and add_child() are NOT thread-safe — must be main thread.
-    // Takes the mesh's CPU arrays, not the ArrayMesh: ArrayMesh::get_faces() reads the surface
-    // back through the RenderingServer, which in a rendered (non-headless) run cost ~4x the
-    // whole bucketing + BVH build (measured 2026-12-19: 25 ms vs 5 ms for the same 2.6k faces).
-    // p_edit_revision is int64 only because it crosses call_deferred as a Variant.
-    void _setup_voxel_collision(const PackedVector3Array &p_vertices, const PackedInt32Array &p_indices,
-                                int64_t p_edit_revision);
+    // ===== COLLISION (main thread only) =====
+    // Driven by VividCollisionManager::process_voxel_colliders (COL-QUEUE): plan -> shapes
+    // built over several frames by the manager -> commit. See the .cpp section header.
+    struct ColliderPlan {
+        uint32_t revision = 0;
+        bool full = false;
+        int face_count = 0;
+        uint64_t build_usec = 0;   // shape build time, accumulated by the manager across frames
+        std::vector<std::pair<int64_t, std::vector<Vector3>>> bricks; // to (re)build
+        std::vector<int64_t> removals;                                // to drop
+        std::vector<RID> built;   // prebuilt shapes, parallel to `bricks`; owned until commit
+    };
+    // false = nothing to do (unchanged / not FULL_VOXEL / not in tree).
+    bool plan_collider(const PackedVector3Array &p_vertices, const PackedInt32Array &p_indices,
+                       uint32_t p_edit_revision, ColliderPlan &r_plan);
+    // Swaps the prebuilt shapes in. false = plan void (caller frees plan.built).
+    bool commit_collider(ColliderPlan &p_plan);
+    bool has_dirty_bricks() const { return !dirty_bricks.empty(); }
+    bool has_collider() const { return collision_body.is_valid(); }
 private:
     // Converts a brush's world-voxel AABB into brick keys and records them as dirty at the
     // store's current revision.
@@ -313,6 +330,10 @@ private:
     void _retire_dirty_bricks(uint32_t p_revision);
     // Brick size in world units, derived from chunk_size — no magic number at the call sites.
     float _brick_world_size() const;
+    // COL-SERVER helpers.
+    void _ensure_collision_body();
+    void _remove_brick_shape(int64_t p_key);
+    void _free_collision();
 public:
     void _cleanup_voxel_collision();
     

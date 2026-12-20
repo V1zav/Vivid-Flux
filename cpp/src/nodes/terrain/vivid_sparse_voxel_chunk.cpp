@@ -13,9 +13,8 @@
 #include <godot_cpp/classes/surface_tool.hpp>
 
 #include <godot_cpp/classes/array_mesh.hpp>
-#include <godot_cpp/classes/collision_shape3d.hpp>
-#include <godot_cpp/classes/concave_polygon_shape3d.hpp>
-#include <godot_cpp/classes/static_body3d.hpp>
+#include <godot_cpp/classes/physics_server3d.hpp>
+#include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/classes/mesh.hpp>
@@ -103,8 +102,7 @@ void VividSparseVoxelChunk::cleanup_voxel_data() {
     // Chunks come from a pool, so a recycled node must not carry the previous life's collider
     // handles. The nodes themselves are owned by the scene tree; only the cached pointers are
     // dropped here.
-    collision_body = nullptr;
-    brick_shapes.clear();
+    _free_collision();
     dirty_bricks.clear();
 
     height_data_cache.clear();
@@ -598,7 +596,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
 // PROFESSIONAL NOTE (pre-alpha-0.15 FIX): finalize_voxel_mesh
 // Creates ArrayMesh, applies material. NO SceneTree queries here — this
 // may be called from a background thread via _voxelize_chunk_task.
-// Collision is handled separately via deferred _setup_voxel_collision().
+// Collision is queued in VividCollisionManager (COL-QUEUE), see queue_voxel_collider.
 // ========================================================================
 
 void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertices,
@@ -644,211 +642,143 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
         pc->call_deferred("set_hide_heightmap_mesh", voxel_has_surface);
     }
 
-    // PROFESSIONAL NOTE: Collision deferred to main thread — get_children()
-    // is NOT safe to call from background threads.
-    // _setup_voxel_collision checks voxel_render_mode (FULL_VOXEL only)
-    // to decide whether to create collision. Independent of heightmap collision flag.
-    if (vertices.size() > 0) {
-        if (voxel_render_mode == (int)FULL_VOXEL) {
-            call_deferred("_setup_voxel_collision", vertices, indices, (int64_t)p_edit_revision);
-        } else {
-            // DEPTH_AWARE / HEIGHTMAP_ONLY: no voxel collision needed
-            call_deferred("_cleanup_voxel_collision");
-        }
+    // COL-QUEUE: FULL_VOXEL meshes queue their collider in the collision manager, which builds
+    // it within the frame budget (latest mesh per chunk wins). Other modes carry no voxel
+    // collider: cancel anything pending and drop the current one.
+    if (voxel_render_mode == (int)FULL_VOXEL && terrain_manager) {
+        terrain_manager->collision_mgr.queue_voxel_collider(this, vertices, indices, p_edit_revision);
     } else {
+        if (terrain_manager) terrain_manager->collision_mgr.cancel_voxel_collider(this);
         call_deferred("_cleanup_voxel_collision");
     }
 }
 
 // ========================================================================
-// PROFESSIONAL NOTE (pre-alpha-0.15): _setup_voxel_collision
-// Runs on MAIN THREAD ONLY (via call_deferred from finalize_voxel_mesh).
-// Creates ConcavePolygonShape3D from mesh faces for LOD 0.
+// FULL_VOXEL COLLIDER — plan / commit (COL-QUEUE + COL-SERVER, 2026-12-20)
+//
+// VividCollisionManager drives this in three steps so the expensive part can be spread over
+// frames:
+//   1. plan_collider    — bucket the mesh triangles into bricks and decide which bricks to
+//                         (re)build and which to drop. Microseconds.
+//   2. (manager)        — build one shape per planned brick and let Jolt build its mesh tree
+//                         on a throwaway body, a few per frame within the budget. This is
+//                         ~1.2 us/triangle — the whole cost of a collider (measured 2026-12-20:
+//                         shape_set_data 0.2 ms, the tree build at space insertion 3-9 ms).
+//   3. commit_collider  — swap the prebuilt shapes into this chunk's body. Jolt only rebuilds
+//                         the compound (~0.05 ms). Until then the old collider stays live.
+//
+// FULL plan: no body yet, or a streaming remesh (LOD / render mode) where nothing is known to
+// be unchanged — every brick rebuilt, bricks no longer present dropped.
+// INCREMENTAL plan: a deformation — only dirty bricks; a dirty brick the brush emptied is
+// dropped (the hole is real). Dirty bricks dirtied AFTER this mesh was snapshotted are rebuilt
+// too (harmless: their geometry here is merely unchanged) and survive _retire_dirty_bricks for
+// the mesh that does contain the cut.
+// Takes CPU arrays, never ArrayMesh::get_faces() (RenderingServer read-back, ~4x slower).
 // ========================================================================
 
-// PROFESSIONAL NOTE: _setup_voxel_collision is independent of generate_heightmap_collisions.
-// Voxel collision is created for FULL_VOXEL chunks (closest to player) regardless of the
-// heightmap collision flag. The generate_heightmap_collisions flag only controls heightmap
-// collisions (StaticBody3D on VividTerrainChunk), NOT voxel collisions.
-void VividSparseVoxelChunk::_setup_voxel_collision(const PackedVector3Array &p_vertices,
-                                                   const PackedInt32Array &p_indices,
-                                                   int64_t p_edit_revision) {
-    if (p_indices.size() < 3 || !is_inside_tree()) return;
-    VIVID_PROF_SCOPE(COLLIDER);
-    const uint32_t mesh_revision = (uint32_t)p_edit_revision;
+bool VividSparseVoxelChunk::plan_collider(const PackedVector3Array &p_vertices,
+                                          const PackedInt32Array &p_indices,
+                                          uint32_t p_edit_revision, ColliderPlan &r_plan) {
+    r_plan = ColliderPlan();
+    r_plan.revision = p_edit_revision;
+    if (p_indices.size() < 3 || !is_inside_tree() || voxel_render_mode != (int)FULL_VOXEL) return false;
 
-    // Only FULL_VOXEL chunks carry voxel collision; the rest have no collider to update.
-    if (voxel_render_mode != (int)FULL_VOXEL) {
-        return;
-    }
-
-    // ===== BRICKED, INCREMENTAL COLLISION =====
-    //
-    // Splitting the chunk collider into per-brick shapes was only half the fix. The stutter
-    // survived because every remesh still threw the whole StaticBody3D away and rebuilt all N
-    // brick BVHs — N small trees instead of one big one is the same total work. What removes
-    // the stall is keeping the body and its shapes ALIVE across remeshes and calling set_faces
-    // only on the bricks a brush actually wrote.
-    //
-    // Two paths:
-    //   FULL      — no body yet, or a streaming remesh (LOD / render-mode change) where the
-    //               entire mesh is different and nothing is known to be untouched.
-    //   INCREMENTAL — a deformation: dirty_bricks names the handful of bricks that changed, so
-    //               every other shape is still exactly correct and is left alone.
-    //
-    // Underground and air bricks are free either way: solid rock and open air have no sign
-    // change, Surface Nets emits no cells, so those buckets never exist.
     // Nothing changed since the collider was built: same revision, no dirty bricks. Results
     // are applied in dispatch order (one claim per chunk), so the revision never goes backwards.
-    if (collision_body != nullptr && dirty_bricks.empty() && mesh_revision == collider_edit_revision) {
-        VIVID_LOG_HOT("[BRICK-COL] chunk ", chunk_coords, " SKIP (unchanged, rev ",
-                      (int64_t)mesh_revision, ")");
-        return;
+    if (collision_body.is_valid() && dirty_bricks.empty() && p_edit_revision == collider_edit_revision) {
+        VIVID_LOG_HOT("[BRICK-COL] chunk ", chunk_coords, " SKIP (unchanged, rev ", (int64_t)p_edit_revision, ")");
+        return false;
     }
 
-    const uint64_t bvh_t0 = Time::get_singleton()->get_ticks_usec();
+    const float brick_world = _brick_world_size();
+    if (brick_world <= 0.0f) return false;
+
     const Vector3 *verts = p_vertices.ptr();
     const int32_t *idx = p_indices.ptr();
     const int vert_count = p_vertices.size();
     const int face_count = p_indices.size() / 3;
+    r_plan.face_count = face_count;
 
-    const float brick_world = _brick_world_size();
-    if (brick_world <= 0.0f) return;
-
-    // Bucketing is pure arithmetic over the triangle soup and costs microseconds; the expensive
-    // part is set_faces (the BVH build). So bucket everything, then build only what changed.
-    // Mesh X/Z are chunk-local, mesh Y is already world Y — the same frame _mark_dirty_bricks
-    // converts into.
+    // Centroid decides the owner: every triangle lands in exactly one brick, so the union of
+    // the buckets is the original soup. Mesh X/Z are chunk-local, Y is world — the same frame
+    // _mark_dirty_bricks converts into.
     std::unordered_map<int64_t, std::vector<Vector3>> buckets;
-    {
-        for (int t = 0; t < face_count; t++) {
-            const int32_t i0 = idx[t * 3 + 0], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
-            if ((uint32_t)i0 >= (uint32_t)vert_count || (uint32_t)i1 >= (uint32_t)vert_count ||
-                (uint32_t)i2 >= (uint32_t)vert_count) {
-                continue; // malformed index; never expected from our meshers
-            }
-            const Vector3 &a = verts[i0];
-            const Vector3 &b = verts[i1];
-            const Vector3 &c = verts[i2];
-            // Centroid decides the owner: every triangle lands in exactly one brick, so the
-            // union of the buckets is the original soup — none duplicated, none dropped.
-            const Vector3 mid = (a + b + c) / 3.0f;
-            const int64_t key = brick_key((int64_t)std::floor(mid.x / brick_world),
-                                          (int64_t)std::floor(mid.y / brick_world),
-                                          (int64_t)std::floor(mid.z / brick_world));
-            std::vector<Vector3> &dst = buckets[key];
-            dst.push_back(a); dst.push_back(b); dst.push_back(c);
+    for (int t = 0; t < face_count; t++) {
+        const int32_t i0 = idx[t * 3 + 0], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
+        if ((uint32_t)i0 >= (uint32_t)vert_count || (uint32_t)i1 >= (uint32_t)vert_count ||
+            (uint32_t)i2 >= (uint32_t)vert_count) {
+            continue; // malformed index; never expected from our meshers
         }
+        const Vector3 &a = verts[i0], &b = verts[i1], &c = verts[i2];
+        const Vector3 mid = (a + b + c) / 3.0f;
+        std::vector<Vector3> &dst = buckets[brick_key((int64_t)std::floor(mid.x / brick_world),
+                                                      (int64_t)std::floor(mid.y / brick_world),
+                                                      (int64_t)std::floor(mid.z / brick_world))];
+        dst.push_back(a); dst.push_back(b); dst.push_back(c);
     }
 
-    // set_faces time is accumulated separately so the log tells BVH cost from our own overhead.
-    uint64_t set_faces_usec = 0;
-    auto make_shape = [&set_faces_usec](const std::vector<Vector3> &tris) {
-        PackedVector3Array pf;
-        pf.resize((int)tris.size());
-        std::memcpy(pf.ptrw(), tris.data(), sizeof(Vector3) * tris.size());
-        Ref<ConcavePolygonShape3D> shape;
-        shape.instantiate();
-        const uint64_t t0 = Time::get_singleton()->get_ticks_usec();
-        shape->set_faces(pf); // <- the BVH build
-        set_faces_usec += Time::get_singleton()->get_ticks_usec() - t0;
-        return shape;
-    };
-
-    const bool incremental = (collision_body != nullptr) && !dirty_bricks.empty();
-    int rebuilt = 0;
-
-    if (incremental) {
-        // COLLISION GAP FIX, per brick: CollisionShape3D::set_shape swaps the shape on a body
-        // that never leaves the tree, so there is no frame in which this chunk has no collider.
-        // This is a strictly stronger guarantee than the old build-new-then-free-old dance,
-        // which briefly had two bodies and relied on ordering.
-        // Every dirty brick is rebuilt, including ones dirtied AFTER this mesh was snapshotted:
-        // their geometry here is merely unchanged, so rebuilding is harmless, and their entries
-        // survive _retire_dirty_bricks for the mesh that does contain the cut.
-        for (const auto &dirty : dirty_bricks) {
-            const int64_t key = dirty.first;
-            auto bucket = buckets.find(key);
-            auto existing = brick_shapes.find(key);
-
-            if (bucket == buckets.end() || bucket->second.empty()) {
-                // The brush emptied this brick — drop its collider so the hole is real.
-                if (existing != brick_shapes.end()) {
-                    if (CollisionShape3D *cs = existing->second) {
-                        collision_body->remove_child(cs);
-                        cs->queue_free();
-                    }
-                    brick_shapes.erase(existing);
-                }
-                continue;
-            }
-
-            Ref<ConcavePolygonShape3D> shape = make_shape(bucket->second);
-            rebuilt++;
-
-            if (existing != brick_shapes.end() && existing->second) {
-                existing->second->set_shape(shape);
-            } else {
-                CollisionShape3D *cs = memnew(CollisionShape3D);
-                cs->set_shape(shape);
-                collision_body->add_child(cs);
-                brick_shapes[key] = cs;
-            }
+    r_plan.full = !collision_body.is_valid() || dirty_bricks.empty();
+    if (r_plan.full) {
+        for (const auto &kv : brick_shapes) {
+            if (buckets.find(kv.first) == buckets.end()) r_plan.removals.push_back(kv.first);
         }
-        _retire_dirty_bricks(mesh_revision);
-        collider_edit_revision = mesh_revision;
+        for (auto &kv : buckets) {
+            if (!kv.second.empty()) r_plan.bricks.emplace_back(kv.first, std::move(kv.second));
+        }
     } else {
-        // FULL rebuild. Build the populated body first, attach it, and only then retire the old
-        // one — the chunk is never without a collider at any point in the frame.
-        TypedArray<Node> old_bodies;
-        {
-            TypedArray<Node> children = get_children();
-            for (int i = 0; i < children.size(); i++) {
-                if (Object::cast_to<StaticBody3D>(children[i])) old_bodies.push_back(children[i]);
+        for (const auto &dirty : dirty_bricks) {
+            auto bucket = buckets.find(dirty.first);
+            if (bucket == buckets.end() || bucket->second.empty()) {
+                r_plan.removals.push_back(dirty.first);
+            } else {
+                r_plan.bricks.emplace_back(dirty.first, std::move(bucket->second));
             }
         }
-
-        StaticBody3D *body = memnew(StaticBody3D);
-        body->set_collision_layer(2);
-        body->set_collision_mask(1);
-
-        std::unordered_map<int64_t, CollisionShape3D *> fresh;
-        for (const auto &kv : buckets) {
-            if (kv.second.empty()) continue;
-            CollisionShape3D *cs = memnew(CollisionShape3D);
-            cs->set_shape(make_shape(kv.second));
-            body->add_child(cs);
-            fresh[kv.first] = cs;
-            rebuilt++;
-        }
-
-        add_child(body);
-
-        for (int i = 0; i < old_bodies.size(); i++) {
-            if (StaticBody3D *old_body = Object::cast_to<StaticBody3D>(old_bodies[i])) {
-                remove_child(old_body);
-                old_body->queue_free();
-            }
-        }
-
-        collision_body = body;
-        brick_shapes.swap(fresh);
-        _retire_dirty_bricks(mesh_revision);
-        collider_edit_revision = mesh_revision;
     }
+    return true;
+}
 
-    const uint64_t bvh_usec = Time::get_singleton()->get_ticks_usec() - bvh_t0;
+bool VividSparseVoxelChunk::commit_collider(ColliderPlan &p_plan) {
+    if (!is_inside_tree() || voxel_render_mode != (int)FULL_VOXEL) return false;
+    // An incremental plan only patches an existing body; if that body is gone the plan is void.
+    if (!p_plan.full && !collision_body.is_valid()) return false;
+    if (p_plan.built.size() != p_plan.bricks.size()) return false;
+
+    PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+    _ensure_collision_body();
+    for (int64_t key : p_plan.removals) _remove_brick_shape(key);
+    for (size_t i = 0; i < p_plan.bricks.size(); i++) {
+        const int64_t key = p_plan.bricks[i].first;
+        const RID shape = p_plan.built[i];
+        auto it = brick_shapes.find(key);
+        if (it != brick_shapes.end()) {
+            for (size_t s = 0; s < shape_keys.size(); s++) {
+                if (shape_keys[s] == key) { ps->body_set_shape(collision_body, (int)s, shape); break; }
+            }
+            ps->free_rid(it->second);
+            it->second = shape;
+        } else {
+            ps->body_add_shape(collision_body, shape);
+            brick_shapes[key] = shape;
+            shape_keys.push_back(key);
+        }
+    }
+    p_plan.built.clear(); // ownership moved to this chunk
     if (terrain_manager) {
-        terrain_manager->report_collision_rebuild(chunk_coords, bvh_usec, face_count);
+        terrain_manager->report_collision_rebuild(chunk_coords, p_plan.build_usec, p_plan.face_count);
     }
-    VIVID_LOG_HOT("[BRICK-COL] chunk ", chunk_coords, incremental ? " INCREMENTAL " : " FULL ",
-                  rebuilt, "/", (int)buckets.size(), " brick BVH(s), ", face_count, " faces, ",
-                  (double)bvh_usec / 1000.0, " ms (set_faces ", (double)set_faces_usec / 1000.0, " ms)");
+
+    _retire_dirty_bricks(p_plan.revision);
+    collider_edit_revision = p_plan.revision;
+    VIVID_LOG_HOT("[BRICK-COL] chunk ", chunk_coords, p_plan.full ? " FULL " : " INCREMENTAL ",
+                  (int)p_plan.bricks.size(), " brick(s), -", (int)p_plan.removals.size(), ", ",
+                  p_plan.face_count, " faces");
 
     // P0-round2: heightmap collision may now be retired for this chunk.
     if (VividTerrainChunk *parent_chunk = Object::cast_to<VividTerrainChunk>(get_parent())) {
         parent_chunk->set_voxel_collision_active(true);
     }
+    return true;
 }
 
 // ========================================================================
@@ -860,28 +790,66 @@ void VividSparseVoxelChunk::_setup_voxel_collision(const PackedVector3Array &p_v
 void VividSparseVoxelChunk::_cleanup_voxel_collision() {
     if (!is_inside_tree()) return;
 
-    // Drop the cached handles BEFORE freeing the nodes they point at. The incremental path
-    // dereferences collision_body and brick_shapes directly; leaving them set here would hand
-    // the next remesh a pointer to a queue_freed node.
-    collision_body = nullptr;
-    brick_shapes.clear();
+    _free_collision();
     dirty_bricks.clear();
 
-    TypedArray<Node> children = get_children();
-    for (int i = 0; i < children.size(); i++) {
-        StaticBody3D *old_body = Object::cast_to<StaticBody3D>(children[i]);
-        if (old_body) {
-            remove_child(old_body);
-            old_body->queue_free();
-        }
-    }
-    
     // P0-round2: Notify parent chunk that voxel collision is no longer active.
     // (Heightmap MESH visibility is handled centrally in finalize_voxel_mesh().)
     VividTerrainChunk *parent_chunk = Object::cast_to<VividTerrainChunk>(get_parent());
     if (parent_chunk) {
         parent_chunk->set_voxel_collision_active(false);
     }
+}
+
+// ===== COL-SERVER helpers (main thread) =====
+
+void VividSparseVoxelChunk::_ensure_collision_body() {
+    if (collision_body.is_valid()) return;
+    PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+    collision_body = ps->body_create();
+    ps->body_set_mode(collision_body, PhysicsServer3D::BODY_MODE_STATIC);
+    ps->body_set_collision_layer(collision_body, 2); // terrain
+    ps->body_set_collision_mask(collision_body, 1);
+    // Ray hits report this node as "collider" (the old StaticBody3D child was a node too).
+    ps->body_attach_object_instance_id(collision_body, get_instance_id());
+    // Mesh X/Z are chunk-local and Y is world: the body sits exactly where this node is.
+    ps->body_set_state(collision_body, PhysicsServer3D::BODY_STATE_TRANSFORM, get_global_transform());
+    if (Ref<World3D> world = get_world_3d(); world.is_valid()) {
+        ps->body_set_space(collision_body, world->get_space());
+    }
+}
+
+void VividSparseVoxelChunk::_remove_brick_shape(int64_t p_key) {
+    auto it = brick_shapes.find(p_key);
+    if (it == brick_shapes.end()) return;
+    PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+    const int last = (int)shape_keys.size() - 1;
+    int idx = -1;
+    for (int i = 0; i <= last; i++) {
+        if (shape_keys[i] == p_key) { idx = i; break; }
+    }
+    if (idx >= 0) {
+        // Dense indices: move the last shape into the hole, then drop the last slot.
+        if (idx != last) {
+            ps->body_set_shape(collision_body, idx, brick_shapes[shape_keys[last]]);
+            shape_keys[idx] = shape_keys[last];
+        }
+        ps->body_remove_shape(collision_body, last);
+        shape_keys.pop_back();
+    }
+    ps->free_rid(it->second);
+    brick_shapes.erase(it);
+}
+
+void VividSparseVoxelChunk::_free_collision() {
+    PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+    if (ps) {
+        if (collision_body.is_valid()) ps->free_rid(collision_body); // detaches its shapes
+        for (const auto &kv : brick_shapes) ps->free_rid(kv.second);
+    }
+    collision_body = RID();
+    brick_shapes.clear();
+    shape_keys.clear();
 }
 
 // ===== UTILITY =====
@@ -927,6 +895,5 @@ void VividSparseVoxelChunk::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_material_override", "material"), &VividSparseVoxelChunk::set_material_override);
     
     // PROFESSIONAL NOTE (pre-alpha-0.15): Deferred collision methods (main-thread only)
-    ClassDB::bind_method(D_METHOD("_setup_voxel_collision", "vertices", "indices", "edit_revision"), &VividSparseVoxelChunk::_setup_voxel_collision);
     ClassDB::bind_method(D_METHOD("_cleanup_voxel_collision"), &VividSparseVoxelChunk::_cleanup_voxel_collision);
 }

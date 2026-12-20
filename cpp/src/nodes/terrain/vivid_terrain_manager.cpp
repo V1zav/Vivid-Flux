@@ -305,6 +305,8 @@ void VividTerrainManager::_process(double delta) {
         VIVID_PROF_SCOPE(HM_COLLISION);
         update_collisions();
     }
+    // FULL_VOXEL colliders queued by mesh finalize, within their frame budget (COL-QUEUE).
+    collision_mgr.process_voxel_colliders(get_player_position());
 }
 
 // ========================================================================
@@ -1049,8 +1051,8 @@ void VividTerrainManager::report_collision_rebuild(const Vector2i &p_coords, uin
     // constantly and would drown the log.
     if (!deform_pending_usec.has(p_coords)) return;
     VIVID_LOG_HOT("[DEFORM-PERF] chunk ", p_coords,
-              " collision BVH ", (double)p_bvh_usec / 1000.0, " ms MAIN THREAD",
-              " for ", p_face_count, " faces  <-- this is the stutter");
+              " collider shapes ", (double)p_bvh_usec / 1000.0, " ms main thread (spread over",
+              " frames by COL-QUEUE) for ", p_face_count, " faces");
     deform_pending_usec.erase(p_coords);
 }
 
@@ -1114,6 +1116,7 @@ void VividTerrainManager::begin_shutdown() {
 
     // Stop producing work.
     jobs.clear_queues();
+    collision_mgr.clear_voxel_colliders();
     generator.pregen_queue.clear();
 
     // Tell whatever is running to bail at its next check.

@@ -36,6 +36,21 @@ var _manager: Node = null
 var _player: Node3D = null
 var _brushes_left := 0
 var _walk_time := 0.0
+var _floor_before := INF
+var _probe := Vector3.ZERO  # first brush centre; the floor is probed here before and after
+
+# Terrain-layer (2) ray straight down at (x, z). Returns hit Y or NAN. The player is excluded:
+# node_3d.tscn puts it on layer 2 as well (collision_layer=3).
+func _floor_hit(x: float, z: float) -> Dictionary:
+	var space := root.get_world_3d().direct_space_state
+	var q := PhysicsRayQueryParameters3D.create(Vector3(x, 200.0, z), Vector3(x, -200.0, z), 2)
+	if _player:
+		q.exclude = [(_player as CollisionObject3D).get_rid()]
+	return space.intersect_ray(q)
+
+func _floor_y(x: float, z: float) -> float:
+	var hit := _floor_hit(x, z)
+	return hit.position.y if hit else NAN
 
 func _initialize() -> void:
 	var args := OS.get_cmdline_user_args()
@@ -63,13 +78,26 @@ func _process(delta: float) -> bool:
 	if _mode == "carve":
 		if _frame == WARMUP_FRAMES:
 			_brushes_left = 4
+			_probe = _player.global_position + Vector3(0.0, -1.0, 0.0)
+			_floor_before = _floor_y(_probe.x, _probe.z)
 		if _brushes_left > 0:
 			var at := _player.global_position if _player else Vector3.ZERO
 			at += Vector3(1.5 * (4 - _brushes_left), -1.0, 0.0)
 			_manager.call("deform_sphere", at, 3.0)
 			_brushes_left -= 1
 		if _frame == WARMUP_FRAMES + SETTLE_FRAMES:
-			quit(0)
+			# Collider must follow the cut: the floor under the first brush is now lower.
+			# Sphere r=3 centred at _probe: the floor straight below the centre must end up near
+			# _probe.y - 3 (allow 1 unit for Surface Nets placement), and lower than before.
+			var after := _floor_y(_probe.x, _probe.z)
+			var expect := _probe.y - 3.0
+			var ok := not is_nan(after) and absf(after - expect) < 1.0 and (is_nan(_floor_before) or after < _floor_before)
+			print("SMOKE colcheck %s floor %.2f -> %.2f (expected ~%.2f)" % ["PASS" if ok else "FAIL", _floor_before, after, expect])
+			if not ok:
+				var hit := _floor_hit(_probe.x, _probe.z)
+				if hit:
+					print("SMOKE colcheck hit %s shape=%d" % [hit.collider, hit.shape])
+			quit(0 if ok else 3)
 	elif _mode == "teleport":
 		# 60-frame dwell: let chunks stream in, carve a burst, carve once more on the very frame
 		# before the hop (that remesh is still in flight when its chunk is evicted), then hop.
@@ -104,7 +132,11 @@ func _process(delta: float) -> bool:
 			if _frame % 600 == 0:
 				print("SMOKE walk t=%.1f pos=%s" % [_walk_time, p])
 			if _walk_time >= WALK_SECONDS:
-				quit(0)
+				# A collider must exist under the player at the end of the route.
+				var f := _floor_y(p.x, p.z)
+				var ok := not is_nan(f) and absf(f - (p.y - 1.0)) < 3.0
+				print("SMOKE walk floor %s %.2f (surface %.2f)" % ["PASS" if ok else "FAIL", f, p.y - 1.0])
+				quit(0 if ok else 3)
 	elif _frame == WARMUP_FRAMES:
 		quit(0)
 	return false

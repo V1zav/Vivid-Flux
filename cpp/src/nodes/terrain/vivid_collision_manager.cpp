@@ -1,6 +1,17 @@
 #include "vivid_collision_manager.h"
 #include "vivid_terrain_chunk.h"
 #include "../../core/vivid_log.h"
+#include "../../core/vivid_profiler.h"
+#include "vivid_sparse_voxel_chunk.h"
+
+#include <godot_cpp/classes/physics_server3d.hpp>
+#include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/core/object.hpp>
+
+#include <cstring>
+
+#include <algorithm>
+#include <vector>
 
 #include <cmath>
 
@@ -131,3 +142,149 @@ void VividCollisionManager::teardown_chunk_collision(VividTerrainChunk *chunk) {
         chunk->remove_collision();
     }
 }
+// ========================================================================
+// FULL_VOXEL collider queue (COL-QUEUE) — see the header.
+// ========================================================================
+namespace godot {
+
+void VividCollisionManager::free_plan_shapes(VoxelColliderJob &p_job) {
+    PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+    if (ps) {
+        for (const RID &r : p_job.plan.built) ps->free_rid(r);
+    }
+    p_job.plan.built.clear();
+}
+
+RID VividCollisionManager::build_shape(const std::vector<Vector3> &p_tris, const RID &p_space) {
+    PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+    PackedVector3Array faces;
+    faces.resize((int)p_tris.size());
+    std::memcpy(faces.ptrw(), p_tris.data(), sizeof(Vector3) * p_tris.size());
+    Dictionary data; // ConcavePolygonShape3D's server format
+    data["faces"] = faces;
+    data["backface_collision"] = false;
+    const RID shape = ps->concave_polygon_shape_create();
+    ps->shape_set_data(shape, data);
+    // Jolt builds a shape lazily, the first time a body holding it enters a space, and caches
+    // it on the shape. Do that here, on a throwaway body, so the commit is cheap.
+    const RID tmp = ps->body_create();
+    ps->body_set_mode(tmp, PhysicsServer3D::BODY_MODE_STATIC);
+    ps->body_set_collision_layer(tmp, 0);
+    ps->body_set_collision_mask(tmp, 0);
+    ps->body_add_shape(tmp, shape);
+    ps->body_set_space(tmp, p_space);
+    ps->free_rid(tmp);
+    return shape;
+}
+
+void VividCollisionManager::queue_voxel_collider(VividSparseVoxelChunk *p_sparse,
+                                                 const PackedVector3Array &p_vertices,
+                                                 const PackedInt32Array &p_indices,
+                                                 uint32_t p_edit_revision) {
+    if (!p_sparse) return;
+    VoxelColliderJob &job = voxel_jobs[(uint64_t)p_sparse->get_instance_id()];
+    free_plan_shapes(job); // a newer mesh supersedes a half-built plan
+    job.vertices = p_vertices; // COW share with the mesh arrays, no copy
+    job.indices = p_indices;
+    job.revision = p_edit_revision;
+    job.planned = false;
+    job.plan = VividSparseVoxelChunk::ColliderPlan();
+}
+
+void VividCollisionManager::cancel_voxel_collider(VividSparseVoxelChunk *p_sparse) {
+    if (!p_sparse) return;
+    auto it = voxel_jobs.find((uint64_t)p_sparse->get_instance_id());
+    if (it == voxel_jobs.end()) return;
+    free_plan_shapes(it->second);
+    voxel_jobs.erase(it);
+}
+
+void VividCollisionManager::clear_voxel_colliders() {
+    for (auto &kv : voxel_jobs) free_plan_shapes(kv.second);
+    voxel_jobs.clear();
+}
+
+void VividCollisionManager::process_voxel_colliders(const Vector3 &p_player_pos) {
+    if (voxel_jobs.empty()) return;
+    VIVID_PROF_SCOPE(COLLIDER);
+
+    struct Candidate {
+        uint64_t id;
+        VividSparseVoxelChunk *sparse;
+        bool urgent;
+        bool hit;
+        float dist2;
+    };
+    std::vector<Candidate> order;
+    order.reserve(voxel_jobs.size());
+    for (auto it = voxel_jobs.begin(); it != voxel_jobs.end();) {
+        VividSparseVoxelChunk *sparse =
+            Object::cast_to<VividSparseVoxelChunk>(ObjectDB::get_instance(ObjectID(it->first)));
+        if (!sparse || sparse->is_queued_for_deletion() || !sparse->is_inside_tree()) {
+            free_plan_shapes(it->second);
+            it = voxel_jobs.erase(it); // chunk gone or pooled: its collider died with it
+            continue;
+        }
+        const int cs = sparse->get_chunk_size();
+        const Vector3 o = sparse->get_global_position();
+        const bool player_inside = cs > 0 && p_player_pos.x >= o.x && p_player_pos.x < o.x + cs &&
+                                   p_player_pos.z >= o.z && p_player_pos.z < o.z + cs;
+        bool bare = !sparse->has_collider();
+        if (VividTerrainChunk *owner = Object::cast_to<VividTerrainChunk>(sparse->get_parent())) {
+            bare = bare && !owner->has_collision_node();
+        }
+        const float dx = p_player_pos.x - (o.x + cs * 0.5f);
+        const float dz = p_player_pos.z - (o.z + cs * 0.5f);
+        order.push_back({it->first, sparse, player_inside && bare, sparse->has_dirty_bricks(),
+                         dx * dx + dz * dz});
+        ++it;
+    }
+    // Floor under a bare player first (built whole, budget or not), then brush hits, then
+    // nearest. Hits are budgeted like the rest: the visible mesh is already cut; the collider
+    // follows within a few frames.
+    std::sort(order.begin(), order.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.urgent != b.urgent) return a.urgent;
+        if (a.hit != b.hit) return a.hit;
+        return a.dist2 < b.dist2;
+    });
+
+    const uint64_t t0 = vivid_prof::now_usec();
+    bool did_work = false;
+    for (const Candidate &c : order) {
+        auto over_budget = [&]() {
+            return !c.urgent && did_work && vivid_prof::now_usec() - t0 >= VOXEL_COLLIDER_BUDGET_USEC;
+        };
+        if (over_budget()) break;
+        auto it = voxel_jobs.find(c.id);
+        if (it == voxel_jobs.end()) continue;
+        VoxelColliderJob &job = it->second;
+
+        if (!job.planned) {
+            job.planned = true;
+            if (!c.sparse->plan_collider(job.vertices, job.indices, job.revision, job.plan)) {
+                voxel_jobs.erase(it); // unchanged / not FULL_VOXEL: nothing to build
+                continue;
+            }
+            job.vertices = PackedVector3Array(); // bucketed into the plan; drop the mesh refs
+            job.indices = PackedInt32Array();
+            did_work = true;
+        }
+
+        const RID space = c.sparse->get_world_3d().is_valid() ? c.sparse->get_world_3d()->get_space() : RID();
+        if (!space.is_valid()) continue;
+        while (job.plan.built.size() < job.plan.bricks.size()) {
+            if (over_budget()) break;
+            const uint64_t b0 = vivid_prof::now_usec();
+            job.plan.built.push_back(build_shape(job.plan.bricks[job.plan.built.size()].second, space));
+            job.plan.build_usec += vivid_prof::now_usec() - b0;
+            did_work = true;
+        }
+        if (job.plan.built.size() < job.plan.bricks.size()) break; // budget spent mid-job
+
+        if (!c.sparse->commit_collider(job.plan)) free_plan_shapes(job);
+        voxel_jobs.erase(it);
+        did_work = true;
+    }
+}
+
+} // namespace godot
