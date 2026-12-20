@@ -424,7 +424,9 @@ int VividTerrainManager::_compute_target_voxel_lod(const Vector2i& coords) const
     float step = (voxel_lod_distance < 0.01f) ? 1.0f : voxel_lod_distance;
     int lod = (int)((chunk_dist - full_voxel_distance) / step);
     if (lod < 0) lod = 0;
-    if (lod > VividSparseVoxelChunk::INITIAL_VOXEL_LOD) lod = VividSparseVoxelChunk::INITIAL_VOXEL_LOD;
+    // Distance LOD stops at step 4 (LOD 2): step 8 loses small craters and most relief, and
+    // skirts (LOD-SKIRT) hide cracks of up to ~2 steps.
+    if (lod > MAX_DISTANCE_VOXEL_LOD) lod = MAX_DISTANCE_VOXEL_LOD;
     return lod;
 }
 

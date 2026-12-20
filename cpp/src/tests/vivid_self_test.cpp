@@ -257,6 +257,27 @@ void test_surface_nets_plane() {
     check(bad_wind == 0, "sn.plane_winding_outward", buf);
 }
 
+void test_surface_nets_skirts() {
+    // Plane at step 2 (chunk 16 -> 8 cells per side): skirts on the four borders only.
+    // The grid is full resolution (halo in samples = world units); the mesher strides it.
+    const int chunk = 16, step = 2, halo = 2 * step, sx = chunk + 1 + 2 * halo, sy = 17;
+    Grid g = plane_grid(sx, sy, 5.3f);
+    VividSurfaceNetsMesher::MeshData m =
+        VividSurfaceNetsMesher::generate_mesh(g.d.data(), sx, sx - 1, step, 0.0f, sy, 0.0f, halo, halo);
+    const int v0 = (int)m.vertices.size(), i0 = (int)m.indices.size();
+    const float depth = 5.0f;
+    const int quads = VividSurfaceNetsMesher::add_border_skirts(m, chunk, step, depth);
+    char buf[128];
+    // Border edges of an n x n quad grid: 4n.
+    std::snprintf(buf, sizeof(buf), "quads %d, verts %d->%d, tris %d->%d", quads, v0, (int)m.vertices.size(), i0 / 3, (int)m.indices.size() / 3);
+    check(quads > 0 && quads % 4 == 0 && (int)m.indices.size() == i0 + quads * 6, "sn.skirt_border_edges", buf);
+    bool low_ok = true;
+    for (int i = v0; i < (int)m.vertices.size(); i++) {
+        if (std::abs(m.vertices[i].y - (5.3f - depth)) > 0.05f) low_ok = false;
+    }
+    check(low_ok && mesh_indices_valid(m), "sn.skirt_vertices_lowered");
+}
+
 void test_surface_nets_bricks_match_full() {
     // A carved plane, so bricks see a non-trivial surface. Union of 8^3 bricks == whole mesh.
     const int chunk = 16, halo = 2, sx = chunk + 1 + 2 * halo, sy = 17;
@@ -314,6 +335,7 @@ int VividSelfTest::run() {
     test_edits_primitives();
     test_surface_nets_plane();
     test_surface_nets_bricks_match_full();
+    test_surface_nets_skirts();
     test_marching_cubes_plane();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);

@@ -74,6 +74,17 @@ public:
     // Vertices are LOCAL to the chunk (node position places the chunk), matching
     // VividMarchingCubesMesher::generate_mesh. Normals are outward-facing and already
     // normalized — callers must NOT run the Marching-Cubes normal-accumulation pass on them.
+    // ===== LOD SKIRTS (LOD-SKIRT, 2026-12-20) =====
+    // Two chunks meshed at different steps sample different world positions along their
+    // shared border, so their border vertices cannot coincide: a crack. Each open edge of the
+    // mesh that lies on the chunk border (within the halo band) gets a vertical quad hanging
+    // p_depth units down, wound consistently with the surface so its front faces the
+    // neighbour, with the top vertex's normal and UV so it shades as the surface does. Applied
+    // to every voxel chunk that is not FULL_VOXEL: both sides of a LOD boundary then cover the
+    // crack, and on same-step borders the skirt sits inside the ground, unseen.
+    // Open edges away from the border (grid floor, holes) are left alone. Returns skirt quads.
+    static int add_border_skirts(MeshData &p_mesh, int p_chunk_size, int p_step, float p_depth);
+
     static MeshData generate_mesh(
         const float* density_grid,
         int grid_size,

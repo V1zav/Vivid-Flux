@@ -24,6 +24,8 @@ extends SceneTree
 ##          (voxel layer or heightmap) has its lowest vertex near the crater floor. Third arg
 ##          "hm" lowers depth_aware_distance so that chunk renders as HEIGHTMAP_ONLY. Fourth arg
 ##          "reload": no carve, the crater must come back from the saved edits.
+## shot:    rendered only. Lifts the camera above the player, looks out across the LOD
+##          bands and saves logs/shot.png (visual check for cracks). Third arg: camera height.
 ## A second argument "quiet" turns verbose terrain logging off — use it for any timing run,
 ## per-chunk log lines cost real main-thread time.
 ## Results go to logs/vividflux.log (grep EDIT-PERSIST / SMOKE). Exit code 0 = ran to the end.
@@ -139,6 +141,19 @@ func _process(delta: float) -> bool:
 			var ok := not is_nan(low) and absf(low - expect) < 1.5
 			print("SMOKE farcarve %s lowest %.2f (surface %.2f, expected ~%.2f)" % ["PASS" if ok else "FAIL", low, _probe.y, expect])
 			quit(0 if ok else 3)
+	elif _mode == "shot":
+		if _frame >= WARMUP_FRAMES + SETTLE_FRAMES:  # every frame: the player rig re-poses it
+			var cam := get_root().get_viewport().get_camera_3d()
+			if cam and _player:
+				var hgt := float(args_get(2, "30"))
+				var from := _player.global_position + Vector3(0, hgt, 0)
+				cam.global_position = from
+				cam.look_at(_player.global_position + Vector3(float(args_get(3, "90")), 0, float(args_get(4, "40"))), Vector3.UP)
+		if _frame == WARMUP_FRAMES + SETTLE_FRAMES + 30:
+			var img := get_root().get_viewport().get_texture().get_image()
+			img.save_png("res://logs/shot.png")
+			print("SMOKE shot saved")
+			quit(0)
 	elif _mode == "walk":
 		if _frame >= WARMUP_FRAMES and _player:
 			_walk_time += delta

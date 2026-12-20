@@ -120,6 +120,7 @@ public:
     float full_voxel_distance = 1.5f;
     float depth_aware_distance = 8.0f;
     float voxel_lod_distance = 2.0f;
+    static const int MAX_DISTANCE_VOXEL_LOD = 2; // step 4
 
     // ===== MESHING ALGORITHM (feature flag) =====
     // voxel_mesh_algorithm: VoxelMeshAlgorithm. Switchable at runtime for A/B comparison —

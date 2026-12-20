@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 using namespace godot;
@@ -385,4 +386,86 @@ VividSurfaceNetsMesher::MeshData VividSurfaceNetsMesher::generate_brick_mesh(
 
     return mesh_range(density_grid, grid_size, chunk_size, step, world_offset_y,
                       grid_size_y, p_sharpness, p_min_halo, lo, hi);
+}
+
+// ===== LOD-SKIRT =====
+int VividSurfaceNetsMesher::add_border_skirts(MeshData &p_mesh, int p_chunk_size, int p_step,
+                                              float p_depth) {
+    const int vcount = (int)p_mesh.vertices.size();
+    const int icount = (int)p_mesh.indices.size();
+    if (vcount == 0 || icount < 3) return 0;
+
+    // Raw pointers: Packed array element access is a GDExtension call per read.
+    const Vector3 *v = p_mesh.vertices.ptr();
+    const int32_t *idx = p_mesh.indices.ptr();
+
+    // Directed edges of every triangle; an undirected edge seen once is open.
+    std::unordered_map<uint64_t, int> edge_uses;
+    edge_uses.reserve((size_t)icount);
+    auto key = [](int32_t a, int32_t b) {
+        const uint32_t lo = (uint32_t)std::min(a, b), hi = (uint32_t)std::max(a, b);
+        return ((uint64_t)lo << 32) | hi;
+    };
+    for (int t = 0; t + 2 < icount; t += 3) {
+        for (int e = 0; e < 3; e++) edge_uses[key(idx[t + e], idx[t + (e + 1) % 3])]++;
+    }
+
+    const float band = 2.0f * (float)p_step; // halo width: border vertices live within it
+    const float cs = (float)p_chunk_size;
+    auto on_border = [&](const Vector3 &p) {
+        return p.x <= band || p.x >= cs - band || p.z <= band || p.z >= cs - band;
+    };
+
+    std::vector<std::pair<int32_t, int32_t>> open; // directed as in their triangle
+    for (int t = 0; t + 2 < icount; t += 3) {
+        for (int e = 0; e < 3; e++) {
+            const int32_t a = idx[t + e], b = idx[t + (e + 1) % 3];
+            if (edge_uses[key(a, b)] != 1) continue;
+            if (!on_border(v[a]) || !on_border(v[b])) continue;
+            open.emplace_back(a, b);
+        }
+    }
+    if (open.empty()) return 0;
+
+    // One lowered copy per skirt vertex.
+    std::unordered_map<int32_t, int32_t> lowered;
+    std::vector<Vector3> nv, nn;
+    std::vector<Vector2> nu;
+    const Vector3 *n = p_mesh.normals.ptr();
+    const Vector2 *u = p_mesh.uvs.ptr();
+    const bool has_n = (int)p_mesh.normals.size() == vcount;
+    const bool has_u = (int)p_mesh.uvs.size() == vcount;
+    auto low = [&](int32_t a) {
+        auto it = lowered.find(a);
+        if (it != lowered.end()) return it->second;
+        const int32_t id = vcount + (int32_t)nv.size();
+        nv.push_back(v[a] - Vector3(0.0f, p_depth, 0.0f));
+        nn.push_back(has_n ? n[a] : Vector3(0, 1, 0));
+        nu.push_back(has_u ? u[a] : Vector2());
+        lowered.emplace(a, id);
+        return id;
+    };
+    std::vector<int32_t> ni;
+    ni.reserve(open.size() * 6);
+    for (const auto &e : open) {
+        // The surface triangle runs a->b; the face across that edge runs b->a.
+        const int32_t a = e.first, b = e.second, al = low(a), bl = low(b);
+        ni.push_back(b); ni.push_back(a); ni.push_back(al);
+        ni.push_back(b); ni.push_back(al); ni.push_back(bl);
+    }
+
+    const int add_v = (int)nv.size();
+    p_mesh.vertices.resize(vcount + add_v);
+    std::memcpy(p_mesh.vertices.ptrw() + vcount, nv.data(), sizeof(Vector3) * add_v);
+    if (has_n) {
+        p_mesh.normals.resize(vcount + add_v);
+        std::memcpy(p_mesh.normals.ptrw() + vcount, nn.data(), sizeof(Vector3) * add_v);
+    }
+    if (has_u) {
+        p_mesh.uvs.resize(vcount + add_v);
+        std::memcpy(p_mesh.uvs.ptrw() + vcount, nu.data(), sizeof(Vector2) * add_v);
+    }
+    p_mesh.indices.resize(icount + (int)ni.size());
+    std::memcpy(p_mesh.indices.ptrw() + icount, ni.data(), sizeof(int32_t) * ni.size());
+    return (int)open.size();
 }

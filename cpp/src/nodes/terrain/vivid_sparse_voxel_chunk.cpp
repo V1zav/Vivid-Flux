@@ -539,6 +539,12 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
             grid.density.ptr(), grid.size_xz, ext_chunk_size, step,
             world_offset.y, grid.size_y, sharpness, halo, halo);
         if (sn.vertices.size() == 0) return;
+        // LOD-SKIRT: crack cover toward neighbours of a different step. FULL_VOXEL chunks
+        // (step 1, collider, next to the player) never border a coarser chunk — the LOD band
+        // starts outside them — so they stay skirt-free.
+        if (render_mode != (int)FULL_VOXEL) {
+            VividSurfaceNetsMesher::add_border_skirts(sn, chunk_size, step, 2.0f * (float)step + 1.0f);
+        }
 
         out_vertices = sn.vertices;
         out_normals = sn.normals;
