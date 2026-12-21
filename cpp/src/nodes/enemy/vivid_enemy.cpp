@@ -17,10 +17,9 @@ using namespace godot;
 
 VividEnemy::VividEnemy() {
     hp = max_hp;
-    // Enemy on physics layer 3 (value 4) so the player's melee hitbox (mask 4) detects it; collides
-    // with terrain (layer 2) so gravity rests it on the ground.
+    // Found by the player's melee hitbox and beam; stands on terrain, blocked by conjured walls.
     set_collision_layer(vivid_layers::ENEMY);
-    set_collision_mask(vivid_layers::TERRAIN);
+    set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER);
 }
 
 VividEnemy::~VividEnemy() {}
@@ -125,7 +124,7 @@ void VividEnemy::_physics_process(double delta) {
 
     // Approach: when active (enable_attack) and NOT committed to a swing, walk toward the player's
     // XZ if within aggro range and outside attack range. No navmesh — physics (terrain + magic
-    // walls on layer 2) blocks the path, which is exactly where the wall form earns its keep.
+    // walls) blocks the path, which is exactly where the wall form earns its keep.
     float hx = 0.0f, hz = 0.0f;
     if (enable_attack) {
         _ensure_player();
@@ -183,7 +182,7 @@ void VividEnemy::_physics_process(double delta) {
 
 void VividEnemy::take_damage(float amount, Object *source) {
     (void)source;
-    if (amount <= 0.0f) return;
+    if (amount <= 0.0f || hp <= 0.0f) return; // already dead, waiting for queue_free
     hp -= amount;
     emit_signal("damaged", amount, hp);
     VIVID_LOG("[ENEMY] Took ", amount, " dmg → HP ", hp);

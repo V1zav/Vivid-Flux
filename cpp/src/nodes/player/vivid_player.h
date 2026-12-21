@@ -84,6 +84,7 @@ private:
     int cast_element = 0;                       // index into `elements`
     TypedArray<VividElementData> elements;      // ELEMENT-DATA; empty → DEFAULT_ELEMENTS loaded in _ready
     void _update_magic(double delta);
+    void _add_overload(float p_cost);
 
     // Form 2 — conjured wall (space control). Costs more overload than the beam.
     float wall_distance = 3.5f;         // metres ahead of the player

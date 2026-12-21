@@ -1,0 +1,92 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://vfx/magic_beam_vfx.gd" id="1_hb3to"]
+
+[sub_resource type="Environment" id="Environment_sqjl1"]
+background_mode = 1
+background_color = Color(0.05, 0.055, 0.08, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.45, 0.5, 0.65, 1)
+ambient_light_energy = 0.6
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_elwu6"]
+albedo_color = Color(0.16, 0.16, 0.19, 1)
+
+[sub_resource type="BoxMesh" id="BoxMesh_diufq"]
+material = SubResource("StandardMaterial3D_elwu6")
+size = Vector3(80, 1, 80)
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_2xmxb"]
+size = Vector3(80, 1, 80)
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_tqifb"]
+albedo_color = Color(0.24, 0.23, 0.27, 1)
+
+[sub_resource type="BoxMesh" id="BoxMesh_tp87m"]
+material = SubResource("StandardMaterial3D_tqifb")
+size = Vector3(4, 5, 1)
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_0o0ks"]
+size = Vector3(4, 5, 1)
+
+[node name="SpellLab" type="Node3D" unique_id=638397349]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=591458828]
+environment = SubResource("Environment_sqjl1")
+
+[node name="Sun" type="DirectionalLight3D" parent="." unique_id=94614401]
+transform = Transform3D(0.81915206, -0.43938506, 0.36868784, 0, 0.64278764, 0.76604444, -0.57357645, -0.62750685, 0.5265408, 0, 0, 0)
+light_energy = 0.7
+
+[node name="Floor" type="StaticBody3D" parent="." unique_id=1714421790]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.5, 0)
+collision_layer = 2
+collision_mask = 0
+
+[node name="Mesh" type="MeshInstance3D" parent="Floor" unique_id=1175227872]
+mesh = SubResource("BoxMesh_diufq")
+
+[node name="Shape" type="CollisionShape3D" parent="Floor" unique_id=4099376]
+shape = SubResource("BoxShape3D_2xmxb")
+
+[node name="DummyCentre" type="VividEnemy" parent="." unique_id=881699284]
+max_hp = 1000.0
+enable_attack = false
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.1, -12)
+
+[node name="DummyLeft" type="VividEnemy" parent="." unique_id=1461515266]
+max_hp = 1000.0
+enable_attack = false
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.84, 0.1, -12)
+
+[node name="DummyRight" type="VividEnemy" parent="." unique_id=1845408693]
+max_hp = 1000.0
+enable_attack = false
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 2.84, 0.1, -12)
+
+[node name="Cover" type="StaticBody3D" parent="." unique_id=1911263500]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 12, 2.5, -7)
+collision_layer = 2
+collision_mask = 0
+
+[node name="Mesh" type="MeshInstance3D" parent="Cover" unique_id=453740453]
+mesh = SubResource("BoxMesh_tp87m")
+
+[node name="Shape" type="CollisionShape3D" parent="Cover" unique_id=168105314]
+shape = SubResource("BoxShape3D_0o0ks")
+
+[node name="DummyBehindCover" type="VividEnemy" parent="." unique_id=1707690312]
+max_hp = 1000.0
+enable_attack = false
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 14, 0.1, -10)
+
+[node name="VividPlayer" type="VividPlayer" parent="." unique_id=1575634170]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0)
+
+[node name="FPSLabel" type="CanvasLayer" parent="VividPlayer" unique_id=215184808]
+
+[node name="Display" type="Label" parent="VividPlayer/FPSLabel" unique_id=1297328561]
+
+[node name="BeamVfx" type="Node3D" parent="." unique_id=1017903291]
+script = ExtResource("1_hb3to")
+player_path = NodePath("../VividPlayer")

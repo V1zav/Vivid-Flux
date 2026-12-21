@@ -10,6 +10,7 @@
 #ifdef VIVID_VERBOSE
 
 #include "../core/vivid_log.h"
+#include "../nodes/magic/vivid_beam_optics.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
 #include "../nodes/terrain/vivid_voxel_edits.h"
@@ -410,6 +411,33 @@ void test_marching_cubes_plane() {
     check(none.indices.size() == 0, "mc.all_air_empty");
 }
 
+// ---------------------------------------------------------------- SPELL-OPTICS
+
+void test_beam_optics() {
+    const Vector3 fwd(0, 0, -1), back(0, 0, 1), up(0, 1, 0);
+    const float a = Math::deg_to_rad(30.0f);
+    Vector3 out[vivid_optics::MAX_OUT];
+
+    check(vivid_optics::refract(VividElementData::OPTIC_BLOCK, fwd, back, up, 0, a, out) == 0, "optics.block_stops");
+
+    const Vector3 in = Vector3(1, 0, -1).normalized();
+    int n = vivid_optics::refract(VividElementData::OPTIC_REFLECT, in, back, up, 0, a, out);
+    check(n == 1 && out[0].is_equal_approx(Vector3(1, 0, 1).normalized()), "optics.reflect_mirrors");
+
+    n = vivid_optics::refract(VividElementData::OPTIC_SPLIT, fwd, back, up, 0, a, out);
+    check(n == 3 && out[0].is_equal_approx(fwd) && std::abs(out[1].angle_to(fwd) - a) < 1e-3f &&
+              std::abs(out[2].angle_to(fwd) - a) < 1e-3f && out[1].x * out[2].x < 0.0f,
+          "optics.split_symmetric");
+
+    vivid_optics::refract(VividElementData::OPTIC_BEND, fwd, back, up, 0, a, out);
+    check(out[0].is_equal_approx(fwd), "optics.bend_centre_straight");
+    vivid_optics::refract(VividElementData::OPTIC_BEND, fwd, back, up, 5.0f, a, out);
+    check(out[0].x > 0.0f && std::abs(out[0].angle_to(fwd) - a) < 1e-3f, "optics.bend_right_edge_goes_right_clamped");
+
+    n = vivid_optics::refract(VividElementData::OPTIC_IGNITE, fwd, back, up, 0, a, out);
+    check(n == 1 && out[0].is_equal_approx(fwd), "optics.ignite_passes");
+}
+
 } // namespace
 
 int VividSelfTest::run() {
@@ -423,6 +451,7 @@ int VividSelfTest::run() {
     test_surface_nets_bricks_match_full();
     test_surface_nets_skirts();
     test_input_bindings();
+    test_beam_optics();
     test_marching_cubes_plane();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);

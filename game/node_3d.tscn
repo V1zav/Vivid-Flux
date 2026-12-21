@@ -105,8 +105,6 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -20, 4, 0)
 [node name="VividPlayer" type="VividPlayer" parent="." unique_id=1207103998]
 speed = 20.0
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 5, 0)
-collision_layer = 3
-collision_mask = 3
 
 [node name="FPSLabel" type="CanvasLayer" parent="VividPlayer" unique_id=1425919577]
 layer = 3

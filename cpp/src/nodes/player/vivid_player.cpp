@@ -4,6 +4,7 @@
 #include "../terrain/vivid_world_save_system.h"
 #include "../terrain/vivid_terrain_manager.h"
 #include "../magic/vivid_magic_wall.h"
+#include "../magic/vivid_beam_optics.h"
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/input_event_key.hpp>
@@ -51,9 +52,8 @@ VividPlayer::VividPlayer() {
     camera_rotation_x = 0.0f;
     fps_label = nullptr;
 
-    // Bitmask Discipline: VividPlayer Layer 1, VividTerrainChunk Layer 2
     set_collision_layer(vivid_layers::PLAYER);
-    set_collision_mask(vivid_layers::TERRAIN);
+    set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER);
 }
 
 VividPlayer::~VividPlayer() {}
@@ -103,8 +103,9 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_overload_max"), &VividPlayer::get_overload_max);
     ClassDB::bind_method(D_METHOD("is_overheated"), &VividPlayer::is_overheated);
     // Presentation hook: a GDScript VFX node draws the beam from these endpoints + element (GPU
-    // particles / shader). C++ carries no VFX.
-    ADD_SIGNAL(MethodInfo("magic_beam", PropertyInfo(Variant::VECTOR3, "from"), PropertyInfo(Variant::VECTOR3, "to"), PropertyInfo(Variant::INT, "element")));
+    // particles / shader). C++ carries no VFX. One emission per straight segment of the path;
+    // segment 0 leaves the caster, the rest leave walls (SPELL-OPTICS).
+    ADD_SIGNAL(MethodInfo("magic_beam", PropertyInfo(Variant::VECTOR3, "from"), PropertyInfo(Variant::VECTOR3, "to"), PropertyInfo(Variant::INT, "element"), PropertyInfo(Variant::INT, "segment")));
     ADD_SIGNAL(MethodInfo("overheated"));
 
     ClassDB::bind_method(D_METHOD("spawn_at_safe_height", "biome_data"), &VividPlayer::spawn_at_safe_height);
@@ -175,7 +176,7 @@ void VividPlayer::_ready() {
     fps_label = Object::cast_to<Label>(get_node_or_null("FPSLabel/Display"));
 
     // Melee hitbox: a sensor Area3D in front of the player (chest height). It only DEALS damage
-    // during the active window; it monitors the enemy layer (bit 3 / value 4).
+    // during the active window; it monitors the enemy layer.
     hitbox = memnew(Area3D);
     hitbox->set_name("MeleeHitbox");
     hitbox->set_collision_layer(vivid_layers::NONE);      // не является телом-целью
@@ -513,7 +514,7 @@ void VividPlayer::update_camera(double delta) {
             const Vector3 top = get_global_position() + Vector3(0.0f, CAMERA_EYE_HEIGHT, 0.0f);
 
             Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(base, top);
-            q->set_collision_mask(vivid_layers::TERRAIN);
+            q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER);
             TypedArray<RID> exclude;
             exclude.push_back(get_rid());
             q->set_exclude(exclude);
@@ -549,7 +550,8 @@ float VividPlayer::get_sprint_multiplier() const { return sprint_multiplier; }
 void VividPlayer::start_dash() {
     if (dash_cd_timer > 0.0f || dash_timer > 0.0f) return; // on cooldown / already dashing
     Input *input = Input::get_singleton();
-    Vector2 idir = input->get_vector("ui_left", "ui_right", "ui_up", "ui_down");
+    Vector2 idir = input->get_vector(vivid_input::MOVE_LEFT, vivid_input::MOVE_RIGHT,
+                                     vivid_input::MOVE_FORWARD, vivid_input::MOVE_BACK);
     Vector3 d = get_transform().basis.xform(Vector3(idir.x, 0.0f, idir.y));
     if (d.length() < 0.01f) {
         d = -get_transform().basis.get_column(2); // no input → dash where we face (forward, -Z)
@@ -648,47 +650,35 @@ void VividPlayer::cast_magic() {
     PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
     if (!space) return;
 
-    Vector3 from = camera->get_global_position();
-    Vector3 dir = -camera->get_global_transform().basis.get_column(2);
-    Vector3 to = from + dir * magic_range;
+    const Vector3 from = camera->get_global_position();
+    const Vector3 dir = -camera->get_global_transform().basis.get_column(2);
+    const vivid_optics::Trace trace = vivid_optics::trace_beam(
+            space, get_rid(), from, dir, magic_range, magic_damage, get_element_data(cast_element));
 
-    // The beam pierces enemies (light through space) and stops at terrain / anything without
-    // take_damage. Re-raycast excluding each enemy already hit.
-    TypedArray<RID> exclude;
-    exclude.push_back(get_rid());
-    Vector3 beam_end = to;
-    int hits = 0;
-    for (int i = 0; i < 8; i++) {
-        Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(from, to);
-        q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::ENEMY);
-        q->set_exclude(exclude);
-        Dictionary hit = space->intersect_ray(q);
-        if (hit.is_empty()) { beam_end = to; break; }
-        Vector3 hpos = hit["position"];
-        beam_end = hpos;
-        Variant cvar = hit["collider"];
-        Object *c = cvar;
-        if (c && c->has_method("take_damage")) {
-            c->call("take_damage", magic_damage, this);
-            hits++;
-            RID rid = hit["rid"];
-            exclude.push_back(rid);
-            continue; // pierce onward
-        }
-        break; // terrain / non-damageable stops the beam
+    for (const vivid_optics::Hit &h : trace.hits) {
+        // Re-resolve: a target's damage handler may have freed another one.
+        if (Object *target = ObjectDB::get_instance(h.target)) target->call("take_damage", h.damage, this);
     }
+    for (size_t i = 0; i < trace.segments.size(); i++) {
+        const vivid_optics::Segment &seg = trace.segments[i];
+        // A wall may carry an element that is not in the caster's list: keep the cast's look.
+        const int found = (int)elements.find(seg.element);
+        emit_signal("magic_beam", seg.from, seg.to, found >= 0 ? found : cast_element, (int)i);
+    }
+    _add_overload(overload_per_cast);
+    VIVID_LOG("[MAGIC] Refraction beam: ", (int)trace.segments.size(), " segment(s), ",
+        (int)trace.hits.size(), " target(s). Overload ", (int)overload, "/", (int)overload_max);
+}
 
-    overload += overload_per_cast;
+// Every cast ends here: heat, cadence, and the lockout when the cap is reached.
+void VividPlayer::_add_overload(float p_cost) {
+    overload += p_cost;
     cast_cd_timer = cast_cooldown;
-    if (overload >= overload_max) {
-        overload = overload_max;
-        overheat_timer = overheat_lockout;
-        emit_signal("overheated");
-        VIVID_LOG("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
-    }
-    emit_signal("magic_beam", from, beam_end, cast_element);
-    VIVID_LOG("[MAGIC] Refraction beam — ", hits, " hit(s). Overload ",
-        (int)overload, "/", (int)overload_max);
+    if (overload < overload_max) return;
+    overload = overload_max;
+    overheat_timer = overheat_lockout;
+    emit_signal("overheated");
+    VIVID_LOG("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
 }
 
 void VividPlayer::_update_magic(double delta) {
@@ -701,8 +691,7 @@ void VividPlayer::_update_magic(double delta) {
 }
 
 // Magic form 2: conjure a short-lived wall ahead of the player (space control). Same OVERLOAD
-// resource, higher cost. The wall is a VividMagicWall (box mesh + collision) borrowing the terrain
-// material for now.
+// resource, higher cost. The wall takes the current element, which decides what it does to beams.
 void VividPlayer::cast_wall() {
     if (overheat_timer > 0.0f) return;
     if (cast_cd_timer > 0.0f) return;
@@ -735,22 +724,16 @@ void VividPlayer::cast_wall() {
     VividMagicWall *wall = memnew(VividMagicWall);
     wall->set_wall_size(wall_size);
     wall->set_lifetime(wall_lifetime);
-    _ensure_terrain_manager();
-    if (terrain_manager && terrain_manager->get_terrain_material().is_valid()) {
-        wall->set_wall_material(terrain_manager->get_terrain_material());
-    }
+    wall->set_element(get_element_data(cast_element));
+    // Placed BEFORE entering the tree: a body added at the origin and moved afterwards spends a
+    // physics step there and shoves whoever stands near (0, 0, 0). Thin axis blocks `fwd`.
+    Transform3D xf(Basis(Vector3(0.0f, 1.0f, 0.0f), get_rotation().y),
+                   Vector3(base.x, ground_y + wall_size.y * 0.5f, base.z));
+    if (const Node3D *root3d = Object::cast_to<Node3D>(scene)) xf = root3d->get_global_transform().affine_inverse() * xf;
+    wall->set_transform(xf);
     scene->add_child(wall);
-    wall->set_global_position(Vector3(base.x, ground_y + wall_size.y * 0.5f, base.z));
-    wall->set_rotation(Vector3(0.0f, get_rotation().y, 0.0f)); // thin axis blocks `fwd`
 
-    overload += wall_overload_cost;
-    cast_cd_timer = cast_cooldown;
-    if (overload >= overload_max) {
-        overload = overload_max;
-        overheat_timer = overheat_lockout;
-        emit_signal("overheated");
-        VIVID_LOG("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
-    }
+    _add_overload(wall_overload_cost);
     VIVID_LOG("[MAGIC] Conjured wall. Overload ", (int)overload, "/", (int)overload_max);
 }
 

@@ -4,3 +4,6 @@
 element_name = "Tide"
 albedo_color = Color(0.35, 0.8, 1, 1)
 beam_gravity = Vector3(0, -1.5, 0)
+optic_rule = 2
+optic_angle = 18.0
+optic_gain = 0.5

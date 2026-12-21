@@ -4,3 +4,5 @@
 element_name = "Squall"
 albedo_color = Color(0.72, 1, 0.86, 1)
 beam_gravity = Vector3(0, 0, 0)
+optic_rule = 3
+optic_angle = 50.0

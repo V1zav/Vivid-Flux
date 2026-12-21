@@ -47,8 +47,7 @@ var _walk_time := 0.0
 var _floor_before := INF
 var _probe := Vector3.ZERO  # first brush centre; the floor is probed here before and after
 
-# Terrain-layer (2) ray straight down at (x, z). Returns hit Y or NAN. The player is excluded:
-# node_3d.tscn puts it on layer 2 as well (collision_layer=3).
+# Terrain-layer (2) ray straight down at (x, z).
 func _floor_hit(x: float, z: float) -> Dictionary:
 	var space := root.get_world_3d().direct_space_state
 	var q := PhysicsRayQueryParameters3D.create(Vector3(x, 200.0, z), Vector3(x, -200.0, z), 2)

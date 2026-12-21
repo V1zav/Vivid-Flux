@@ -51,4 +51,21 @@ void VividElementData::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_rotation_speed"), &VividElementData::get_rotation_speed);
     ClassDB::bind_method(D_METHOD("set_rotation_speed", "p_speed"), &VividElementData::set_rotation_speed);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "rotation_speed", PROPERTY_HINT_RANGE, "0.0,20.0,0.1"), "set_rotation_speed", "get_rotation_speed");
+
+    ADD_GROUP("Optics", "optic_");
+    ClassDB::bind_method(D_METHOD("get_optic_rule"), &VividElementData::get_optic_rule);
+    ClassDB::bind_method(D_METHOD("set_optic_rule", "p_rule"), &VividElementData::set_optic_rule);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "optic_rule", PROPERTY_HINT_ENUM, "Block,Reflect,Split,Bend,Ignite"), "set_optic_rule", "get_optic_rule");
+    ClassDB::bind_method(D_METHOD("get_optic_angle"), &VividElementData::get_optic_angle);
+    ClassDB::bind_method(D_METHOD("set_optic_angle", "p_degrees"), &VividElementData::set_optic_angle);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "optic_angle", PROPERTY_HINT_RANGE, "0,90,0.5"), "set_optic_angle", "get_optic_angle");
+    ClassDB::bind_method(D_METHOD("get_optic_gain"), &VividElementData::get_optic_gain);
+    ClassDB::bind_method(D_METHOD("set_optic_gain", "p_gain"), &VividElementData::set_optic_gain);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "optic_gain", PROPERTY_HINT_RANGE, "0,3,0.05"), "set_optic_gain", "get_optic_gain");
+
+    BIND_ENUM_CONSTANT(OPTIC_BLOCK);
+    BIND_ENUM_CONSTANT(OPTIC_REFLECT);
+    BIND_ENUM_CONSTANT(OPTIC_SPLIT);
+    BIND_ENUM_CONSTANT(OPTIC_BEND);
+    BIND_ENUM_CONSTANT(OPTIC_IGNITE);
 }

@@ -5,13 +5,13 @@
 #include <godot_cpp/classes/box_shape3d.hpp>
 #include <godot_cpp/classes/collision_shape3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 
 using namespace godot;
 
 VividMagicWall::VividMagicWall() {
-    // On the terrain layer (2) so both the player (mask 2) and enemies (mask 2) collide with it.
-    set_collision_layer(vivid_layers::TERRAIN);
+    set_collision_layer(vivid_layers::BARRIER); // player and enemies have it in their masks
     set_collision_mask(vivid_layers::NONE);
 }
 
@@ -26,7 +26,9 @@ void VividMagicWall::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_lifetime"), &VividMagicWall::get_lifetime);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lifetime"), "set_lifetime", "get_lifetime");
 
-    ClassDB::bind_method(D_METHOD("set_wall_material", "m"), &VividMagicWall::set_wall_material);
+    ClassDB::bind_method(D_METHOD("set_element", "p_element"), &VividMagicWall::set_element);
+    ClassDB::bind_method(D_METHOD("get_element"), &VividMagicWall::get_element);
+    ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "element", PROPERTY_HINT_RESOURCE_TYPE, "VividElementData"), "set_element", "get_element");
 
     ADD_SIGNAL(MethodInfo("expired"));
 }
@@ -35,14 +37,23 @@ void VividMagicWall::_notification(int p_what) {
     if (p_what == NOTIFICATION_READY) {
         if (Engine::get_singleton()->is_editor_hint()) return;
 
-        // Visible box mesh (borrow a material — the terrain material for now).
+        // Visible box mesh, tinted by the element so its optical rule can be read at a glance.
         mesh_instance = memnew(MeshInstance3D);
         Ref<BoxMesh> bm;
         bm.instantiate();
         bm->set_size(wall_size);
         mesh_instance->set_mesh(bm);
-        if (wall_material.is_valid()) {
-            mesh_instance->set_material_override(wall_material);
+        if (element.is_valid()) {
+            Color tint = element->get_albedo_color();
+            Ref<StandardMaterial3D> mat;
+            mat.instantiate();
+            mat->set_feature(BaseMaterial3D::FEATURE_EMISSION, true);
+            mat->set_emission(tint);
+            mat->set_emission_energy_multiplier(0.35f);
+            tint.a = 0.45f;
+            mat->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+            mat->set_albedo(tint);
+            mesh_instance->set_material_override(mat);
         }
         add_child(mesh_instance);
 

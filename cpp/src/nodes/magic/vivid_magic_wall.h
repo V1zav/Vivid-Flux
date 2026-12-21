@@ -3,23 +3,23 @@
 
 #include <godot_cpp/classes/static_body3d.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
-#include <godot_cpp/classes/material.hpp>
+#include "../../data/elements/vivid_element_data.h"
 #include <godot_cpp/variant/vector3.hpp>
 
 namespace godot {
 
 // VividMagicWall — the second magic FORM: a short-lived static blocker (a "refraction wall" /
 // ice wall) the player conjures for space control. It has a visible box mesh + box collision and
-// self-frees after `lifetime`. Set size/material/lifetime BEFORE add_child (the mesh is built in
-// NOTIFICATION_READY). Presentation is intentionally primitive (a box + a borrowed material) —
-// real VFX/model land later.
+// self-frees after `lifetime`. Set size/element/lifetime BEFORE add_child (the mesh is built in
+// NOTIFICATION_READY). Its element decides what it does to beams (vivid_beam_optics.h).
+// Presentation is intentionally primitive (a tinted translucent box); real VFX/model land later.
 class VividMagicWall : public StaticBody3D {
     GDCLASS(VividMagicWall, StaticBody3D)
 
 private:
     Vector3 wall_size = Vector3(4.0f, 3.0f, 0.5f); // width (X) × height (Y) × thickness (Z=forward)
     float lifetime = 6.0f;
-    Ref<Material> wall_material;
+    Ref<VividElementData> element;
     MeshInstance3D *mesh_instance = nullptr;
 
 protected:
@@ -36,7 +36,8 @@ public:
     Vector3 get_wall_size() const { return wall_size; }
     void set_lifetime(float v) { lifetime = v; }
     float get_lifetime() const { return lifetime; }
-    void set_wall_material(const Ref<Material> &m) { wall_material = m; }
+    void set_element(const Ref<VividElementData> &p_element) { element = p_element; }
+    Ref<VividElementData> get_element() const { return element; }
 };
 
 } // namespace godot
