@@ -183,6 +183,43 @@ void test_edits_primitives() {
     legacy.apply_to_grid(gl.d.data(), 8, 8, Vector3(0, 0, 0), 1.0f);
     check(ok && legacy.edit_count() == 1 && gl.at(3, 4, 5) == -2.0f, "edits.legacy_v1_loads");
 
+    // EDIT-TIME: stamps survive save/load (VFE3); latest_time survives baking.
+    VividVoxelEdits tm;
+    tm.carve_sphere(Vector3(0, 3, 0), 2.0f, VividEditBounds(), 12.5);
+    tm.carve_box(Vector3(4, 3, 0), Vector3(1, 1, 1), Basis(), VividEditBounds(), 40.25);
+    const std::vector<uint8_t> tblob = tm.serialize();
+    VividVoxelEdits tl;
+    const bool tok = tl.deserialize(tblob.data(), tblob.size());
+    std::snprintf(buf, sizeof(buf), "%.2f %.2f latest %.2f", tl.primitive_time(0), tl.primitive_time(1), tl.latest_time());
+    check(tok && tl.primitive_time(0) == 12.5 && tl.primitive_time(1) == 40.25 && tl.latest_time() == 40.25,
+          "edits.time_roundtrip_vfe3", buf);
+    tl.bake_primitives();
+    const std::vector<uint8_t> bblob = tl.serialize();
+    VividVoxelEdits tb;
+    check(tb.deserialize(bblob.data(), bblob.size()) && tb.primitive_count() == 0 && tb.latest_time() == 40.25,
+          "edits.latest_time_survives_bake");
+
+    // VFE2 (primitives, no times) still loads; times read as 0. Hand-built: one sphere.
+    {
+        std::vector<uint8_t> v2(20 + 88);
+        uint8_t *q = v2.data();
+        auto w32 = [&](uint32_t v) { std::memcpy(q, &v, 4); q += 4; };
+        auto wf = [&](float v) { std::memcpy(q, &v, 4); q += 4; };
+        auto wi = [&](int32_t v) { std::memcpy(q, &v, 4); q += 4; };
+        w32(0x32454656u); w32(2u); wf(1.0f); w32(1u); w32(0u);
+        w32(0u);                                   // sphere
+        wf(0); wf(5); wf(0);                       // centre
+        wf(2); wf(2); wf(2);                       // half (radius in x)
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) wf(r == c ? 1.0f : 0.0f);
+        wi(-3); wi(2); wi(-3); wi(3); wi(8); wi(3); // bounds
+        VividVoxelEdits l2;
+        const bool ok2 = l2.deserialize(v2.data(), v2.size());
+        Grid g2(8, 10, 1.0f);
+        l2.apply_to_grid(g2.d.data(), 8, 10, Vector3(-4, 0, -4), 1.0f);
+        check(ok2 && l2.primitive_count() == 1 && l2.primitive_time(0) == 0.0 &&
+              std::abs(g2.at(4, 5, 4) - (-2.0f)) < 1e-4f, "edits.legacy_v2_loads");
+    }
+
     // Auto-bake past MAX_PRIMITIVES keeps the store bounded.
     VividVoxelEdits many;
     for (int i = 0; i <= VividVoxelEdits::MAX_PRIMITIVES; i++) many.carve_sphere(Vector3((float)i * 0.25f, 0, 0), 1.0f);

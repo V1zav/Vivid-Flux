@@ -214,9 +214,9 @@ public:
     // Hard CSG brushes. Coordinates are WORLD space — a brush that straddles a chunk border is
     // applied to each chunk it touches, and each stores only its own lattice points.
     // Returns the world voxel AABB written, so the caller can mark the bricks it dirtied.
-    VividEditBounds carve_sphere(const Vector3 &p_center, float p_radius);
+    VividEditBounds carve_sphere(const Vector3 &p_center, float p_radius, double p_time = 0.0);
     VividEditBounds carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
-                              const Basis &p_basis = Basis());
+                              const Basis &p_basis = Basis(), double p_time = 0.0);
     bool has_edits() const { return !edits.is_empty(); }
     uint32_t get_edit_revision() const { return edits.revision(); }
 

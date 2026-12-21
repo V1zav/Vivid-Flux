@@ -97,6 +97,7 @@ void VividTerrainManager::_ready() {
     VIVID_LOG("[TERRAIN] _ready() called");
 
     is_editor_mode = Engine::get_singleton()->is_editor_hint();
+    if (!is_editor_mode) _load_world_clock();
 
     // PROFESSIONAL NOTE (voxelization fix): _process must be enabled here.
     // Previously set_process(true) was only called from generator.pregenerate_world(),
@@ -189,14 +190,20 @@ void VividTerrainManager::start_generation() {
 // All subsystem calls are sequential on main thread.
 // ========================================================================
 void VividTerrainManager::_process(double delta) {
-    (void)delta;
-
     if (is_editor_mode) {
         process_deferred_jobs();
         return;
     }
 
     if (!is_inside_tree()) return;
+
+    // WORLD-CLOCK
+    world_time += delta * (double)time_scale;
+    clock_save_accum += delta;
+    if (clock_save_accum >= CLOCK_SAVE_PERIOD) {
+        clock_save_accum = 0.0;
+        _save_world_clock();
+    }
 
     VIVID_PROF_FRAME();
     VIVID_PROF_SCOPE(TERRAIN);
@@ -636,11 +643,25 @@ void VividTerrainManager::set_seed(int p_seed) {
     // Flush cuts under the OLD seed: the reset below tears the chunks down after `seed` has
     // already changed, and they would otherwise be written into the new world's folder.
     persist_all_voxel_edits();
+    _save_world_clock();
 
     seed = p_seed;
     _current_seed = new_seed;
+    _load_world_clock();
 
     _reset_terrain_for_new_seed(new_seed);
+}
+
+void VividTerrainManager::_load_world_clock() {
+    double t = 0.0;
+    world_time = (save_system && save_system->load_world_clock(seed, t)) ? t : 0.0;
+    clock_save_accum = 0.0;
+    VIVID_LOG("[CLOCK] world ", (int64_t)seed, " time ", world_time, " s");
+}
+
+void VividTerrainManager::_save_world_clock() {
+    if (!save_system || is_editor_mode) return;
+    save_system->save_world_clock(seed, world_time);
 }
 
 void VividTerrainManager::set_render_distance(int distance) {
@@ -984,10 +1005,11 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
             // shallow slab and re-open the seam.
             sv->require_floor_y(required_floor);
 
+            // EDIT-TIME: every chunk's copy of one brush carries the same world-clock stamp.
             if (p_shape == BRUSH_BOX) {
-                sv->carve_box(p_center, p_extents, p_basis);
+                sv->carve_box(p_center, p_extents, p_basis, world_time);
             } else {
-                sv->carve_sphere(p_center, p_extents.x);
+                sv->carve_sphere(p_center, p_extents.x, world_time);
             }
 
             // Timestamp for the latency read-out. Overwrites any earlier pending entry, so
@@ -1157,6 +1179,7 @@ void VividTerrainManager::begin_shutdown() {
     // EDIT-PERSIST: last moment the chunks can still reach the manager. On a window close this
     // runs before any chunk leaves the tree, so their own EXIT_TREE save would find no manager.
     persist_all_voxel_edits();
+    _save_world_clock();
 
     int detached = 0;
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
@@ -1230,6 +1253,10 @@ void VividTerrainManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_terrain_material"), &VividTerrainManager::get_terrain_material);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "terrain_material", PROPERTY_HINT_RESOURCE_TYPE, "Material"), "set_terrain_material", "get_terrain_material");
 
+    ClassDB::bind_method(D_METHOD("get_world_time"), &VividTerrainManager::get_world_time);
+    ClassDB::bind_method(D_METHOD("set_time_scale", "p_scale"), &VividTerrainManager::set_time_scale);
+    ClassDB::bind_method(D_METHOD("get_time_scale"), &VividTerrainManager::get_time_scale);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "time_scale", PROPERTY_HINT_RANGE, "0,4,0.01"), "set_time_scale", "get_time_scale");
     ClassDB::bind_method(D_METHOD("set_seed", "p_seed"), &VividTerrainManager::set_seed);
     ClassDB::bind_method(D_METHOD("get_seed"), &VividTerrainManager::get_seed);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "seed", PROPERTY_HINT_RANGE, "0,999999,1"), "set_seed", "get_seed");

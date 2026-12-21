@@ -79,7 +79,7 @@ VividEditBounds VividVoxelEdits::sphere_bounds(const Vector3 &p_center, float p_
 }
 
 VividEditBounds VividVoxelEdits::carve_sphere(const Vector3 &p_center, float p_radius,
-                                             const VividEditBounds &p_clip) {
+                                             const VividEditBounds &p_clip, double p_time) {
     VividEditBounds b = sphere_bounds(p_center, p_radius);
     if (!clip_to(b, p_clip)) return b;
 
@@ -88,6 +88,7 @@ VividEditBounds VividVoxelEdits::carve_sphere(const Vector3 &p_center, float p_r
     prim.center = p_center;
     prim.half = Vector3(p_radius, p_radius, p_radius);
     prim.bounds = b;
+    prim.time = p_time;
     std::lock_guard<std::mutex> lock(mutex);
     add_primitive(prim);
     return b;
@@ -118,7 +119,8 @@ VividEditBounds VividVoxelEdits::box_bounds(const Vector3 &p_center, const Vecto
 }
 
 VividEditBounds VividVoxelEdits::carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
-                                          const Basis &p_basis, const VividEditBounds &p_clip) {
+                                          const Basis &p_basis, const VividEditBounds &p_clip,
+                                          double p_time) {
     VividEditBounds b = box_bounds(p_center, p_half_extents, p_basis);
     if (!clip_to(b, p_clip)) return b;
 
@@ -129,6 +131,7 @@ VividEditBounds VividVoxelEdits::carve_box(const Vector3 &p_center, const Vector
     prim.basis = p_basis;
     prim.inv_basis = p_basis.inverse();
     prim.bounds = b;
+    prim.time = p_time;
     std::lock_guard<std::mutex> lock(mutex);
     add_primitive(prim);
     return b;
@@ -154,6 +157,7 @@ void VividVoxelEdits::add_primitive(Primitive &p_prim) {
     }
     if ((float)p_prim.bounds.min_voxel.y < floor_y) floor_y = (float)p_prim.bounds.min_voxel.y;
     prims.push_back(p_prim);
+    if (p_prim.time > latest_time_) latest_time_ = p_prim.time;
     if ((int)prims.size() > MAX_PRIMITIVES) bake_locked();
     revision_counter++;
 }
@@ -179,6 +183,16 @@ void VividVoxelEdits::bake_primitives() {
     revision_counter++;
 }
 
+double VividVoxelEdits::latest_time() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return latest_time_;
+}
+
+double VividVoxelEdits::primitive_time(int p_index) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return (p_index >= 0 && p_index < (int)prims.size()) ? prims[(size_t)p_index].time : 0.0;
+}
+
 int VividVoxelEdits::primitive_count() const {
     std::lock_guard<std::mutex> lock(mutex);
     return (int)prims.size();
@@ -198,6 +212,7 @@ void VividVoxelEdits::clear() {
     std::lock_guard<std::mutex> lock(mutex);
     overrides.clear();
     prims.clear();
+    latest_time_ = 0.0;
     floor_y = 3.4028235e38f;
     revision_counter++;
 }
@@ -210,10 +225,13 @@ uint32_t VividVoxelEdits::revision() const {
 namespace {
 constexpr uint32_t EDITS_MAGIC_V1 = 0x31454656u; // "VFE1" little-endian: samples only
 constexpr uint32_t EDITS_MAGIC_V2 = 0x32454656u; // "VFE2": primitives + samples
+constexpr uint32_t EDITS_MAGIC_V3 = 0x33454656u; // "VFE3": + latest_time, per-primitive time
 constexpr size_t EDITS_HEADER_V1 = 4 + 4 + 4 + 4;
 constexpr size_t EDITS_HEADER_V2 = 4 + 4 + 4 + 4 + 4;
+constexpr size_t EDITS_HEADER_V3 = 4 + 4 + 4 + 8 + 4 + 4;
 constexpr size_t EDITS_RECORD = 8 + 4;
-constexpr size_t EDITS_PRIM_RECORD = 4 + 12 + 12 + 36 + 24;
+constexpr size_t EDITS_PRIM_RECORD_V2 = 4 + 12 + 12 + 36 + 24;
+constexpr size_t EDITS_PRIM_RECORD_V3 = EDITS_PRIM_RECORD_V2 + 8;
 
 template <typename T>
 inline void put(uint8_t *&p, T v) {
@@ -234,12 +252,13 @@ inline bool finite3(const Vector3 &v) {
 
 std::vector<uint8_t> VividVoxelEdits::serialize() const {
     std::lock_guard<std::mutex> lock(mutex);
-    std::vector<uint8_t> out(EDITS_HEADER_V2 + prims.size() * EDITS_PRIM_RECORD +
+    std::vector<uint8_t> out(EDITS_HEADER_V3 + prims.size() * EDITS_PRIM_RECORD_V3 +
                              overrides.size() * EDITS_RECORD);
     uint8_t *p = out.data();
-    put<uint32_t>(p, EDITS_MAGIC_V2);
-    put<uint32_t>(p, 2u);
+    put<uint32_t>(p, EDITS_MAGIC_V3);
+    put<uint32_t>(p, 3u);
     put<float>(p, floor_y);
+    put<double>(p, latest_time_);
     put<uint32_t>(p, (uint32_t)prims.size());
     put<uint32_t>(p, (uint32_t)overrides.size());
     for (const Primitive &q : prims) {
@@ -250,6 +269,7 @@ std::vector<uint8_t> VividVoxelEdits::serialize() const {
             for (int c = 0; c < 3; c++) put<float>(p, q.basis[r][c]);
         put<int32_t>(p, q.bounds.min_voxel.x); put<int32_t>(p, q.bounds.min_voxel.y); put<int32_t>(p, q.bounds.min_voxel.z);
         put<int32_t>(p, q.bounds.max_voxel.x); put<int32_t>(p, q.bounds.max_voxel.y); put<int32_t>(p, q.bounds.max_voxel.z);
+        put<double>(p, q.time);
     }
     for (const auto &kv : overrides) {
         put<int64_t>(p, kv.first);
@@ -266,6 +286,8 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size) {
     const float floor = get<float>(p);
 
     uint32_t prim_count = 0, count = 0;
+    double latest = 0.0;
+    bool has_times = false;
     if (magic == EDITS_MAGIC_V1 && version == 1) {
         count = get<uint32_t>(p);
         if (p_size != EDITS_HEADER_V1 + (size_t)count * EDITS_RECORD) return false;
@@ -273,7 +295,17 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size) {
         if (p_size < EDITS_HEADER_V2) return false;
         prim_count = get<uint32_t>(p);
         count = get<uint32_t>(p);
-        if (p_size != EDITS_HEADER_V2 + (size_t)prim_count * EDITS_PRIM_RECORD + (size_t)count * EDITS_RECORD) {
+        if (p_size != EDITS_HEADER_V2 + (size_t)prim_count * EDITS_PRIM_RECORD_V2 + (size_t)count * EDITS_RECORD) {
+            return false;
+        }
+    } else if (magic == EDITS_MAGIC_V3 && version == 3) {
+        if (p_size < EDITS_HEADER_V3) return false;
+        latest = get<double>(p);
+        prim_count = get<uint32_t>(p);
+        count = get<uint32_t>(p);
+        has_times = true;
+        if (!std::isfinite(latest) ||
+            p_size != EDITS_HEADER_V3 + (size_t)prim_count * EDITS_PRIM_RECORD_V3 + (size_t)count * EDITS_RECORD) {
             return false;
         }
     } else {
@@ -292,6 +324,10 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size) {
             for (int c = 0; c < 3; c++) q.basis[r][c] = get<float>(p);
         q.bounds.min_voxel.x = get<int32_t>(p); q.bounds.min_voxel.y = get<int32_t>(p); q.bounds.min_voxel.z = get<int32_t>(p);
         q.bounds.max_voxel.x = get<int32_t>(p); q.bounds.max_voxel.y = get<int32_t>(p); q.bounds.max_voxel.z = get<int32_t>(p);
+        if (has_times) {
+            q.time = get<double>(p);
+            if (!std::isfinite(q.time)) return false;
+        }
         q.bounds.valid = q.bounds.min_voxel.x <= q.bounds.max_voxel.x &&
                          q.bounds.min_voxel.y <= q.bounds.max_voxel.y &&
                          q.bounds.min_voxel.z <= q.bounds.max_voxel.z;
@@ -315,6 +351,8 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size) {
     std::lock_guard<std::mutex> lock(mutex);
     overrides.swap(loaded);
     prims.swap(loaded_prims);
+    latest_time_ = latest;
+    for (const Primitive &q : prims) latest_time_ = std::max(latest_time_, q.time);
     floor_y = floor;
     revision_counter++;
     return true;

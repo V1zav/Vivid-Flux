@@ -74,8 +74,11 @@ public:
     // every remesh of that chunk, forever, for samples that are not in its grid.
 
     // Explosion / spell impact. Sphere SDF: smooth surface, hard rim where it meets rock.
+    // p_time: world-clock seconds when the brush landed (EDIT-TIME, VividTerrainManager's
+    // world clock). Stored with the primitive; the basis for rewinding edits later.
     VividEditBounds carve_sphere(const Vector3 &p_center, float p_radius,
-                                 const VividEditBounds &p_clip = VividEditBounds());
+                                 const VividEditBounds &p_clip = VividEditBounds(),
+                                 double p_time = 0.0);
 
     // Blade cut / slab removal. Box SDF: flat faces, hard 90-degree edges. This is the brush the
     // art direction wants for weapon cuts — a sphere can only ever leave a rounded crater,
@@ -86,7 +89,8 @@ public:
     // the thing being evaluated. Identity basis gives the axis-aligned case.
     VividEditBounds carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
                               const Basis &p_basis = Basis(),
-                              const VividEditBounds &p_clip = VividEditBounds());
+                              const VividEditBounds &p_clip = VividEditBounds(),
+                              double p_time = 0.0);
 
     // ===== FOOTPRINT =====
     // The lattice AABB a brush WOULD write, without writing it. The manager needs a brush's
@@ -103,6 +107,12 @@ public:
     // Stored records: primitives + baked lattice samples.
     int edit_count() const;
     int primitive_count() const;
+    // Latest brush time ever added to this store (survives baking and save/load). The world
+    // clock is raised to at least this on restore, so a brush after a crash-without-clock-save
+    // can never be stamped EARLIER than one already on disk.
+    double latest_time() const;
+    // Stamp of primitive i (tests / future rewind). 0 for out-of-range.
+    double primitive_time(int p_index) const;
     // Bakes every primitive into lattice samples (identical result at scale 1). Called
     // automatically past MAX_PRIMITIVES; public for tests.
     void bake_primitives();
@@ -163,10 +173,11 @@ public:
     uint32_t revision() const;
 
     // ===== PERSISTENCE (EDIT-PERSIST) =====
-    // Flat little-endian blob, version 2: magic 'VFE2', u32 version, f32 floor_y,
-    // u32 primitive count, u32 sample count, then primitives (u32 shape, f32 centre[3],
-    // f32 half[3], f32 basis[9], i32 bounds[6]) and samples (i64 packed key, f32 value).
-    // Version 1 ('VFE1': samples only) is still read. Godot-free on purpose: compression and
+    // Flat little-endian blob, version 3: magic 'VFE3', u32 version, f32 floor_y,
+    // f64 latest_time, u32 primitive count, u32 sample count, then primitives (u32 shape,
+    // f32 centre[3], f32 half[3], f32 basis[9], i32 bounds[6], f64 time) and samples
+    // (i64 packed key, f32 value). Versions 1 ('VFE1': samples only) and 2 ('VFE2': no
+    // times — loaded with time 0) are still read. Godot-free on purpose: compression and
     // file I/O belong to the caller.
     std::vector<uint8_t> serialize() const;
     // Replaces the whole store. Rejects anything that is not a well-formed v1/v2 blob and
@@ -194,12 +205,14 @@ private:
         Basis basis;           // box orientation
         Basis inv_basis;       // derived, not stored
         VividEditBounds bounds; // lattice AABB this primitive may write (already clipped)
+        double time = 0.0;      // world-clock seconds (EDIT-TIME); not part of same_as()
         float sdf(const Vector3 &p) const;
         bool same_as(const Primitive &o) const;
     };
     void add_primitive(Primitive &p_prim); // caller holds the lock
     void bake_locked();
     std::vector<Primitive> prims;
+    double latest_time_ = 0.0;
 
     std::unordered_map<int64_t, float> overrides;
     // Tracked incrementally rather than scanned: apply_to_grid already walks the whole map, and

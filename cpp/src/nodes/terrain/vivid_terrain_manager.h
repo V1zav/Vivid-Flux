@@ -219,6 +219,27 @@ private:
     // Chunks whose post-deformation remesh has not landed yet, and when the brush fired.
     HashMap<Vector2i, uint64_t> deform_pending_usec;
 public:
+    // ===== WORLD CLOCK (WORLD-CLOCK, 2026-12-21) =====
+    // Game-time seconds of THIS world: advances by delta * time_scale in _process (so it stops
+    // while the tree is paused and never runs in the editor), is saved per seed in
+    // world_clock.json (seed switch, shutdown, every CLOCK_SAVE_PERIOD s) and stamps every
+    // terrain edit (EDIT-TIME). One clock for the world — future time-scale fields, run
+    // pressure and rewind read it instead of keeping their own timers.
+    double world_time = 0.0;
+    float time_scale = 1.0f;
+    static constexpr double CLOCK_SAVE_PERIOD = 10.0;
+    double get_world_time() const { return world_time; }
+    void set_time_scale(float p_scale) { time_scale = p_scale < 0.0f ? 0.0f : p_scale; }
+    float get_time_scale() const { return time_scale; }
+    // Monotonic guard: an edit restored from disk stamped later than the clock (clock file
+    // older than the edits, e.g. after a crash) pulls the clock forward, so new edits always
+    // sort after old ones.
+    void observe_edit_time(double p_time) { if (p_time > world_time) world_time = p_time; }
+private:
+    double clock_save_accum = 0.0;
+    void _load_world_clock();
+    void _save_world_clock();
+public:
     void set_use_voxel_mode(bool p_enabled);
     bool get_use_voxel_mode() const { return use_voxel_mode; }
 

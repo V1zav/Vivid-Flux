@@ -1033,6 +1033,37 @@ bool VividWorldSaveSystem::save_voxel_deltas(int64_t seed, const Vector2i &coord
     return true;
 }
 
+bool VividWorldSaveSystem::save_world_clock(int64_t seed, double p_world_time) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const String dir = get_world_dir(seed);
+    if (!_ensure_directory(dir)) return false;
+    Dictionary d;
+    d["version"] = 1;
+    d["world_time"] = p_world_time;
+    Ref<FileAccess> f = FileAccess::open(dir + String("world_clock.json"), FileAccess::WRITE);
+    if (f.is_null()) {
+        VIVID_ERR("[CLOCK] cannot write world_clock.json for seed ", seed);
+        return false;
+    }
+    f->store_string(JSON::stringify(d));
+    f->close();
+    return true;
+}
+
+bool VividWorldSaveSystem::load_world_clock(int64_t seed, double &r_world_time) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const String path = get_world_dir(seed) + String("world_clock.json");
+    if (!FileAccess::file_exists(path)) return false;
+    const Variant v = JSON::parse_string(FileAccess::get_file_as_string(path));
+    if (v.get_type() != Variant::DICTIONARY) return false;
+    const Dictionary d = v;
+    if (!d.has("world_time")) return false;
+    const double t = d["world_time"];
+    if (!std::isfinite(t) || t < 0.0) return false;
+    r_world_time = t;
+    return true;
+}
+
 std::vector<Vector2i> VividWorldSaveSystem::list_voxel_delta_chunks(int64_t seed) {
     std::lock_guard<std::mutex> lock(io_mutex);
     std::vector<Vector2i> out;

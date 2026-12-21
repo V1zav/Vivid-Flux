@@ -235,6 +235,7 @@ void VividSparseVoxelChunk::restore_edits() {
     if (!terrain_manager->persistence.load_voxel_edits(terrain_manager->seed, chunk_coords, raw)) return;
     if (edits.deserialize(raw.data(), raw.size())) {
         persisted_edit_revision = edits.revision();
+        terrain_manager->observe_edit_time(edits.latest_time()); // EDIT-TIME monotonic guard
         VIVID_LOG("[EDIT-PERSIST] restored chunk ", chunk_coords, " edits=", edits.edit_count());
     } else {
         VIVID_ERR("[EDIT-PERSIST] chunk ", chunk_coords, ": saved edit file is not a valid edit store; ignored");
@@ -257,15 +258,15 @@ VividEditBounds VividSparseVoxelChunk::_sampled_region() const {
     return r;
 }
 
-VividEditBounds VividSparseVoxelChunk::carve_sphere(const Vector3 &p_center, float p_radius) {
-    const VividEditBounds b = edits.carve_sphere(p_center, p_radius, _sampled_region());
+VividEditBounds VividSparseVoxelChunk::carve_sphere(const Vector3 &p_center, float p_radius, double p_time) {
+    const VividEditBounds b = edits.carve_sphere(p_center, p_radius, _sampled_region(), p_time);
     _mark_dirty_bricks(b);
     return b;
 }
 
 VividEditBounds VividSparseVoxelChunk::carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
-                                                const Basis &p_basis) {
-    const VividEditBounds b = edits.carve_box(p_center, p_half_extents, p_basis, _sampled_region());
+                                                const Basis &p_basis, double p_time) {
+    const VividEditBounds b = edits.carve_box(p_center, p_half_extents, p_basis, _sampled_region(), p_time);
     _mark_dirty_bricks(b);
     return b;
 }

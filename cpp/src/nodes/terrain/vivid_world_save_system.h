@@ -174,6 +174,9 @@ public:
     // PROFESSIONAL NOTE: Загружает воксельные дельты для чанка
     // Возвращает пустой PackedByteArray если файл не существует
     PackedByteArray load_voxel_deltas(int64_t seed, const Vector2i &coords);
+    // WORLD-CLOCK: world_clock.json {"version":1,"world_time":seconds}. Not bound.
+    bool save_world_clock(int64_t seed, double p_world_time);
+    bool load_world_clock(int64_t seed, double &r_world_time);
     // Chunk coords that have a voxel_deltas file (one directory listing). Not bound.
     std::vector<Vector2i> list_voxel_delta_chunks(int64_t seed);
     
