@@ -20,6 +20,8 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <cmath>
 #include "../../core/vivid_log.h"
+#include "../../core/vivid_input.h"
+#include "../../core/vivid_settings.h"
 
 using namespace godot;
 
@@ -119,6 +121,18 @@ void VividPlayer::_bind_methods() {
 void VividPlayer::_ready() {
     if (Engine::get_singleton()->is_editor_hint()) return;
 
+    // INPUT-ACTIONS / SETTINGS-CFG: gameplay actions + user bindings, then user control
+    // settings over the inspector values (the inspector value is the default).
+    vivid_input::setup();
+    if (!vivid_settings::has("controls", "mouse_sensitivity")) {
+        // First run: put the current values in the file so they are visible and editable.
+        vivid_settings::set("controls", "mouse_sensitivity", sensitivity);
+        vivid_settings::set("controls", "look_stick_speed", look_stick_speed);
+        vivid_settings::save();
+    }
+    sensitivity = (float)vivid_settings::get("controls", "mouse_sensitivity", sensitivity);
+    look_stick_speed = (float)vivid_settings::get("controls", "look_stick_speed", look_stick_speed);
+
     camera = memnew(Camera3D);
     camera->set_name("PlayerCamera");
     add_child(camera);
@@ -162,8 +176,10 @@ void VividPlayer::_ready() {
 void VividPlayer::_input(const Ref<InputEvent> &event) {
     if (event.is_null()) return;
 
-    // Выход из режима захвата на Esc
-    if (event->is_action_pressed("ui_cancel")) {
+    namespace act = vivid_input;
+
+    // Toggle mouse capture (Esc / Start).
+    if (event->is_action_pressed(act::TOGGLE_MOUSE)) {
         Input *i = Input::get_singleton();
         i->set_mouse_mode(i->get_mouse_mode() == Input::MOUSE_MODE_CAPTURED ? 
                           Input::MOUSE_MODE_VISIBLE : Input::MOUSE_MODE_CAPTURED);
@@ -180,45 +196,35 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
         camera_rotation_x = CLAMP(camera_rotation_x, -Math_PI / 2.1f, Math_PI / 2.1f);
     }
 
-    // Attack (LMB) / cast magic (RMB).
-    Ref<InputEventMouseButton> mb = event;
-    if (mb.is_valid() && mb->is_pressed()) {
-        if (mb->get_button_index() == MOUSE_BUTTON_LEFT) start_attack();
-        else if (mb->get_button_index() == MOUSE_BUTTON_RIGHT) cast_magic();
-    }
-
-    // Debug teleport / HUD hotkeys (edge-triggered).
-    Ref<InputEventKey> key = event;
-    if (key.is_valid() && key->is_pressed() && !key->is_echo()) {
-        switch (key->get_keycode()) {
-            case KEY_1: _teleport_to_nearest_biome(0); break; // Plains
-            case KEY_2: _teleport_to_nearest_biome(1); break; // Hills
-            case KEY_3: _teleport_to_nearest_biome(2); break; // Mountains
-            case KEY_H: show_debug_hud = !show_debug_hud; break;
-            case KEY_E: _try_interact(); break;              // interact (pick up loot / POI)
-            case KEY_F: cast_wall(); break;                  // magic form 2: conjure a wall
-            case KEY_C: cast_element = (cast_element + 1) % 5; break; // cycle element (VFX colour/form)
-            case KEY_Q: start_dash(); break;                 // dash / dodge (i-frames while dashing)
-            case KEY_X: extract_run(); break;                // TEMP extract stub (no Hub yet)
-            case KEY_Z: abort_run(); break;                  // TEMP fail-run stub
-            case KEY_G: _debug_deform(false); break;         // DEBUG: carve a sphere (explosion)
-            case KEY_J: _debug_deform(true); break;          // DEBUG: carve a slab (blade cut)
-            case KEY_0: { // teleport to world origin at a safe height
-                _ensure_terrain_manager();
-                float h = 20.0f;
-                if (terrain_manager && terrain_manager->get_biome_data().is_valid())
-                    h = terrain_manager->get_biome_data()->calculate_height(0.0f, 0.0f) + 3.0f;
-                set_global_position(Vector3(0.0f, h, 0.0f));
-            } break;
-            case KEY_T: { // unstuck: pop to a safe height above current XZ
-                _ensure_terrain_manager();
-                Vector3 p = get_global_position();
-                if (terrain_manager && terrain_manager->get_biome_data().is_valid()) {
-                    float h = terrain_manager->get_biome_data()->calculate_height(p.x, p.z) + 3.0f;
-                    set_global_position(Vector3(p.x, h, p.z));
-                }
-            } break;
-            default: break;
+    // Edge-triggered actions (is_action_pressed without echo: one fire per press).
+    if (event->is_action_pressed(act::ATTACK)) start_attack();
+    else if (event->is_action_pressed(act::CAST)) cast_magic();
+    else if (event->is_action_pressed(act::INTERACT)) _try_interact();          // pick up loot / POI
+    else if (event->is_action_pressed(act::CAST_WALL)) cast_wall();             // magic form 2
+    else if (event->is_action_pressed(act::CYCLE_ELEMENT)) cast_element = (cast_element + 1) % 5; // debt #31
+    else if (event->is_action_pressed(act::DASH)) start_dash();                 // i-frames while dashing
+    else if (event->is_action_pressed(act::EXTRACT)) extract_run();             // TEMP stub (no Hub yet)
+    else if (event->is_action_pressed(act::ABORT_RUN)) abort_run();             // TEMP fail-run stub
+    else if (event->is_action_pressed(act::DEBUG_HUD)) show_debug_hud = !show_debug_hud;
+    else if (event->is_action_pressed(act::DEBUG_TP_PLAINS)) _teleport_to_nearest_biome(0);
+    else if (event->is_action_pressed(act::DEBUG_TP_HILLS)) _teleport_to_nearest_biome(1);
+    else if (event->is_action_pressed(act::DEBUG_TP_MOUNTAINS)) _teleport_to_nearest_biome(2);
+    else if (event->is_action_pressed(act::DEBUG_CARVE)) _debug_deform(false);  // sphere (explosion)
+    else if (event->is_action_pressed(act::DEBUG_CUT)) _debug_deform(true);     // slab (blade cut)
+    else if (event->is_action_pressed(act::DEBUG_TP_ORIGIN)) {
+        // Teleport to world origin at a safe height.
+        _ensure_terrain_manager();
+        float h = 20.0f;
+        if (terrain_manager && terrain_manager->get_biome_data().is_valid())
+            h = terrain_manager->get_biome_data()->calculate_height(0.0f, 0.0f) + 3.0f;
+        set_global_position(Vector3(0.0f, h, 0.0f));
+    } else if (event->is_action_pressed(act::DEBUG_UNSTUCK)) {
+        // Unstuck: pop to a safe height above current XZ.
+        _ensure_terrain_manager();
+        Vector3 p = get_global_position();
+        if (terrain_manager && terrain_manager->get_biome_data().is_valid()) {
+            float h = terrain_manager->get_biome_data()->calculate_height(p.x, p.z) + 3.0f;
+            set_global_position(Vector3(p.x, h, p.z));
         }
     }
 }
@@ -229,15 +235,22 @@ void VividPlayer::_physics_process(double delta) {
     Input* input = Input::get_singleton();
     Vector3 velocity = get_velocity();
     
-    // Ввод движения (использует Input Map)
-    Vector2 input_dir = input->get_vector("ui_left", "ui_right", "ui_up", "ui_down");
+    // Movement / look through gameplay actions (INPUT-ACTIONS), never ui_* or raw keys.
+    namespace act = vivid_input;
+    Vector2 input_dir = input->get_vector(act::MOVE_LEFT, act::MOVE_RIGHT, act::MOVE_FORWARD, act::MOVE_BACK);
+    const Vector2 look = input->get_vector(act::LOOK_LEFT, act::LOOK_RIGHT, act::LOOK_UP, act::LOOK_DOWN);
+    if (look.length_squared() > 0.0f) {
+        rotate_y(-look.x * look_stick_speed * (float)delta);
+        camera_rotation_x = CLAMP(camera_rotation_x - look.y * look_stick_speed * (float)delta,
+                                  -Math_PI / 2.1f, Math_PI / 2.1f);
+    }
     Vector3 direction = (get_transform().basis.xform(Vector3(input_dir.x, 0, input_dir.y))).normalized();
 
     // Гравитация и Прыжок
     if (!is_on_floor()) {
         velocity.y -= gravity * (float)delta;
     } else {
-        if (input->is_action_just_pressed("ui_accept")) {
+        if (input->is_action_just_pressed(act::JUMP)) {
             velocity.y = jump_velocity;
         } else {
             velocity.y = -0.1f; // Прижим к полу
@@ -259,7 +272,7 @@ void VividPlayer::_physics_process(double delta) {
         velocity.z = dash_dir.z * dash_speed;
     } else {
         // Sprint: hold Shift for a faster ground speed (a run-pacing knob, not a new system).
-        bool sprinting = input->is_physical_key_pressed(KEY_SHIFT) && input_dir.length() > 0.01f;
+        bool sprinting = input->is_action_pressed(act::SPRINT) && input_dir.length() > 0.01f;
         float move_speed = speed * (sprinting ? sprint_multiplier : 1.0f);
 
         // Интерполяция движения (Lerp)

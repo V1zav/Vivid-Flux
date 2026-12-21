@@ -30,6 +30,7 @@
 #include <godot_cpp/godot.hpp>
 #include <godot_cpp/variant/utility_functions.hpp> // Для print
 #include "vivid_log.h"
+#include "vivid_settings.h"
 
 using namespace godot;
 
@@ -80,6 +81,7 @@ void uninitialize_vivid_flux_module(ModuleInitializationLevel p_level) {
         return;
     }
     // Flush and stop the log writer thread while the module is still loaded.
+    vivid_settings::shutdown(); // engine objects must go before the engine does
     vivid_log::shutdown();
 }
 

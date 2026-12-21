@@ -1,4 +1,11 @@
 #include "vivid_self_test.h"
+#include "../core/vivid_input.h"
+#include "../core/vivid_settings.h"
+#include <godot_cpp/classes/dir_access.hpp>
+#include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/input_map.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 
 #ifdef VIVID_VERBOSE
 
@@ -257,6 +264,48 @@ void test_surface_nets_plane() {
     check(bad_wind == 0, "sn.plane_winding_outward", buf);
 }
 
+void test_input_bindings() {
+    // Parser: every token kind, round trip through describe().
+    Vector<Ref<InputEvent>> ev;
+    const bool ok = vivid_input::parse_bindings("key:Q, mouse:2, joy_button:1, joy_axis:3-", ev);
+    String back;
+    for (const Ref<InputEvent> &e : ev) back += (back.is_empty() ? "" : ", ") + vivid_input::describe(e);
+    check(ok && ev.size() == 4 && back == "key:Q, mouse:2, joy_button:1, joy_axis:3-",
+          "input.parse_roundtrip", back.utf8().get_data());
+    check(!vivid_input::parse_bindings("key:NoSuchKey", ev) && ev.is_empty() &&
+          !vivid_input::parse_bindings("joy_axis:2", ev) && !vivid_input::parse_bindings("mouse:0", ev) &&
+          !vivid_input::parse_bindings("pedal:1", ev), "input.parse_rejects_malformed");
+
+    // setup() against a scratch settings file: defaults registered for every action, the file
+    // is written with them, and a user override replaces exactly that action's binding.
+    const String saved_path = vivid_settings::get_path();
+    const String path = "user://selftest_settings.cfg";
+    DirAccess::remove_absolute(ProjectSettings::get_singleton()->globalize_path(path));
+    vivid_settings::set_path(path);
+    vivid_input::reset_for_tests();
+    vivid_input::setup();
+    int missing = 0;
+    InputMap *map = InputMap::get_singleton();
+    for (int i = 0; i < vivid_input::action_count(); i++) {
+        if (!map->has_action(vivid_input::action_name(i)) || map->action_get_events(vivid_input::action_name(i)).is_empty()) missing++;
+    }
+    check(missing == 0, "input.defaults_registered");
+    check(FileAccess::file_exists(path) && vivid_settings::get("input", "dash", String()) == String("key:Q, joy_button:1"),
+          "input.defaults_written_to_settings");
+
+    vivid_settings::set("input", "dash", "key:K");
+    vivid_settings::save();
+    vivid_settings::reset();
+    vivid_input::reset_for_tests();
+    vivid_input::setup();
+    const TypedArray<InputEvent> dash = map->action_get_events(vivid_input::DASH);
+    check(dash.size() == 1 && vivid_input::describe(dash[0]) == "key:K", "input.user_override_applied");
+
+    DirAccess::remove_absolute(ProjectSettings::get_singleton()->globalize_path(path));
+    vivid_settings::set_path(saved_path);
+    vivid_input::reset_for_tests();
+}
+
 void test_surface_nets_skirts() {
     // Plane at step 2 (chunk 16 -> 8 cells per side): skirts on the four borders only.
     // The grid is full resolution (halo in samples = world units); the mesher strides it.
@@ -336,6 +385,7 @@ int VividSelfTest::run() {
     test_surface_nets_plane();
     test_surface_nets_bricks_match_full();
     test_surface_nets_skirts();
+    test_input_bindings();
     test_marching_cubes_plane();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);

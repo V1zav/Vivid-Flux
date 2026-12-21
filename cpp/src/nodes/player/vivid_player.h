@@ -32,7 +32,8 @@ private:
     float sprint_multiplier = 1.6f;   // hold Shift → speed * this
     float jump_velocity = 4.5f;
     float gravity = 9.8f;
-    float sensitivity = 0.1f;
+    float sensitivity = 0.1f;          // mouse; user value in settings [controls] mouse_sensitivity
+    float look_stick_speed = 2.5f;     // gamepad right stick, rad/s at full deflection ([controls])
     float interact_range = 3.0f;      // metres for the interact ray
 
     // Dash (dodge): a burst of movement with i-frames — the "уклонился" verb. i-frames matter once
