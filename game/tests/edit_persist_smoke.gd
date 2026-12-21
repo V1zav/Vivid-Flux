@@ -78,6 +78,8 @@ func _initialize() -> void:
 	_manager.set("seed", TEST_SEED)
 	_manager.set("verbose_logging", not args.has("quiet"))
 	root.add_child(scene)
+	if _mode == "burn":
+		current_scene = scene # the player looks the terrain manager up through it, as in the game
 	_player = _find_by_class(scene, "VividPlayer") as Node3D
 
 func _process(delta: float) -> bool:
