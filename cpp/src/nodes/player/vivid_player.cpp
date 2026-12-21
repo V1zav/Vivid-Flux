@@ -98,14 +98,21 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_elements", "p_elements"), &VividPlayer::set_elements);
     ClassDB::bind_method(D_METHOD("get_elements"), &VividPlayer::get_elements);
     ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "elements", PROPERTY_HINT_ARRAY_TYPE, "VividElementData"), "set_elements", "get_elements");
+    ClassDB::bind_method(D_METHOD("set_cast_filter", "p_index"), &VividPlayer::set_cast_filter);
+    ClassDB::bind_method(D_METHOD("get_cast_filter"), &VividPlayer::get_cast_filter);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_filter"), "set_cast_filter", "get_cast_filter");
+    ClassDB::bind_method(D_METHOD("set_filters", "p_filters"), &VividPlayer::set_filters);
+    ClassDB::bind_method(D_METHOD("get_filters"), &VividPlayer::get_filters);
+    ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "filters", PROPERTY_HINT_ARRAY_TYPE, "VividSpellFilter"), "set_filters", "get_filters");
     ClassDB::bind_method(D_METHOD("get_element_data", "p_index"), &VividPlayer::get_element_data);
     ClassDB::bind_method(D_METHOD("get_overload"), &VividPlayer::get_overload);
     ClassDB::bind_method(D_METHOD("get_overload_max"), &VividPlayer::get_overload_max);
     ClassDB::bind_method(D_METHOD("is_overheated"), &VividPlayer::is_overheated);
     // Presentation hook: a GDScript VFX node draws the beam from these endpoints + element (GPU
     // particles / shader). C++ carries no VFX. One emission per straight segment of the path;
-    // segment 0 leaves the caster, the rest leave walls (SPELL-OPTICS).
-    ADD_SIGNAL(MethodInfo("magic_beam", PropertyInfo(Variant::VECTOR3, "from"), PropertyInfo(Variant::VECTOR3, "to"), PropertyInfo(Variant::INT, "element"), PropertyInfo(Variant::INT, "segment")));
+    // segment 0 leaves the caster, the rest leave walls (SPELL-OPTICS). impact = false: the beam ran
+    // out of range in the air.
+    ADD_SIGNAL(MethodInfo("magic_beam", PropertyInfo(Variant::VECTOR3, "from"), PropertyInfo(Variant::VECTOR3, "to"), PropertyInfo(Variant::INT, "element"), PropertyInfo(Variant::INT, "segment"), PropertyInfo(Variant::BOOL, "impact")));
     ADD_SIGNAL(MethodInfo("overheated"));
 
     ClassDB::bind_method(D_METHOD("spawn_at_safe_height", "biome_data"), &VividPlayer::spawn_at_safe_height);
@@ -153,6 +160,20 @@ void VividPlayer::_ready() {
             Ref<VividElementData> e = ResourceLoader::get_singleton()->load(path);
             if (e.is_valid()) elements.push_back(e);
             else VIVID_ERR("[PLAYER] missing element resource ", path);
+        }
+    }
+
+    if (filters.is_empty()) {
+        static const char *const DEFAULT_FILTERS[] = {
+            "res://resources/filters/0_none.tres",
+            "res://resources/filters/1_shatter.tres",
+            "res://resources/filters/2_focus.tres",
+            "res://resources/filters/3_burn.tres",
+        };
+        for (const char *path : DEFAULT_FILTERS) {
+            Ref<VividSpellFilter> f = ResourceLoader::get_singleton()->load(path);
+            if (f.is_valid()) filters.push_back(f);
+            else VIVID_ERR("[PLAYER] missing filter resource ", path);
         }
     }
 
@@ -226,6 +247,8 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     else if (event->is_action_pressed(act::CAST_WALL)) cast_wall();             // magic form 2
     else if (event->is_action_pressed(act::CYCLE_ELEMENT) && !elements.is_empty())
         cast_element = (cast_element + 1) % (int)elements.size();
+    else if (event->is_action_pressed(act::CYCLE_FILTER) && !filters.is_empty())
+        cast_filter = (cast_filter + 1) % (int)filters.size();
     else if (event->is_action_pressed(act::DASH)) start_dash();                 // i-frames while dashing
     else if (event->is_action_pressed(act::EXTRACT)) extract_run();             // TEMP stub (no Hub yet)
     else if (event->is_action_pressed(act::ABORT_RUN)) abort_run();             // TEMP fail-run stub
@@ -443,6 +466,10 @@ void VividPlayer::_update_debug_hud() {
               + (overheat_timer > 0.0f ? "  [OVERHEAT]" : "")
               + "   Element: " + (el.is_valid() ? el->get_element_name() : String("-"))
               + " [" + _key_label(vivid_input::CYCLE_ELEMENT) + "]";
+        if (!filters.is_empty()) {
+            const Ref<VividSpellFilter> f = filters[cast_filter % (int)filters.size()];
+            if (f.is_valid()) text += "   Filter: " + f->get_filter_name() + " [" + _key_label(vivid_input::CYCLE_FILTER) + "]";
+        }
         text += "\nCarrying: " + String::num_int64(run_loot.size()) + " (run loot)";
         // Key hints follow the current bindings (INPUT-ACTIONS), not literals.
         namespace act = vivid_input;
@@ -650,24 +677,46 @@ void VividPlayer::cast_magic() {
     PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
     if (!space) return;
 
-    const Vector3 from = camera->get_global_position();
-    const Vector3 dir = -camera->get_global_transform().basis.get_column(2);
-    const vivid_optics::Trace trace = vivid_optics::trace_beam(
-            space, get_rid(), from, dir, magic_range, magic_damage, get_element_data(cast_element));
+    Ref<VividSpellFilter> filter;
+    if (!filters.is_empty()) filter = filters[cast_filter % (int)filters.size()];
+    if (filter.is_null()) filter.instantiate(); // defaults = the plain beam
 
-    for (const vivid_optics::Hit &h : trace.hits) {
-        // Re-resolve: a target's damage handler may have freed another one.
-        if (Object *target = ObjectDB::get_instance(h.target)) target->call("take_damage", h.damage, this);
+    const Basis view = camera->get_global_transform().basis;
+    const Vector3 from = camera->get_global_position();
+    const Ref<VividElementData> element = get_element_data(cast_element);
+    int segments = 0, targets = 0;
+    for (int b = 0; b < filter->get_beam_count(); b++) {
+        const Vector3 dir = vivid_optics::fan(-view.get_column(2), view.get_column(1), b, filter->get_beam_count(),
+                                              Math::deg_to_rad(filter->get_beam_spread()));
+        const vivid_optics::Trace trace = vivid_optics::trace_beam(
+                space, get_rid(), from, dir, magic_range * filter->get_range_scale(),
+                magic_damage * filter->get_damage_scale(), element);
+        for (const vivid_optics::Hit &h : trace.hits) {
+            // Re-resolve: a target's damage handler may have freed another one.
+            if (Object *target = ObjectDB::get_instance(h.target)) target->call("take_damage", h.damage, this);
+        }
+        for (size_t i = 0; i < trace.segments.size(); i++) {
+            const vivid_optics::Segment &seg = trace.segments[i];
+            // A wall may carry an element that is not in the caster's list: keep the cast's look.
+            const int found = (int)elements.find(seg.element);
+            emit_signal("magic_beam", seg.from, seg.to, found >= 0 ? found : cast_element, (int)i,
+                        seg.end != vivid_optics::Segment::END_RANGE);
+            if (seg.end == vivid_optics::Segment::END_TERRAIN) _burn_terrain(seg.to, filter->get_burn_radius());
+        }
+        segments += (int)trace.segments.size();
+        targets += (int)trace.hits.size();
     }
-    for (size_t i = 0; i < trace.segments.size(); i++) {
-        const vivid_optics::Segment &seg = trace.segments[i];
-        // A wall may carry an element that is not in the caster's list: keep the cast's look.
-        const int found = (int)elements.find(seg.element);
-        emit_signal("magic_beam", seg.from, seg.to, found >= 0 ? found : cast_element, (int)i);
-    }
-    _add_overload(overload_per_cast);
-    VIVID_LOG("[MAGIC] Refraction beam: ", (int)trace.segments.size(), " segment(s), ",
-        (int)trace.hits.size(), " target(s). Overload ", (int)overload, "/", (int)overload_max);
+    _add_overload(overload_per_cast * filter->get_overload_scale());
+    VIVID_LOG("[MAGIC] ", filter->get_filter_name(), " beam: ", segments, " segment(s), ",
+        targets, " hit(s). Overload ", (int)overload, "/", (int)overload_max);
+}
+
+// "Cutting mountains" as a property of the build (SPELLCRAFT §2): the hotter the caster already is,
+// the bigger the bite, up to twice the filter's radius at the cap.
+void VividPlayer::_burn_terrain(const Vector3 &p_at, float p_radius) {
+    if (p_radius <= 0.0f) return;
+    _ensure_terrain_manager();
+    if (terrain_manager) terrain_manager->deform_sphere(p_at, p_radius * (1.0f + overload / overload_max));
 }
 
 // Every cast ends here: heat, cadence, and the lockout when the cap is reached.

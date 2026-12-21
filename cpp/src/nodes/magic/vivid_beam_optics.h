@@ -35,6 +35,7 @@ int refract(int p_rule, const Vector3 &p_dir, const Vector3 &p_normal, const Vec
 struct Segment {
     Vector3 from, to;
     Ref<VividElementData> element;
+    enum End { END_RANGE, END_MEDIUM, END_TERRAIN } end = END_RANGE; // what stopped it
 };
 struct Hit {
     uint64_t target; // ObjectID; damage summed over every segment that crossed the target
@@ -44,6 +45,10 @@ struct Trace {
     std::vector<Segment> segments; // [0] starts at the caster
     std::vector<Hit> hits;
 };
+
+// Direction of beam p_index out of p_count, fanned around p_up with p_spread_rad between
+// neighbours; the fan is centred on p_dir.
+Vector3 fan(const Vector3 &p_dir, const Vector3 &p_up, int p_index, int p_count, float p_spread_rad);
 
 // p_range is the length of the whole optical path: a bounce does not extend it.
 Trace trace_beam(PhysicsDirectSpaceState3D *p_space, const RID &p_caster, const Vector3 &p_from,

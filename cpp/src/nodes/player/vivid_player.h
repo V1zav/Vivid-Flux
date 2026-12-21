@@ -12,6 +12,7 @@
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 #include "../../data/elements/vivid_element_data.h"
+#include "../../data/elements/vivid_spell_filter.h"
 #include <unordered_set>
 #include <cstdint>
 
@@ -83,8 +84,12 @@ private:
     // / attunement can set it later. 0=Light 1=Inferno(fire) 2=Tide(ice) 3=Squall(storm) 4=Monolith(earth).
     int cast_element = 0;                       // index into `elements`
     TypedArray<VividElementData> elements;      // ELEMENT-DATA; empty → DEFAULT_ELEMENTS loaded in _ready
+    // Filter part of the beam spell (SPELLCRAFT §2). One slot, cycled by a key until the workbench.
+    int cast_filter = 0;                        // index into `filters`
+    TypedArray<VividSpellFilter> filters;       // empty → DEFAULT_FILTERS loaded in _ready
     void _update_magic(double delta);
     void _add_overload(float p_cost);
+    void _burn_terrain(const Vector3 &p_at, float p_radius);
 
     // Form 2 — conjured wall (space control). Costs more overload than the beam.
     float wall_distance = 3.5f;         // metres ahead of the player
@@ -149,6 +154,10 @@ public:
     // Element at index (wraps); null if the list is empty. The VFX reads colour/form from it.
     Ref<VividElementData> get_element_data(int p_index) const;
     int get_cast_element() const { return cast_element; }
+    void set_cast_filter(int p_index) { cast_filter = p_index < 0 ? 0 : p_index; }
+    int get_cast_filter() const { return cast_filter; }
+    void set_filters(const TypedArray<VividSpellFilter> &p_filters) { filters = p_filters; }
+    TypedArray<VividSpellFilter> get_filters() const { return filters; }
     float get_overload() const { return overload; }
     float get_overload_max() const { return overload_max; }
     bool is_overheated() const { return overheat_timer > 0.0f; }

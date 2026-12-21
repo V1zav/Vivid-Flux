@@ -1,0 +1,7 @@
+[gd_resource type="VividSpellFilter" format=3]
+
+[resource]
+filter_name = "Focus"
+damage_scale = 1.8
+range_scale = 1.6
+overload_scale = 1.6

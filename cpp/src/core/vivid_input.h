@@ -30,7 +30,8 @@ namespace vivid_input {
 extern const char *const MOVE_LEFT, *const MOVE_RIGHT, *const MOVE_FORWARD, *const MOVE_BACK;
 extern const char *const LOOK_LEFT, *const LOOK_RIGHT, *const LOOK_UP, *const LOOK_DOWN;
 extern const char *const JUMP, *const SPRINT, *const DASH;
-extern const char *const ATTACK, *const CAST, *const CAST_WALL, *const CYCLE_ELEMENT;
+extern const char *const ATTACK, *const CAST, *const CAST_WALL, *const CYCLE_ELEMENT,
+    *const CYCLE_FILTER;
 extern const char *const INTERACT, *const EXTRACT, *const ABORT_RUN, *const TOGGLE_MOUSE;
 extern const char *const DEBUG_HUD, *const DEBUG_TP_PLAINS, *const DEBUG_TP_HILLS,
     *const DEBUG_TP_MOUNTAINS, *const DEBUG_TP_ORIGIN, *const DEBUG_UNSTUCK,

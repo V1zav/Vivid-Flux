@@ -2,6 +2,7 @@
 
 // Данные (Resources) - регистрируем первыми
 #include "../data/elements/vivid_element_data.h"
+#include "../data/elements/vivid_spell_filter.h"
 #include "../data/resources/vivid_biome_data.h"
 #include "../data/resources/vivid_rune.h"
 
@@ -45,6 +46,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     
     // 1. Сначала ресурсы/данные
     ClassDB::register_class<VividElementData>();
+    ClassDB::register_class<VividSpellFilter>();
     ClassDB::register_class<VividBiomeData>();
     ClassDB::register_class<VividRune>();
 

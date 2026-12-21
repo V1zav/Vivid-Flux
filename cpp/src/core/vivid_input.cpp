@@ -28,6 +28,7 @@ const char *const ATTACK = "attack";
 const char *const CAST = "cast";
 const char *const CAST_WALL = "cast_wall";
 const char *const CYCLE_ELEMENT = "cycle_element";
+const char *const CYCLE_FILTER = "cycle_filter";
 const char *const INTERACT = "interact";
 const char *const EXTRACT = "extract";
 const char *const ABORT_RUN = "abort_run";
@@ -66,6 +67,7 @@ const ActionDef ACTIONS[] = {
     { &CAST, "mouse:2, joy_axis:4+" },
     { &CAST_WALL, "key:F, joy_button:3" },
     { &CYCLE_ELEMENT, "key:C, joy_button:14" },
+    { &CYCLE_FILTER, "key:V, joy_button:13" },
     { &INTERACT, "key:E, joy_button:2" },
     { &EXTRACT, "key:X" },
     { &ABORT_RUN, "key:Z" },

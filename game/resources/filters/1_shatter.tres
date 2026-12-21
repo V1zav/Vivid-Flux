@@ -1,0 +1,9 @@
+[gd_resource type="VividSpellFilter" format=3]
+
+[resource]
+filter_name = "Shatter"
+beam_count = 3
+beam_spread = 9.0
+damage_scale = 0.5
+range_scale = 0.8
+overload_scale = 1.2

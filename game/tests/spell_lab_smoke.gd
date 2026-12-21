@@ -1,6 +1,7 @@
 extends SceneTree
 ## SPELL-OPTICS end to end, in scenes/levels/spell_lab.tscn: conjure a wall of each element, fire
-## the Light beam into it, check the path (magic_beam segments) and who was hit.
+## the Light beam into it, check the path (magic_beam segments) and who was hit. Then each filter
+## without a wall.
 ##   Godot_console.exe --headless --fixed-fps 60 --path . -s res://tests/spell_lab_smoke.gd
 ##   ... -- shot   (rendered, no --headless) also saves logs/lab_<element>.png
 ## Exit code = number of failed checks.
@@ -29,8 +30,8 @@ func _initialize() -> void:
 	root.add_child(_lab)
 	current_scene = _lab # cast_wall adds the wall to the current scene
 	_player = _lab.get_node("VividPlayer")
-	_player.connect("magic_beam", func(from, to, element, segment):
-		_segments.append({from = from, to = to, element = element, segment = segment}))
+	_player.connect("magic_beam", func(from, to, element, segment, impact):
+		_segments.append({from = from, to = to, element = element, segment = segment, impact = impact}))
 
 func _physics_process(_delta: float) -> bool:
 	_frame += 1
@@ -38,7 +39,10 @@ func _physics_process(_delta: float) -> bool:
 	if t < 0:
 		return false
 	var element := t / PERIOD
-	if element >= NAMES.size():
+	if element == NAMES.size():
+		_filters(t % PERIOD)
+		return false
+	if element > NAMES.size():
 		print("SPELL LAB: %d failed" % _failed)
 		quit(_failed)
 		return false
@@ -60,6 +64,20 @@ func _physics_process(_delta: float) -> bool:
 			if _shot:
 				root.get_viewport().get_texture().get_image().save_png("res://logs/lab_%s.png" % NAMES[element])
 	return false
+
+# None, Shatter, Focus: one shot each, far enough apart for the overload to vent.
+func _filters(t: int) -> void:
+	if t % 150 != 0 or t / 150 >= 3:
+		return
+	var i := t / 150
+	_segments.clear()
+	for d in _lab.find_children("Dummy*", "VividEnemy", false):
+		_hp[d.name] = d.get_hp()
+	_player.set("cast_filter", i)
+	(_player.get_node("PlayerCamera") as Camera3D).look_at(Vector3(0.0, 0.9, -12.0), Vector3.UP)
+	_player.call("cast_magic")
+	_check(_segments.size() == [1, 3, 1][i] and is_equal_approx(_lost("DummyCentre"), [18.0, 9.0, 32.4][i]),
+		"filter %s (segments %d, lost %.1f)" % [_player.get("filters")[i].filter_name, _segments.size(), _lost("DummyCentre")])
 
 func _lost(dummy: String) -> float:
 	return _hp[dummy] - _lab.get_node(dummy).get_hp()

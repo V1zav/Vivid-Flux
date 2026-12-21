@@ -168,6 +168,20 @@ func _process(delta: float) -> bool:
 				and _player.call("get_element_data", 6).element_name == "Inferno"
 			print("SMOKE elements %s %s" % ["PASS" if ok else "FAIL", str(names)])
 			quit(0 if ok else 3)
+	elif _mode == "burn":
+		# Burn-through filter: a beam into the ground must carve it (mesh and collider follow).
+		if _frame == WARMUP_FRAMES and _player:
+			_player.set("cast_filter", 3)
+			var cam := _player.get_node("PlayerCamera") as Camera3D
+			cam.look_at(cam.global_position + Vector3(0, -1, -1), Vector3.UP)
+			_player.connect("magic_beam", func(_from, to, _e, _s, impact): _probe = to if impact else Vector3.ZERO)
+			_player.call("cast_magic")
+			_floor_before = _floor_y(_probe.x, _probe.z)
+		if _frame == WARMUP_FRAMES + SETTLE_FRAMES:
+			var after := _floor_y(_probe.x, _probe.z)
+			var ok := _probe != Vector3.ZERO and absf(after - (_probe.y - 2.5)) < 1.0
+			print("SMOKE burn %s floor %.2f -> %.2f" % ["PASS" if ok else "FAIL", _floor_before, after])
+			quit(0 if ok else 3)
 	elif _mode == "walk":
 		if _frame >= WARMUP_FRAMES and _player:
 			_walk_time += delta

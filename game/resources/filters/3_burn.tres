@@ -1,0 +1,6 @@
+[gd_resource type="VividSpellFilter" format=3]
+
+[resource]
+filter_name = "Burn-through"
+overload_scale = 1.8
+burn_radius = 2.5

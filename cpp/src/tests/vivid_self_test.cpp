@@ -436,6 +436,12 @@ void test_beam_optics() {
 
     n = vivid_optics::refract(VividElementData::OPTIC_IGNITE, fwd, back, up, 0, a, out);
     check(n == 1 && out[0].is_equal_approx(fwd), "optics.ignite_passes");
+
+    check(vivid_optics::fan(fwd, up, 0, 1, a).is_equal_approx(fwd), "optics.fan_single_is_aim");
+    const Vector3 l = vivid_optics::fan(fwd, up, 0, 3, a), r = vivid_optics::fan(fwd, up, 2, 3, a);
+    check(vivid_optics::fan(fwd, up, 1, 3, a).is_equal_approx(fwd) && l.x < 0.0f && r.x > 0.0f &&
+              std::abs(l.angle_to(fwd) - a) < 1e-3f && std::abs(r.angle_to(fwd) - a) < 1e-3f,
+          "optics.fan_centred");
 }
 
 } // namespace

@@ -33,6 +33,10 @@ int refract(int p_rule, const Vector3 &p_dir, const Vector3 &p_normal, const Vec
     }
 }
 
+Vector3 fan(const Vector3 &p_dir, const Vector3 &p_up, int p_index, int p_count, float p_spread_rad) {
+    return p_dir.rotated(p_up, ((p_count - 1) * 0.5f - p_index) * p_spread_rad);
+}
+
 namespace {
 
 struct Ray {
@@ -65,6 +69,7 @@ Trace trace_beam(PhysicsDirectSpaceState3D *p_space, const RID &p_caster, const 
         const Ray ray = rays[i]; // copy: rays grows below
         const Vector3 to = ray.from + ray.dir * ray.range;
         Vector3 end = to;
+        Segment::End stopped_by = Segment::END_RANGE;
 
         TypedArray<RID> exclude;
         exclude.push_back(p_caster);
@@ -90,7 +95,12 @@ Trace trace_beam(PhysicsDirectSpaceState3D *p_space, const RID &p_caster, const 
             }
 
             const VividMagicWall *wall = Object::cast_to<VividMagicWall>(c);
-            if (!wall || wall->get_element().is_null()) break; // terrain: the beam ends here
+            if (!wall) { // terrain: the beam ends here
+                stopped_by = Segment::END_TERRAIN;
+                break;
+            }
+            stopped_by = Segment::END_MEDIUM;
+            if (wall->get_element().is_null()) break;
 
             const Ref<VividElementData> medium = wall->get_element();
             const Transform3D xf = wall->get_global_transform();
@@ -120,7 +130,7 @@ Trace trace_beam(PhysicsDirectSpaceState3D *p_space, const RID &p_caster, const 
             }
             break;
         }
-        out.segments.push_back({ ray.from, end, ray.element });
+        out.segments.push_back({ ray.from, end, ray.element, stopped_by });
     }
     return out;
 }
