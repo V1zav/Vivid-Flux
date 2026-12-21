@@ -1,4 +1,5 @@
 #include "vivid_player.h"
+#include "../../core/vivid_physics_layers.h"
 #include "data/resources/vivid_biome_data.h"
 #include "../terrain/vivid_world_save_system.h"
 #include "../terrain/vivid_terrain_manager.h"
@@ -22,6 +23,7 @@
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_input.h"
 #include "../../core/vivid_settings.h"
+#include <godot_cpp/classes/resource_loader.hpp>
 
 using namespace godot;
 
@@ -50,8 +52,8 @@ VividPlayer::VividPlayer() {
     fps_label = nullptr;
 
     // Bitmask Discipline: VividPlayer Layer 1, VividTerrainChunk Layer 2
-    set_collision_layer(1); 
-    set_collision_mask(2);
+    set_collision_layer(vivid_layers::PLAYER);
+    set_collision_mask(vivid_layers::TERRAIN);
 }
 
 VividPlayer::~VividPlayer() {}
@@ -92,7 +94,11 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("cast_wall"), &VividPlayer::cast_wall);
     ClassDB::bind_method(D_METHOD("set_cast_element", "e"), &VividPlayer::set_cast_element);
     ClassDB::bind_method(D_METHOD("get_cast_element"), &VividPlayer::get_cast_element);
-    ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_element", PROPERTY_HINT_ENUM, "Light,Inferno,Tide,Squall,Monolith"), "set_cast_element", "get_cast_element");
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_element"), "set_cast_element", "get_cast_element");
+    ClassDB::bind_method(D_METHOD("set_elements", "p_elements"), &VividPlayer::set_elements);
+    ClassDB::bind_method(D_METHOD("get_elements"), &VividPlayer::get_elements);
+    ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "elements", PROPERTY_HINT_ARRAY_TYPE, "VividElementData"), "set_elements", "get_elements");
+    ClassDB::bind_method(D_METHOD("get_element_data", "p_index"), &VividPlayer::get_element_data);
     ClassDB::bind_method(D_METHOD("get_overload"), &VividPlayer::get_overload);
     ClassDB::bind_method(D_METHOD("get_overload_max"), &VividPlayer::get_overload_max);
     ClassDB::bind_method(D_METHOD("is_overheated"), &VividPlayer::is_overheated);
@@ -133,6 +139,22 @@ void VividPlayer::_ready() {
     sensitivity = (float)vivid_settings::get("controls", "mouse_sensitivity", sensitivity);
     look_stick_speed = (float)vivid_settings::get("controls", "look_stick_speed", look_stick_speed);
 
+    // ELEMENT-DATA: the scene may set `elements`; otherwise the spectrum set from disk.
+    if (elements.is_empty()) {
+        static const char *const DEFAULT_ELEMENTS[] = {
+            "res://resources/elements/spectrum/0_light.tres",
+            "res://resources/elements/spectrum/1_inferno.tres",
+            "res://resources/elements/spectrum/2_tide.tres",
+            "res://resources/elements/spectrum/3_squall.tres",
+            "res://resources/elements/spectrum/4_monolith.tres",
+        };
+        for (const char *path : DEFAULT_ELEMENTS) {
+            Ref<VividElementData> e = ResourceLoader::get_singleton()->load(path);
+            if (e.is_valid()) elements.push_back(e);
+            else VIVID_ERR("[PLAYER] missing element resource ", path);
+        }
+    }
+
     camera = memnew(Camera3D);
     camera->set_name("PlayerCamera");
     add_child(camera);
@@ -156,8 +178,8 @@ void VividPlayer::_ready() {
     // during the active window; it monitors the enemy layer (bit 3 / value 4).
     hitbox = memnew(Area3D);
     hitbox->set_name("MeleeHitbox");
-    hitbox->set_collision_layer(0);      // не является телом-целью
-    hitbox->set_collision_mask(4);       // видит врагов (layer 3)
+    hitbox->set_collision_layer(vivid_layers::NONE);      // не является телом-целью
+    hitbox->set_collision_mask(vivid_layers::ENEMY); // sees enemies
     hitbox->set_monitoring(true);
     add_child(hitbox);
     hitbox->set_position(Vector3(0.0f, 1.0f, -1.2f)); // forward is -Z
@@ -201,7 +223,8 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     else if (event->is_action_pressed(act::CAST)) cast_magic();
     else if (event->is_action_pressed(act::INTERACT)) _try_interact();          // pick up loot / POI
     else if (event->is_action_pressed(act::CAST_WALL)) cast_wall();             // magic form 2
-    else if (event->is_action_pressed(act::CYCLE_ELEMENT)) cast_element = (cast_element + 1) % 5; // debt #31
+    else if (event->is_action_pressed(act::CYCLE_ELEMENT) && !elements.is_empty())
+        cast_element = (cast_element + 1) % (int)elements.size();
     else if (event->is_action_pressed(act::DASH)) start_dash();                 // i-frames while dashing
     else if (event->is_action_pressed(act::EXTRACT)) extract_run();             // TEMP stub (no Hub yet)
     else if (event->is_action_pressed(act::ABORT_RUN)) abort_run();             // TEMP fail-run stub
@@ -313,7 +336,7 @@ bool VividPlayer::_aim_terrain_point(Vector3 &r_point) const {
         if (World3D *w = get_world_3d().ptr()) {
             if (PhysicsDirectSpaceState3D *space = w->get_direct_space_state()) {
                 Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(from, to);
-                q->set_collision_mask(2); // terrain layer only — ignore enemies and pickups
+                q->set_collision_mask(vivid_layers::TERRAIN); // ignore enemies and pickups
                 TypedArray<RID> exclude;
                 exclude.push_back(get_rid());
                 q->set_exclude(exclude);
@@ -378,6 +401,14 @@ void VividPlayer::_ensure_terrain_manager() {
     }
 }
 
+String VividPlayer::_key_label(const char *p_action) { return vivid_input::key_label(p_action); }
+
+Ref<VividElementData> VividPlayer::get_element_data(int p_index) const {
+    if (elements.is_empty()) return Ref<VividElementData>();
+    const int n = (int)elements.size();
+    return elements[((p_index % n) + n) % n];
+}
+
 void VividPlayer::_update_debug_hud() {
     if (!fps_label) return;
 
@@ -406,14 +437,22 @@ void VividPlayer::_update_debug_hud() {
                         : attack_state == ATK_RECOVERY ? " ATK:recovery" : "";
         text += "\nHP: " + String::num((int)hp) + "/" + String::num((int)max_hp)
               + (is_dashing ? "  [DASH i-frames]" : "") + atk;
-        const char *elem_names[5] = { "Light", "Inferno", "Tide", "Squall", "Monolith" };
+        const Ref<VividElementData> el = get_element_data(cast_element);
         text += "\nOverload: " + String::num((int)overload) + "/" + String::num((int)overload_max)
               + (overheat_timer > 0.0f ? "  [OVERHEAT]" : "")
-              + "   Element: " + String(elem_names[cast_element % 5]) + " [C]";
+              + "   Element: " + (el.is_valid() ? el->get_element_name() : String("-"))
+              + " [" + _key_label(vivid_input::CYCLE_ELEMENT) + "]";
         text += "\nCarrying: " + String::num_int64(run_loot.size()) + " (run loot)";
-        text += "\n[LMB]Attack [RMB]Beam [F]Wall [Q]Dash [Shift]Sprint [E]Interact [X]Extract [Z]Fail";
-        text += "\n[1]Plains [2]Hills [3]Mtn [0]Origin [T]Unstuck [H]HUD";
-        text += "\n[G]Carve sphere r4  [J]Blade cut 6x2x0.6";
+        // Key hints follow the current bindings (INPUT-ACTIONS), not literals.
+        namespace act = vivid_input;
+        text += "\n[" + _key_label(act::ATTACK) + "]Attack [" + _key_label(act::CAST) + "]Beam ["
+              + _key_label(act::CAST_WALL) + "]Wall [" + _key_label(act::DASH) + "]Dash ["
+              + _key_label(act::SPRINT) + "]Sprint [" + _key_label(act::INTERACT) + "]Interact ["
+              + _key_label(act::EXTRACT) + "]Extract [" + _key_label(act::ABORT_RUN) + "]Fail";
+        text += "\n[" + _key_label(act::DEBUG_TP_PLAINS) + "]Plains [" + _key_label(act::DEBUG_TP_HILLS) + "]Hills ["
+              + _key_label(act::DEBUG_TP_MOUNTAINS) + "]Mtn [" + _key_label(act::DEBUG_TP_ORIGIN) + "]Origin ["
+              + _key_label(act::DEBUG_UNSTUCK) + "]Unstuck [" + _key_label(act::DEBUG_HUD) + "]HUD";
+        text += "\n[" + _key_label(act::DEBUG_CARVE) + "]Carve sphere r4  [" + _key_label(act::DEBUG_CUT) + "]Blade cut 6x2x0.6";
     }
 
     fps_label->set_text(text);
@@ -474,7 +513,7 @@ void VividPlayer::update_camera(double delta) {
             const Vector3 top = get_global_position() + Vector3(0.0f, CAMERA_EYE_HEIGHT, 0.0f);
 
             Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(base, top);
-            q->set_collision_mask(2); // terrain only
+            q->set_collision_mask(vivid_layers::TERRAIN);
             TypedArray<RID> exclude;
             exclude.push_back(get_rid());
             q->set_exclude(exclude);
@@ -621,7 +660,7 @@ void VividPlayer::cast_magic() {
     int hits = 0;
     for (int i = 0; i < 8; i++) {
         Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(from, to);
-        q->set_collision_mask(2 | 4); // terrain (2) + enemies (4)
+        q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::ENEMY);
         q->set_exclude(exclude);
         Dictionary hit = space->intersect_ray(q);
         if (hit.is_empty()) { beam_end = to; break; }
@@ -682,7 +721,7 @@ void VividPlayer::cast_wall() {
     // Drop the wall onto the ground under the target point.
     Ref<PhysicsRayQueryParameters3D> gq =
         PhysicsRayQueryParameters3D::create(base + Vector3(0, 5, 0), base - Vector3(0, 30, 0));
-    gq->set_collision_mask(2); // terrain
+    gq->set_collision_mask(vivid_layers::TERRAIN);
     TypedArray<RID> excl; excl.push_back(get_rid());
     gq->set_exclude(excl);
     Dictionary ghit = space->intersect_ray(gq);

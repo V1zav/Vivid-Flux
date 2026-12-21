@@ -177,6 +177,21 @@ String describe(const Ref<InputEvent> &p_event) {
     return "";
 }
 
+String key_label(const StringName &p_action) {
+    InputMap *map = InputMap::get_singleton();
+    if (!map->has_action(p_action)) return "?";
+    const TypedArray<InputEvent> events = map->action_get_events(p_action);
+    for (int64_t i = 0; i < events.size(); i++) {
+        const String d = describe(events[i]);
+        if (d.begins_with("key:")) return d.substr(4);
+        if (d == "mouse:1") return "LMB";
+        if (d == "mouse:2") return "RMB";
+        if (d == "mouse:3") return "MMB";
+        if (d.begins_with("mouse:")) return "Mouse" + d.substr(6);
+    }
+    return "?";
+}
+
 void setup() {
     if (g_setup_done) return;
     g_setup_done = true;

@@ -1,0 +1,6 @@
+[gd_resource type="VividElementData" format=3]
+
+[resource]
+element_name = "Squall"
+albedo_color = Color(0.72, 1, 0.86, 1)
+beam_gravity = Vector3(0, 0, 0)

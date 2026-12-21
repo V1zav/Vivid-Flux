@@ -1,4 +1,5 @@
 #include "vivid_collision_manager.h"
+#include "../../core/vivid_physics_layers.h"
 #include "vivid_terrain_chunk.h"
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_profiler.h"
@@ -169,8 +170,8 @@ RID VividCollisionManager::build_shape(const std::vector<Vector3> &p_tris, const
     // it on the shape. Do that here, on a throwaway body, so the commit is cheap.
     const RID tmp = ps->body_create();
     ps->body_set_mode(tmp, PhysicsServer3D::BODY_MODE_STATIC);
-    ps->body_set_collision_layer(tmp, 0);
-    ps->body_set_collision_mask(tmp, 0);
+    ps->body_set_collision_layer(tmp, vivid_layers::NONE); // prewarm body: collides with nothing
+    ps->body_set_collision_mask(tmp, vivid_layers::NONE);
     ps->body_add_shape(tmp, shape);
     ps->body_set_space(tmp, p_space);
     ps->free_rid(tmp);

@@ -49,6 +49,9 @@ const char *action_name(int p_index);
 // token is malformed; describe() is the inverse for one event ("" if not representable).
 bool parse_bindings(const String &p_text, Vector<Ref<InputEvent>> &r_events);
 String describe(const Ref<InputEvent> &p_event);
+// Short label of an action's first keyboard/mouse binding for HUD hints ("Q", "LMB");
+// "?" if it has none.
+String key_label(const StringName &p_action);
 
 // Forget that setup() ran (tests).
 void reset_for_tests();

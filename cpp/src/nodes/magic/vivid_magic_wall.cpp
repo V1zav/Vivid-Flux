@@ -1,4 +1,5 @@
 #include "vivid_magic_wall.h"
+#include "../../core/vivid_physics_layers.h"
 
 #include <godot_cpp/classes/box_mesh.hpp>
 #include <godot_cpp/classes/box_shape3d.hpp>
@@ -10,8 +11,8 @@ using namespace godot;
 
 VividMagicWall::VividMagicWall() {
     // On the terrain layer (2) so both the player (mask 2) and enemies (mask 2) collide with it.
-    set_collision_layer(2);
-    set_collision_mask(0);
+    set_collision_layer(vivid_layers::TERRAIN);
+    set_collision_mask(vivid_layers::NONE);
 }
 
 VividMagicWall::~VividMagicWall() {}

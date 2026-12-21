@@ -1,4 +1,5 @@
 #include "vivid_terrain_chunk.h"
+#include "../../core/vivid_physics_layers.h"
 #include "vivid_terrain_manager.h"
 #include "vivid_sparse_voxel_chunk.h"
 #include "../../data/resources/vivid_biome_data.h"
@@ -330,8 +331,8 @@ void VividTerrainChunk::create_collision() {
 
     StaticBody3D *body = memnew(StaticBody3D);
     static_body = body;
-    body->set_collision_layer(2);
-    body->set_collision_mask(1);
+    body->set_collision_layer(vivid_layers::TERRAIN);
+    body->set_collision_mask(vivid_layers::PLAYER);
 
     add_child(body);
     body->set_position(Vector3(0, 0, 0));

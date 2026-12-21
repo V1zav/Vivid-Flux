@@ -1,0 +1,6 @@
+[gd_resource type="VividElementData" format=3]
+
+[resource]
+element_name = "Inferno"
+albedo_color = Color(1, 0.45, 0.14, 1)
+beam_gravity = Vector3(0, 5, 0)

@@ -1,0 +1,6 @@
+[gd_resource type="VividElementData" format=3]
+
+[resource]
+element_name = "Tide"
+albedo_color = Color(0.35, 0.8, 1, 1)
+beam_gravity = Vector3(0, -1.5, 0)

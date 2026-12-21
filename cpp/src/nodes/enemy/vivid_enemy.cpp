@@ -1,4 +1,5 @@
 #include "vivid_enemy.h"
+#include "../../core/vivid_physics_layers.h"
 
 #include <godot_cpp/classes/collision_shape3d.hpp>
 #include <godot_cpp/classes/capsule_shape3d.hpp>
@@ -18,8 +19,8 @@ VividEnemy::VividEnemy() {
     hp = max_hp;
     // Enemy on physics layer 3 (value 4) so the player's melee hitbox (mask 4) detects it; collides
     // with terrain (layer 2) so gravity rests it on the ground.
-    set_collision_layer(4);
-    set_collision_mask(2);
+    set_collision_layer(vivid_layers::ENEMY);
+    set_collision_mask(vivid_layers::TERRAIN);
 }
 
 VividEnemy::~VividEnemy() {}

@@ -26,6 +26,8 @@ extends SceneTree
 ##          "reload": no carve, the crater must come back from the saved edits.
 ## shot:    rendered only. Lifts the camera above the player, looks out across the LOD
 ##          bands and saves logs/shot.png (visual check for cracks). Third arg: camera height.
+## elements: the player's element list comes from data (5 spectrum .tres); casts one beam per
+##          element so the VFX reads colour/form from each. Fails on a missing/misnamed element.
 ## A second argument "quiet" turns verbose terrain logging off — use it for any timing run,
 ## per-chunk log lines cost real main-thread time.
 ## Results go to logs/vividflux.log (grep EDIT-PERSIST / SMOKE). Exit code 0 = ran to the end.
@@ -154,6 +156,19 @@ func _process(delta: float) -> bool:
 			img.save_png("res://logs/shot.png")
 			print("SMOKE shot saved")
 			quit(0)
+	elif _mode == "elements":
+		if _frame >= WARMUP_FRAMES and _frame < WARMUP_FRAMES + 5 * 20 and _player and (_frame - WARMUP_FRAMES) % 20 == 0:
+			var i := (_frame - WARMUP_FRAMES) / 20
+			_player.set("cast_element", i)
+			_player.call("cast_magic")
+		if _frame == WARMUP_FRAMES + 5 * 20 + 10:
+			var names := []
+			for e in _player.get("elements"):
+				names.append(e.element_name)
+			var ok: bool = names == ["Light", "Inferno", "Tide", "Squall", "Monolith"] \
+				and _player.call("get_element_data", 6).element_name == "Inferno"
+			print("SMOKE elements %s %s" % ["PASS" if ok else "FAIL", str(names)])
+			quit(0 if ok else 3)
 	elif _mode == "walk":
 		if _frame >= WARMUP_FRAMES and _player:
 			_walk_time += delta

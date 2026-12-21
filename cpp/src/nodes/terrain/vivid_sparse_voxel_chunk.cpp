@@ -4,6 +4,7 @@
 #include "vivid_surface_nets_mesher.h"
 #include "vivid_voxel_sampler.h"
 #include "vivid_voxel_edits.h"
+#include "../../core/vivid_physics_layers.h"
 #include "vivid_brick_grid.h"
 #include "vivid_voxel_modification.h"
 #include "../../data/resources/vivid_biome_data.h"
@@ -851,8 +852,8 @@ void VividSparseVoxelChunk::_ensure_collision_body() {
     PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
     collision_body = ps->body_create();
     ps->body_set_mode(collision_body, PhysicsServer3D::BODY_MODE_STATIC);
-    ps->body_set_collision_layer(collision_body, 2); // terrain
-    ps->body_set_collision_mask(collision_body, 1);
+    ps->body_set_collision_layer(collision_body, vivid_layers::TERRAIN);
+    ps->body_set_collision_mask(collision_body, vivid_layers::PLAYER);
     // Ray hits report this node as "collider" (the old StaticBody3D child was a node too).
     ps->body_attach_object_instance_id(collision_body, get_instance_id());
     // Mesh X/Z are chunk-local and Y is world: the body sits exactly where this node is.

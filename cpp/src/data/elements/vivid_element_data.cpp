@@ -32,6 +32,14 @@ float VividElementData::get_rotation_speed() const {
 }
 
 void VividElementData::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("get_element_name"), &VividElementData::get_element_name);
+    ClassDB::bind_method(D_METHOD("set_element_name", "p_name"), &VividElementData::set_element_name);
+    ADD_PROPERTY(PropertyInfo(Variant::STRING, "element_name"), "set_element_name", "get_element_name");
+
+    ClassDB::bind_method(D_METHOD("get_beam_gravity"), &VividElementData::get_beam_gravity);
+    ClassDB::bind_method(D_METHOD("set_beam_gravity", "p_g"), &VividElementData::set_beam_gravity);
+    ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "beam_gravity"), "set_beam_gravity", "get_beam_gravity");
+
     ClassDB::bind_method(D_METHOD("get_albedo_color"), &VividElementData::get_albedo_color);
     ClassDB::bind_method(D_METHOD("set_albedo_color", "p_color"), &VividElementData::set_albedo_color);
     ADD_PROPERTY(PropertyInfo(Variant::COLOR, "albedo_color"), "set_albedo_color", "get_albedo_color");

@@ -21,13 +21,8 @@ extends Node3D
 @export var energy: float = 1.0             # brightness (keep ~1 to avoid blinding)
 @export var debug_log: bool = false
 
-const ELEMENT_COLORS := [
-	Color(0.85, 0.92, 1.00),  # Light
-	Color(1.00, 0.45, 0.14),  # Inferno (fire)
-	Color(0.35, 0.80, 1.00),  # Tide (ice)
-	Color(0.72, 1.00, 0.86),  # Squall (storm)
-	Color(0.85, 0.70, 0.38),  # Monolith (earth)
-]
+# Element colour and "form" come from the player's VividElementData list (ELEMENT-DATA).
+const FALLBACK_COLOR := Color(0.85, 0.92, 1.00)
 
 var _player: Node = null
 var _particles: GPUParticles3D
@@ -134,15 +129,10 @@ func _on_magic_beam(from: Vector3, to: Vector3, element: int) -> void:
 	var e := beam_len + 8.0
 	_particles.visibility_aabb = AABB(Vector3(-e, -e, -e), Vector3(2.0 * e, 2.0 * e, 2.0 * e))
 
-	# Element "form": a little drift so elements read differently.
-	match element:
-		1: _proc.gravity = Vector3(0, 5, 0)     # Inferno rises
-		2: _proc.gravity = Vector3(0, -1.5, 0)  # Tide settles
-		4: _proc.gravity = Vector3(0, -4, 0)    # Monolith heavy
-		_: _proc.gravity = Vector3.ZERO
-
-	var idx: int = clampi(element, 0, ELEMENT_COLORS.size() - 1)
-	_mat.set_shader_parameter("element_color", ELEMENT_COLORS[idx])
+	# Element colour + "form" (drift) from data, so a new element needs no VFX edit.
+	var data: Resource = _player.call("get_element_data", element) if _player and _player.has_method("get_element_data") else null
+	_proc.gravity = data.beam_gravity if data else Vector3.ZERO
+	_mat.set_shader_parameter("element_color", data.albedo_color if data else FALLBACK_COLOR)
 	_mat.set_shader_parameter("energy", energy)
 
 	_particles.lifetime = flash_time

@@ -10,6 +10,8 @@
 #include <godot_cpp/core/binder_common.hpp>
 #include <godot_cpp/classes/label.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
+#include "../../data/elements/vivid_element_data.h"
 #include <unordered_set>
 #include <cstdint>
 
@@ -79,7 +81,8 @@ private:
     float cast_cd_timer = 0.0f;
     // Element of the cast — drives the (GDScript/shader) VFX colour + form. Kept as an int so runes
     // / attunement can set it later. 0=Light 1=Inferno(fire) 2=Tide(ice) 3=Squall(storm) 4=Monolith(earth).
-    int cast_element = 0;
+    int cast_element = 0;                       // index into `elements`
+    TypedArray<VividElementData> elements;      // ELEMENT-DATA; empty → DEFAULT_ELEMENTS loaded in _ready
     void _update_magic(double delta);
 
     // Form 2 — conjured wall (space control). Costs more overload than the beam.
@@ -140,6 +143,10 @@ public:
     void cast_magic();
     void cast_wall();
     void set_cast_element(int e) { cast_element = e < 0 ? 0 : e; }
+    void set_elements(const TypedArray<VividElementData> &p_elements) { elements = p_elements; }
+    TypedArray<VividElementData> get_elements() const { return elements; }
+    // Element at index (wraps); null if the list is empty. The VFX reads colour/form from it.
+    Ref<VividElementData> get_element_data(int p_index) const;
     int get_cast_element() const { return cast_element; }
     float get_overload() const { return overload; }
     float get_overload_max() const { return overload_max; }
@@ -193,6 +200,7 @@ private:
     // when the ray misses (terrain far from the player carries no collider at all).
     bool _aim_terrain_point(Vector3 &r_point) const;
     void _update_debug_hud();
+    static String _key_label(const char *p_action);
     void _teleport_to_nearest_biome(int target_biome); // 0=Plains 1=Hills 2=Mountains
 
     // ===== RUN LAYER state / interact =====
