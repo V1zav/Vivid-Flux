@@ -380,6 +380,9 @@ void VividPlayer::_physics_process(double delta) {
     }
     if (observer) {
         _move_observer(input_dir, delta);
+        _update_attack(delta); // or a strike and the overload freeze where they were
+        _update_magic(delta);
+        _update_buffer(delta);
         _update_debug_hud(delta);
         update_camera(delta);
         return;

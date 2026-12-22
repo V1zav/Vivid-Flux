@@ -103,11 +103,13 @@ func _physics_process(_delta: float) -> bool:
 		860:
 			_check(_p.up_direction.y > 0.99 and _p.global_basis.y.y > 0.99, "and back to the world's %s" % _p.up_direction)
 			_p.call("set_observer", true)
+			_check(_p.call("cast_magic") and _p.call("get_overload") > 30.0, "a cast heats the observer up")
 			_y0 = _p.global_position.y
 			_press("fly_down")
 		920:
 			_press("fly_down", false)
 			_check(_p.global_position.y < _y0 - 20.0, "observer flies through the ground")
+			_check(_p.call("get_overload") < 15.0, "and it cools down in flight")
 			_press("debug_fly")
 			_press("debug_unstuck")
 		930:
