@@ -95,6 +95,7 @@ private:
     static constexpr int CRUMB_SAMPLES = 4;      // m3; smaller than this is dust: no body at all
     static constexpr int SMALL_SAMPLES = 40;     // m3; smaller pieces are cleaned up once at rest and out of sight
     static constexpr float SMALL_LIFETIME = 45.0f;
+    static constexpr uint64_t SUPPORT_BUDGET_USEC = 1500;
     static constexpr uint64_t GROUND_BUDGET_USEC = 2000;
     static constexpr uint64_t SPAWN_BUDGET_USEC = 2000; // bodies made per frame, at least one
     // SETTLE: a piece this slow for this long becomes static. Jolt keeps a whole heap awake while
@@ -107,11 +108,11 @@ private:
     static constexpr float STIR_NOTICE = 0.25f;
 
     static constexpr float BIG_RADIUS = 8.0f;    // m; from here on a piece uses the coarse ground
-    static constexpr int COARSE_CELLS = 8;       // per chunk side
     static constexpr int MAX_MARKS = 64;         // newest cuts a piece remembers, for the shader
     static constexpr int MAX_HANGING = 150000;   // columns of one overhang; more is not judged
     // SLICK: a face a blade left is polished until the piece has slid off it.
     static constexpr float SLICK_FRICTION = 0.45f, SLICK_SECONDS = 8.0f;
+    static constexpr float EASE_OUT = 1.5f;       // m/s, how the drawn piece follows a leap of its body
     static constexpr float MAX_THROW = 9.0f, MAX_SPIN = 1.5f; // m/s and rad/s a blow can give
     static constexpr float DENT_SPEED = 4.0f;    // m/s lost at once that leaves a print
 
@@ -137,7 +138,6 @@ private:
         PackedFloat32Array rest;              // world position at rest, for the shader
         PackedInt32Array indices;
         std::vector<PackedVector3Array> hulls;
-        std::vector<PackedVector3Array> faces; // exact collider for a piece at rest, in blocks
         std::shared_ptr<const Solid> solid;
         std::shared_ptr<const VividVoxelEdits> marks; // the cuts that shaped it, for the shader
         float unit_mass = 1000.0f;            // kg per sample
@@ -205,12 +205,11 @@ private:
         std::shared_ptr<const Solid> solid;
         std::shared_ptr<const VividVoxelEdits> marks;
         std::vector<Hit> hits; // not worked on yet
-        std::vector<uint64_t> hulls, exact; // CollisionShape3D
-        std::vector<PackedVector3Array> faces;
         uint32_t mask = 0;
-        size_t exact_on = 0;   // blocks of the exact collider switched on so far, one per frame
+        bool unsure = false;   // at rest, but something changed under it: SUPPORT-TEST due
         uint64_t look_id = 0;  // its mesh, drawn between physics ticks
         Transform3D before, now;
+        Vector3 slack;         // how far the drawn piece is behind its body: EASE-OUT
         std::vector<std::pair<Vector2i, uint32_t>> waiting; // chunk, edit revision to be applied
         bool shell = false;       // a part of it stood where only the far shell is drawn
         uint32_t shell_stamp = 0; // what the shell has to show before it may go
@@ -222,6 +221,7 @@ private:
         bool used = false, far = false;
     };
 
+    void _break_up(const VividBlow &p_blow);
     void _dispatch();
     void _apply();
     Piece _make(Built &p_piece);
@@ -238,11 +238,13 @@ private:
     static float _crack_speed(const Piece &p_piece);
     bool _seen(const Piece &p_piece) const; // could the player see it go?
     bool _in_ground(const RigidBody3D *p_body) const;
+    bool _supported(const Piece &p_piece, RigidBody3D *p_body) const;
     void _let_go(Piece &p_piece, RigidBody3D *p_body);
+    static void _push(Piece &p_piece, RigidBody3D *p_body, const Vector3 &p_velocity, const Vector3 &p_spin);
     void _wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &p_columns) const;
     void _finish_apply();
     void _stir(const Vector2i &p_min, const Vector2i &p_max, float p_above = -1e9f);
-    static void _smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, float p_fraction);
+    static void _smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, float p_fraction, float p_passed);
     bool _ready_to_fall(Piece &p_piece);
     void _update_ground();
     void _free_ground(Ground &p_ground);

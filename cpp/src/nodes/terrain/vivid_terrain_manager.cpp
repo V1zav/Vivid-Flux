@@ -1014,6 +1014,7 @@ bool VividTerrainManager::_edit_chunk(const Vector2i &coords, float p_floor, con
     if (p_seen) far_terrain.edited(coords);
     if (!sv || !p_seen) return true; // the far shell shows it
     sv->mark_dirty_bricks(wrote);
+    sv->asked_edit_revision = edits->revision();
     // Timestamp for the latency read-out. Overwrites any earlier pending entry, so
     // rapid repeat hits on one chunk measure the most recent brush, not the first.
     deform_pending_usec[coords] = Time::get_singleton()->get_ticks_usec();
@@ -1218,6 +1219,13 @@ void VividTerrainManager::deform_blade(const Vector3 &p_center, const Vector2 &p
     blow.half = p_half;
     blow.basis = p_basis.orthonormalized();
     _apply_brush(BRUSH_BLADE, p_center, Vector3(p_half.x, 0.0f, p_half.y), blow.basis, blow);
+}
+
+void VividTerrainManager::part_ground(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis) {
+    const VividEditBounds reach = VividVoxelEdits::blade_bounds(p_center, p_half, p_basis);
+    if (!reach.valid) return;
+    _edit_chunks(Vector2i(reach.min_voxel.x, reach.min_voxel.z), Vector2i(reach.max_voxel.x, reach.max_voxel.z), (float)reach.min_voxel.y,
+                 [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.part(p_center, p_half, p_basis, p_region, world_time); }, false);
 }
 
 void VividTerrainManager::queue_voxelize_chunk(const Vector2i &coords, bool p_force) {

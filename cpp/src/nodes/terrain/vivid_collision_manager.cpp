@@ -184,12 +184,11 @@ void VividCollisionManager::queue_voxel_collider(VividSparseVoxelChunk *p_sparse
                                                  uint32_t p_edit_revision) {
     if (!p_sparse) return;
     VoxelColliderJob &job = voxel_jobs[(uint64_t)p_sparse->get_instance_id()];
-    free_plan_shapes(job); // a newer mesh supersedes a half-built plan
+    if (job.asked == 0) job.asked = vivid_prof::now_usec();
+    job.newer = job.planned; // a half-built plan is finished first: under a rain of edits it would never be
     job.vertices = p_vertices; // COW share with the mesh arrays, no copy
     job.indices = p_indices;
     job.revision = p_edit_revision;
-    job.planned = false;
-    job.plan = VividSparseVoxelChunk::ColliderPlan();
 }
 
 void VividCollisionManager::cancel_voxel_collider(VividSparseVoxelChunk *p_sparse) {
@@ -214,7 +213,7 @@ void VividCollisionManager::process_voxel_colliders(const Vector3 &p_player_pos)
         VividSparseVoxelChunk *sparse;
         bool urgent;
         bool hit;
-        float dist2;
+        float rank;
     };
     std::vector<Candidate> order;
     order.reserve(voxel_jobs.size());
@@ -236,17 +235,20 @@ void VividCollisionManager::process_voxel_colliders(const Vector3 &p_player_pos)
         }
         const float dx = p_player_pos.x - (o.x + cs * 0.5f);
         const float dz = p_player_pos.z - (o.z + cs * 0.5f);
+        // COL-FAIR: a second of waiting counts as much as 60 m nearer. Nearest first alone starved the
+        // rest of a felled hillside for as long as crumbs kept falling beside the player.
+        const float waited = (float)(vivid_prof::now_usec() - it->second.asked) * 1e-6f;
         order.push_back({it->first, sparse, player_inside && bare, sparse->has_dirty_bricks(),
-                         dx * dx + dz * dz});
+                         std::sqrt(dx * dx + dz * dz) - 60.0f * waited});
         ++it;
     }
     // Floor under a bare player first (built whole, budget or not), then brush hits, then
-    // nearest. Hits are budgeted like the rest: the visible mesh is already cut; the collider
+    // nearest and longest waiting. Hits are budgeted like the rest: the visible mesh is already cut; the collider
     // follows within a few frames.
     std::sort(order.begin(), order.end(), [](const Candidate &a, const Candidate &b) {
         if (a.urgent != b.urgent) return a.urgent;
         if (a.hit != b.hit) return a.hit;
-        return a.dist2 < b.dist2;
+        return a.rank < b.rank;
     });
 
     const uint64_t t0 = vivid_prof::now_usec();
@@ -283,7 +285,13 @@ void VividCollisionManager::process_voxel_colliders(const Vector3 &p_player_pos)
         if (job.plan.built.size() < job.plan.bricks.size()) break; // budget spent mid-job
 
         if (!c.sparse->commit_collider(job.plan)) free_plan_shapes(job);
-        voxel_jobs.erase(it);
+        if (job.newer) { // edited meanwhile: once more, at the end of the line
+            job.newer = job.planned = false;
+            job.asked = vivid_prof::now_usec();
+            job.plan = VividSparseVoxelChunk::ColliderPlan();
+        } else {
+            voxel_jobs.erase(it);
+        }
         did_work = true;
     }
 }

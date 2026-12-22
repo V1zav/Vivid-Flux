@@ -209,6 +209,7 @@ public:
     void deform_wedge(const Vector3 &p_at, const Vector3 &p_half, const Basis &p_basis) { _apply_brush(BRUSH_WEDGE, p_at, p_half, p_basis); }
 
     // Takes broken-off samples out of every chunk that samples them, and remeshes those chunks.
+    void part_ground(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis); // a crack in the ground only: strikes nothing, checks nothing
     void remove_runs_from(const Vector2i &p_chunk, const std::vector<VividVoxelEdits::Run> &p_runs, float p_floor); // ISLANDS
     enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_BLADE = 2, BRUSH_WEDGE = 3 };
     // Ground put down or pressed in by a piece that landed (EDIT-LAYER).

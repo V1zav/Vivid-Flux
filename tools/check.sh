@@ -71,7 +71,9 @@ if [ $SMOKE = 1 ]; then
   godot --fixed-fps 60 -s res://tests/world_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke world (gravity, movement, weather, traces, settings)" smoke
   godot --fixed-fps 60 -s res://tests/debris_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke debris (cut-off ground falls, materials)" smoke
   godot --fixed-fps 60 -s res://tests/pieces_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke pieces (cut, shatter, merge, press in, slide)" smoke
+  godot --fixed-fps 60 -s res://tests/far_smoke.gd -- settings=user://smoke_settings.cfg keep >> "$OUT/smoke.txt" 2>&1 || fail "smoke far (far land does not show a felled mountain)" smoke
+  godot --fixed-fps 60 -s res://tests/far_smoke.gd -- settings=user://smoke_settings.cfg reload >> "$OUT/smoke.txt" 2>&1 || fail "smoke far reload" smoke
   grep -q "SCRIPT ERROR" "$OUT/smoke.txt" && fail "smoke: GDScript runtime error" smoke
-  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, farcarve, elements, burn, spell lab, world, debris, pieces)"
+  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, farcarve, elements, burn, spell lab, world, debris, pieces, far)"
 fi
 echo "ALL GREEN"

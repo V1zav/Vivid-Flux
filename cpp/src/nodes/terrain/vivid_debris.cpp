@@ -11,13 +11,14 @@
 
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/camera3d.hpp>
-#include <godot_cpp/classes/collision_shape3d.hpp>
-#include <godot_cpp/classes/concave_polygon_shape3d.hpp>
 #include <godot_cpp/classes/convex_polygon_shape3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/physics_material.hpp>
 #include <godot_cpp/classes/physics_server3d.hpp>
+#include <godot_cpp/classes/physics_test_motion_parameters3d.hpp>
+#include <godot_cpp/classes/physics_test_motion_result3d.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/classes/world3d.hpp>
@@ -69,36 +70,114 @@ Packed pack(const std::vector<T> &p_from) {
     return out;
 }
 
-// Support points of a cloud in fixed directions: a hull of at most 42 points, whatever the cloud.
-// A cloud with no thickness (a lone sheet of triangles) is given some.
-PackedVector3Array hull_points(const std::vector<Vector3> &p_cloud) {
+// ONE-COLLIDER: a piece keeps the same hulls lying and moving. They used to give way to its exact mesh
+// at rest; every switch moved its surface by metres, and what lay in a hollow was shot out of it.
+const std::vector<Vector3> &hull_dirs() {
     static const std::vector<Vector3> DIRS = [] {
         std::vector<Vector3> d;
-        for (int i = 0; i < 42; i++) { // golden spiral
-            const float y = 1.0f - 2.0f * ((float)i + 0.5f) / 42.0f, r = std::sqrt(1.0f - y * y), a = 2.39996323f * (float)i;
+        for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++)
+            if (x || y || z) d.push_back(Vector3((float)x, (float)y, (float)z).normalized());
+        for (int i = 0; i < 24; i++) { // golden spiral
+            const float y = 1.0f - 2.0f * ((float)i + 0.5f) / 24.0f, r = std::sqrt(1.0f - y * y), a = 2.39996323f * (float)i;
             d.push_back(Vector3(std::cos(a) * r, y, std::sin(a) * r));
         }
         return d;
     }();
-    std::vector<Vector3> out;
+    return DIRS;
+}
+
+struct HullBlock {
+    int lo[3], hi[3];
+    std::vector<Vector3> verts;   // of the mesh, in grid coordinates
+    std::vector<Vector3> corners; // support points of what is solid in it
+    float air = 0.0f;             // m3 the hull claims and the piece does not fill
+    int solid = 0;
+};
+
+// Support points in fixed directions, and how much air the hull of them would take in.
+void fit_hull(const std::vector<float> &p_d, int p_sx, int p_sy, HullBlock &r_b) {
+    const std::vector<Vector3> &dirs = hull_dirs();
+    std::vector<float> best(dirs.size(), -1e9f);
+    std::vector<Vector3> who(dirs.size());
+    const auto at = [&](int x, int y, int z) { return p_d[(size_t)((z * p_sy + y) * p_sx + x)]; };
+    const auto take = [&](const Vector3 &p) {
+        for (size_t k = 0; k < dirs.size(); k++) {
+            const float s = p.dot(dirs[k]);
+            if (s > best[k]) { best[k] = s; who[k] = p; }
+        }
+    };
+    r_b.solid = 0;
+    for (int z = r_b.lo[2]; z <= r_b.hi[2]; z++)
+        for (int y = r_b.lo[1]; y <= r_b.hi[1]; y++)
+            for (int x = r_b.lo[0]; x <= r_b.hi[0]; x++) {
+                if (at(x, y, z) < 0.0f) continue;
+                r_b.solid++;
+                // Only the first and last of a row can be a corner.
+                if (x > r_b.lo[0] && x < r_b.hi[0] && at(x - 1, y, z) >= 0.0f && at(x + 1, y, z) >= 0.0f) continue;
+                take(Vector3((float)x, (float)y, (float)z));
+            }
+    if (r_b.solid == 0) return;
+    for (const Vector3 &v : r_b.verts) take(v);
+    const int64_t box = (int64_t)(r_b.hi[0] - r_b.lo[0] + 1) * (r_b.hi[1] - r_b.lo[1] + 1) * (r_b.hi[2] - r_b.lo[2] + 1);
+    const int step = box > 60000 ? 3 : box > 8000 ? 2 : 1;
+    int air = 0;
+    for (int z = r_b.lo[2]; z <= r_b.hi[2]; z += step)
+        for (int y = r_b.lo[1]; y <= r_b.hi[1]; y += step)
+            for (int x = r_b.lo[0]; x <= r_b.hi[0]; x += step) {
+                if (at(x, y, z) >= 0.0f) continue;
+                const Vector3 p((float)x, (float)y, (float)z);
+                bool in = true;
+                for (size_t k = 0; k < dirs.size() && in; k++) in = p.dot(dirs[k]) < best[k] - 0.4f;
+                air += in;
+            }
+    r_b.air = (float)air * (float)(step * step * step);
+    r_b.corners.clear();
     float thin = 1e9f;
     Vector3 thin_dir(0, 1, 0);
-    for (const Vector3 &d : DIRS) {
-        float best = -1e9f, least = 1e9f;
-        const Vector3 *who = nullptr;
-        for (const Vector3 &p : p_cloud) {
-            const float s = p.dot(d);
-            if (s > best) { best = s; who = &p; }
-            least = std::min(least, s);
+    for (size_t k = 0; k < dirs.size(); k++) {
+        if (std::find(r_b.corners.begin(), r_b.corners.end(), who[k]) == r_b.corners.end()) r_b.corners.push_back(who[k]);
+        float least = 1e9f;
+        for (const Vector3 &p : who) least = std::min(least, p.dot(dirs[k]));
+        if (best[k] - least < thin) { thin = best[k] - least; thin_dir = dirs[k]; }
+    }
+    if (thin < 0.2f) { // a hull needs some thickness
+        const size_t n = r_b.corners.size();
+        for (size_t i = 0; i < n; i++) r_b.corners.push_back(r_b.corners[i] - thin_dir * 0.3f);
+    }
+}
+
+// Halves the block that claims most air until the hulls follow the piece.
+std::vector<HullBlock> fit_hulls(const std::vector<float> &p_d, int p_sx, int p_sy, std::vector<Vector3> &&p_verts, int p_most) {
+    std::vector<HullBlock> blocks(1);
+    HullBlock &whole = blocks[0];
+    for (int k = 0; k < 3; k++) { whole.lo[k] = INT_MAX; whole.hi[k] = 0; }
+    for (const Vector3 &v : p_verts)
+        for (int k = 0; k < 3; k++) {
+            whole.lo[k] = std::min(whole.lo[k], std::max(0, (int)std::floor(v[k])));
+            whole.hi[k] = std::max(whole.hi[k], std::min((k == 1 ? p_sy : p_sx) - 1, (int)std::ceil(v[k])));
         }
-        if (best - least < thin) { thin = best - least; thin_dir = d; }
-        if (who && std::find(out.begin(), out.end(), *who) == out.end()) out.push_back(*who);
+    whole.verts = std::move(p_verts);
+    fit_hull(p_d, p_sx, p_sy, whole);
+    while ((int)blocks.size() < p_most) {
+        size_t worst = 0;
+        for (size_t i = 1; i < blocks.size(); i++) if (blocks[i].air > blocks[worst].air) worst = i;
+        HullBlock &b = blocks[worst];
+        if (b.air < 2.0f + 0.04f * (float)b.solid) break;
+        int axis = 0;
+        for (int k = 1; k < 3; k++) if (b.hi[k] - b.lo[k] > b.hi[axis] - b.lo[axis]) axis = k;
+        if (b.hi[axis] - b.lo[axis] < 4) { b.air = 0.0f; continue; }
+        const int mid = (b.lo[axis] + b.hi[axis]) / 2;
+        HullBlock half[2];
+        for (int s = 0; s < 2; s++) {
+            for (int k = 0; k < 3; k++) { half[s].lo[k] = b.lo[k]; half[s].hi[k] = b.hi[k]; }
+            (s ? half[s].lo : half[s].hi)[axis] = mid; // both have the samples of the plane between them
+            for (const Vector3 &v : b.verts) if (s ? v[axis] >= (float)mid : v[axis] <= (float)mid) half[s].verts.push_back(v);
+            fit_hull(p_d, p_sx, p_sy, half[s]);
+        }
+        blocks.erase(blocks.begin() + (ptrdiff_t)worst);
+        for (HullBlock &h : half) if (h.solid > 0) blocks.push_back(std::move(h));
     }
-    if (thin < 0.2f) {
-        const size_t n = out.size();
-        for (size_t i = 0; i < n; i++) out.push_back(out[i] + thin_dir * 0.3f);
-    }
-    return pack<PackedVector3Array>(out);
+    return blocks;
 }
 
 } // namespace
@@ -157,7 +236,7 @@ struct VividDebris::Task {
             const auto upper = [&](int y) { return (b.side(Vector3((float)x, (float)y, (float)z)) >= 0.0f) == (b.normal.y > 0.0f); };
             if (upper(under)) under--; // the sample in the plane itself belongs to one side only
             else if (!upper(under + 1)) under++;
-            if (std::max(c->edits.laid_at(x, under, z), c->edits.laid_at(x, under + 1, z)) > (float)b.time) continue; // ground heaped over the slit is whole
+            if (std::min(c->edits.laid_at(x, under, z), c->edits.laid_at(x, under + 1, z)) > (float)b.time) continue; // ground heaped over the slit, on both its sides, is whole
             for (size_t k = 0; k < r_out.size(); k++) {
                 const std::pair<int, int> r = r_out[k];
                 if (r.first > under || r.second <= under) continue;
@@ -173,7 +252,7 @@ struct VividDebris::Task {
         if (!c || c->blades.empty()) return true;
         for (int y = y0; y <= y1; y++) {
             const Vector3 a((float)ax, (float)y, (float)az), b((float)bx, (float)y, (float)bz);
-            if (std::none_of(c->blades.begin(), c->blades.end(), [&](const VividVoxelEdits::Blade &q) { return q.parts(a, b) && std::max(c->edits.laid_at(ax, y, az), c->edits.laid_at(bx, y, bz)) <= (float)q.time; })) return true;
+            if (std::none_of(c->blades.begin(), c->blades.end(), [&](const VividVoxelEdits::Blade &q) { return q.parts(a, b) && std::min(c->edits.laid_at(ax, y, az), c->edits.laid_at(bx, y, bz)) <= (float)q.time; })) return true;
         }
         return false;
     }
@@ -378,19 +457,12 @@ void VividDebris::_finish_piece(const VividBiomeData *p_biome, float p_sharpness
         rest[(size_t)i * 3] = w.x; rest[(size_t)i * 3 + 1] = w.y; rest[(size_t)i * 3 + 2] = w.z;
     }
 
-    // One hull per vertical block of the piece (at most 4 x 4): a felled hill keeps its outline.
-    const float cell = std::max(4.0f, (float)(std::max(far_x, far_z) - CLEAR + 1) / 4.0f);
-    std::map<std::pair<int, int>, std::vector<Vector3>> blocks;
-    const int32_t *idx = mesh.indices.ptr();
-    for (int t = 0; t + 2 < (int)mesh.indices.size(); t += 3) {
-        const Vector3 &a = verts[(size_t)idx[t]], &b = verts[(size_t)idx[t + 1]], &c = verts[(size_t)idx[t + 2]];
-        const Vector3 m = (a + b + c) / 3.0f + r_piece.centre - origin;
-        std::vector<Vector3> &block = blocks[{ std::clamp((int)((m.x - CLEAR) / cell), 0, 3), std::clamp((int)((m.z - CLEAR) / cell), 0, 3) }];
-        block.push_back(a); block.push_back(b); block.push_back(c);
-    }
-    for (const auto &b : blocks) {
-        r_piece.hulls.push_back(hull_points(b.second));
-        if (r_piece.samples >= SMALL_SAMPLES) r_piece.faces.push_back(pack<PackedVector3Array>(b.second));
+    std::vector<Vector3> in_grid((size_t)count);
+    for (int i = 0; i < count; i++) in_grid[(size_t)i] = verts[(size_t)i] + r_piece.centre - origin;
+    const int most = r_piece.samples < 100 ? 4 : r_piece.samples < 1000 ? 10 : r_piece.samples < 8000 ? 24 : 48;
+    for (HullBlock &b : fit_hulls(g.d, sx, sy, std::move(in_grid), most)) {
+        for (Vector3 &p : b.corners) p += origin - r_piece.centre;
+        r_piece.hulls.push_back(pack<PackedVector3Array>(b.corners));
     }
     r_piece.vertices = pack<PackedVector3Array>(verts);
     r_piece.cut = pack<PackedVector2Array>(cut);
@@ -796,6 +868,17 @@ void VividDebris::_search(void *p_userdata) {
         columns_read += (int)area;
     }
 
+    // What a part mostly consists of: a hill of rock is not soil because its middle column is.
+    const auto kind_of = [&](const Built &p) {
+        float much[VividGroundMaterial::KIND_COUNT] = {};
+        const size_t step = p.runs.size() / 200 + 1;
+        for (size_t i = 0; i < p.runs.size(); i += step) {
+            const auto &r = p.runs[i];
+            const float h = t->height(r.x, r.z), tall = (float)(r.y1 - r.y0 + 1);
+            for (int k = 0; k < 4; k++) much[t->biome->ground_kind_at((float)r.x, (float)r.z, h - (float)r.y0 - tall * ((float)k + 0.5f) / 4.0f)] += tall;
+        }
+        return (int)(std::max_element(much, much + VividGroundMaterial::KIND_COUNT) - much);
+    };
     std::vector<Built> found;
     int broke = 0; // columns that broke off under their own weight
     std::vector<char> tied(1, 0); // by fill id: reached bedrock
@@ -833,9 +916,7 @@ void VividDebris::_search(void *p_userdata) {
                     }
                     // Loose ground lying on a slit stays where it lies: there is nothing for it to fall off.
                     if (!tied[(size_t)id] && !piece.runs.empty()) {
-                        const auto &m = piece.runs[piece.runs.size() / 2];
-                        const VividGroundSpec &spec = t->specs[t->biome->ground_kind_at((float)m.x, (float)m.z, t->height(m.x, m.z) - 0.5f * (float)(m.y0 + m.y1))];
-                        if (spec.loose()) {
+                        if (t->specs[kind_of(piece)].loose()) {
                             size_t lies = 0;
                             for (const auto &r : piece.runs) {
                                 const std::vector<std::pair<int, int>> &runs = column(r.x, r.z).runs;
@@ -905,6 +986,8 @@ void VividDebris::_search(void *p_userdata) {
     while (!grow.empty() && (int)beams.size() < MAX_HANGING) {
         const Beam b = beams[(size_t)grow.back()];
         grow.pop_back();
+        const Column &own = column(b.x, b.z);
+        if (own.runs.size() == 2 && own.runs[0].second == b.y0 - 1) continue; // lies on its bed: what is behind it is not in doubt
         for (const Vector2i &step : { Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1) }) {
             Column &c = column(b.x + step.x, b.z + step.y);
             for (size_t k = 1; k < c.runs.size(); k++) {
@@ -994,15 +1077,34 @@ void VividDebris::_search(void *p_userdata) {
         int64_t samples = 0;
         for (const auto &r : piece.runs) samples += r.y1 - r.y0 + 1;
         piece.samples = (int)std::min<int64_t>(samples, INT_MAX);
-        const auto &r0 = piece.runs[piece.runs.size() / 2];
-        const int kind = t->biome->ground_kind_at((float)r0.x, (float)r0.z, t->height(r0.x, r0.z) - 0.5f * (float)(r0.y0 + r0.y1));
+        const int kind = kind_of(piece);
         if (!t->specs[kind].loose() || samples <= 27) { _part_giant(piece, parts); continue; }
         const int cell = std::max(3, (int)std::ceil(std::cbrt((double)samples / (double)MAX_NEW_PIECES)));
+        // Lumps of all shapes: cells around points thrown at random, not a grid of cubes.
+        const auto middle_of = [&](int cx, int cy, int cz) {
+            const uint32_t h = (uint32_t)(cx * 73856093) ^ (uint32_t)(cy * 19349663) ^ (uint32_t)(cz * 83492791);
+            const auto off = [&](uint32_t salt) { uint32_t v = (h ^ salt) * 2654435761u; v ^= v >> 15; v *= 2246822519u; return (float)((v >> 8) & 0xffff) / 65536.0f; };
+            return Vector3((float)cx + off(0x1f3u), (float)cy + off(0x9e1u), (float)cz + off(0x5b7u)) * (float)cell;
+        };
+        const auto lump_of = [&](int x, int y, int z) {
+            const Vector3 p((float)x, (float)y, (float)z);
+            const int cx = floor_div(x, cell), cy = floor_div(y, cell), cz = floor_div(z, cell);
+            std::tuple<int, int, int> nearest;
+            float best = 1e18f;
+            for (int k = 0; k < 27; k++) {
+                const int nx = cx + k % 3 - 1, ny = cy + k / 3 % 3 - 1, nz = cz + k / 9 - 1;
+                const float far = middle_of(nx, ny, nz).distance_squared_to(p);
+                if (far < best) { best = far; nearest = { nx, ny, nz }; }
+            }
+            return nearest;
+        };
         std::map<std::tuple<int, int, int>, Built> clumps;
         for (const auto &r : piece.runs) {
             for (int y = r.y0; y <= r.y1;) {
-                const int cy = floor_div(y, cell), end = std::min(r.y1, (cy + 1) * cell - 1);
-                Built &c = clumps[{ floor_div(r.x, cell), cy, floor_div(r.z, cell) }];
+                const auto lump = lump_of(r.x, y, r.z);
+                int end = y;
+                while (end < r.y1 && lump_of(r.x, end + 1, r.z) == lump) end++;
+                Built &c = clumps[lump];
                 c.runs.push_back({ r.x, r.z, y, end });
                 c.samples += end - y + 1;
                 y = end + 1;
@@ -1036,7 +1138,8 @@ void VividDebris::_search(void *p_userdata) {
         if (at.second) {
             const Column &c = column(x, z);
             int top = c.runs[0].second;
-            for (const auto &run : c.runs) if ((float)run.second < below) top = std::max(top, run.second);
+            // The highest run it could lie on or lean against: under a slit there is no room for it.
+            for (const auto &run : c.runs) if ((float)run.first < below) top = std::max(top, run.second);
             at.first->second.ground = (float)top + 0.5f;
         }
         return at.first->second;
@@ -1162,6 +1265,12 @@ bool VividDebris::_thrown(const std::vector<VividBlow> &p_blows, const Vector3 &
     return r_velocity.length() > 0.4f;
 }
 
+void VividDebris::_push(Piece &p_piece, RigidBody3D *p_body, const Vector3 &p_velocity, const Vector3 &p_spin) {
+    p_body->set_linear_velocity(p_body->get_linear_velocity() + p_velocity);
+    p_body->set_angular_velocity(p_body->get_angular_velocity() + p_spin);
+    p_piece.speed = p_body->get_linear_velocity().length(); // given, not got from a collision: SQUEEZED
+}
+
 void VividDebris::_let_go(Piece &p_piece, RigidBody3D *p_body) {
     p_piece.released = true;
     p_body->set_freeze_enabled(false);
@@ -1169,10 +1278,12 @@ void VividDebris::_let_go(Piece &p_piece, RigidBody3D *p_body) {
     _thrown(p_piece.blows, p_body->get_global_position(), p_body->get_mass(), p_piece.radius, p_piece.spec.softness, v, spin);
     p_piece.blows.clear();
     p_body->set_linear_velocity(v);
+    p_piece.speed = v.length();
     p_body->set_angular_velocity(p_piece.spin + spin);
     p_piece.slick_from = p_body->get_global_position();
     p_piece.stir = MIN(p_piece.stir, 0.3f); // the ground it stands on is as it will be
     p_piece.before = p_piece.now = p_body->get_global_transform();
+    p_piece.slack = Vector3();
 }
 
 void VividDebris::request_check(const Vector2i &p_min, const Vector2i &p_max, const VividBlow &p_blow) {
@@ -1192,8 +1303,7 @@ void VividDebris::_stir(const Vector2i &p_min, const Vector2i &p_max, float p_ab
         const Vector3 at = body->get_global_position();
         if (at.y < p_above || at.x + p.radius < (float)p_min.x || at.x - p.radius > (float)p_max.x ||
             at.z + p.radius < (float)p_min.y || at.z - p.radius > (float)p_max.y) continue;
-        p.stir = STIR_SECONDS;
-        p.still = 0.0f;
+        if (!p.settled) { p.stir = STIR_SECONDS; p.still = 0.0f; }
         if (!p.released) continue;
         if (p.buried && _in_ground(body)) continue;
         const Vector2i lo((int)std::floor(at.x - p.radius), (int)std::floor(at.z - p.radius)), hi((int)std::ceil(at.x + p.radius), (int)std::ceil(at.z + p.radius));
@@ -1202,8 +1312,12 @@ void VividDebris::_stir(const Vector2i &p_min, const Vector2i &p_max, float p_ab
         for (int z = floor_div(lo.y, cs); z <= floor_div(hi.y, cs); z++)
             for (int x = floor_div(lo.x, cs); x <= floor_div(hi.x, cs); x++) under.push_back(Vector2i(x * cs, z * cs));
         _wait_for_chunks(p, under);
-        if (p.settled) _settle(p, body, false);
         p.no_merge = false;
+        if (p.settled) { // it may well lie as firmly as before
+            p.unsure = true;
+            p.grounded = false;
+            continue;
+        }
         body->set_can_sleep(false);
         body->set_sleeping(false);
     }
@@ -1238,7 +1352,7 @@ void VividDebris::strike(int p_shape, const Vector3 &p_centre, const Vector3 &p_
             if (p.settled) _settle(p, body, false);
             p.still = 0.0f;
             body->set_sleeping(false);
-            body->set_linear_velocity(body->get_linear_velocity() + v);
+            _push(p, body, v, Vector3());
             continue;
         }
         Hit h;
@@ -1303,7 +1417,7 @@ void VividDebris::_wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &
             continue;
         }
         const VividTerrainChunk *chunk = manager->active_chunks[coords];
-        if (chunk && chunk->sparse_voxel_chunk) p_piece.waiting.emplace_back(coords, chunk->sparse_voxel_chunk->get_edit_revision());
+        if (chunk && chunk->sparse_voxel_chunk) p_piece.waiting.emplace_back(coords, chunk->sparse_voxel_chunk->asked_edit_revision);
     }
 }
 
@@ -1345,8 +1459,7 @@ void VividDebris::_apply_struck() {
                 if (old->settled) _settle(*old, body, false);
                 old->still = 0.0f;
                 body->set_sleeping(false);
-                body->set_linear_velocity(body->get_linear_velocity() + v);
-                body->set_angular_velocity(body->get_angular_velocity() + spin);
+                _push(*old, body, v, spin);
             }
             continue;
         }
@@ -1372,8 +1485,7 @@ void VividDebris::_apply_struck() {
             if (!was.released) continue;
             RigidBody3D *b = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p->body_id));
             _let_go(*p, b);
-            b->set_linear_velocity(b->get_linear_velocity() + v + spin.cross(arm));
-            b->set_angular_velocity(b->get_angular_velocity() + spin);
+            _push(*p, b, v + spin.cross(arm), spin);
         }
         const float reach = was.radius;
         _stir(Vector2i((int)(xf.origin.x - reach), (int)(xf.origin.z - reach)), Vector2i((int)(xf.origin.x + reach), (int)(xf.origin.z + reach)), xf.origin.y);
@@ -1415,7 +1527,7 @@ void VividDebris::_apply_stamped() {
                 }
                 _wait_for_chunks(p, columns);
                 // HEAP-CHECK: the ground may have gone from under the heap while it was worked out.
-                request_check(lo, hi);
+                pending.push_back({ lo, hi, VividBlow() });
                 p.merging = true;
                 VIVID_LOG("[DEBRIS] ", p.samples, " m3 merge with the land");
             } else {
@@ -1440,18 +1552,47 @@ bool VividDebris::_in_ground(const RigidBody3D *p_body) const {
     return manager->solid_at(at) && manager->solid_at(at + Vector3(0, 1, 0));
 }
 
-// At rest a piece is static ground: it collides by its real surface, hollows included.
+// SUPPORT-TEST: does a piece at rest still lie on something, on all sides of its middle? Waking every
+// piece near an edit "to see" let the whole heap twitch each time a pebble melted into the land.
+bool VividDebris::_supported(const Piece &p_piece, RigidBody3D *p_body) const {
+    const Vector3 pull = p_body->get_gravity();
+    if (pull.length_squared() < 1e-4f || p_piece.gravity_scale <= 0.0f) return true;
+    const Vector3 down = pull.normalized();
+    Ref<PhysicsTestMotionParameters3D> ask;
+    ask.instantiate();
+    ask->set_from(p_body->get_global_transform());
+    ask->set_motion(down * 0.15f);
+    ask->set_margin(0.05f);
+    ask->set_max_collisions(32);
+    Ref<PhysicsTestMotionResult3D> told;
+    told.instantiate();
+    if (!PhysicsServer3D::get_singleton()->body_test_motion(p_body->get_rid(), ask, told)) return false;
+    const Vector3 side = (std::abs(down.x) < 0.9f ? Vector3(1, 0, 0) : Vector3(0, 0, 1)).cross(down).normalized(), front = down.cross(side);
+    const Vector3 middle = p_body->get_global_position();
+    std::vector<float> round;
+    for (int i = 0; i < told->get_collision_count(); i++) {
+        if (told->get_collision_normal(i).dot(down) > -0.3f) continue;
+        const RigidBody3D *under = Object::cast_to<RigidBody3D>(told->get_collider(i));
+        if (under && !under->is_freeze_enabled() && under->get_linear_velocity().length() > 0.3f) continue;
+        const Vector3 to = told->get_collision_point(i) - middle;
+        const float x = to.dot(side), y = to.dot(front);
+        if (x * x + y * y < 0.01f * p_piece.radius * p_piece.radius) return true; // right under the middle
+        round.push_back(std::atan2(y, x));
+    }
+    if (round.size() < 2) return false;
+    std::sort(round.begin(), round.end());
+    float gap = round.front() + (float)Math_TAU - round.back();
+    for (size_t i = 1; i < round.size(); i++) gap = MAX(gap, round[i] - round[i - 1]);
+    return gap < (float)Math_PI + 0.15f;
+}
+
+// At rest a piece is static ground.
 void VividDebris::_settle(Piece &p_piece, RigidBody3D *p_body, bool p_on) {
     const uint64_t t0 = vivid_prof::now_usec();
     p_piece.settled = p_on;
     p_piece.buried = p_piece.buried && p_on;
     p_piece.restless = 0.0f;
     if (p_on) p_body->set_freeze_enabled(true);
-    if (!p_on && p_piece.exact_on > 0) { // a triangle mesh may not move: never both this and unfrozen
-        for (const uint64_t id : p_piece.exact) Object::cast_to<CollisionShape3D>(ObjectDB::get_instance(id))->set_disabled(true);
-        for (const uint64_t id : p_piece.hulls) Object::cast_to<CollisionShape3D>(ObjectDB::get_instance(id))->set_disabled(false);
-        p_piece.exact_on = 0;
-    }
     if (!p_on) p_body->set_freeze_enabled(false);
     const uint64_t t1 = vivid_prof::now_usec();
     if (t1 - t0 > 3000) VIVID_LOG("[SLOW-DEBRIS] settle ", p_on, " ", (double)(t1 - t0) / 1000.0, " ms, ", p_piece.samples, " m3");
@@ -1497,6 +1638,34 @@ void VividDebris::_dispatch() {
     WorkerThreadPool::get_singleton()->add_native_task(&VividDebris::_search, t.release());
 }
 
+// BREAK-UP: a level blow that ends inside a mountain. Where the blade stops the rock tears upwards,
+// so what is above the cut comes off as a block instead of sitting on an invisible slit.
+void VividDebris::_break_up(const VividBlow &p_blow) {
+    const Vector3 up(0, 1, 0); // the lattice of the ground stands along Y
+    bool torn = false;
+    for (int k = 0; k < 4; k++) {
+        const Vector3 e = p_blow.basis.get_column(k < 2 ? 2 : 0), out = p_blow.basis.get_column(k < 2 ? 0 : 2) * (k % 2 ? -1.0f : 1.0f);
+        const float len = k < 2 ? p_blow.half.y : p_blow.half.x, off = k < 2 ? p_blow.half.x : p_blow.half.y;
+        const Vector3 middle = p_blow.at + out * off;
+        float tall = 0.0f;
+        for (int i = -16; i <= 16; i++) {
+            const Vector3 p = middle + e * (len * (float)i / 16.0f);
+            tall = MAX(tall, manager->ground_height(p.x, p.z) - p.y);
+        }
+        if (tall < 2.0f) continue; // this side came out into the open
+        const Vector3 rise = (up - e * e.y).normalized();
+        const float high = 1.1f * tall / MAX(0.3f, rise.y) + 4.0f;
+        manager->part_ground(middle + rise * (0.5f * high - 2.0f), Vector2(len + high * std::abs(e.y) + 1.0f, 0.5f * high), Basis(e, rise.cross(e), rise));
+        torn = true;
+    }
+    if (!torn) return;
+    VIVID_LOG("[DEBRIS] the cut ends inside the land: a block breaks up along its edges");
+    const VividEditBounds all = VividVoxelEdits::blade_bounds(p_blow.at, p_blow.half + Vector2(2, 2), p_blow.basis);
+    VividBlow push = p_blow;
+    push.half = Vector2(); // not a blade any more: this must not come back here
+    request_check(Vector2i(all.min_voxel.x, all.min_voxel.z), Vector2i(all.max_voxel.x, all.max_voxel.z), push);
+}
+
 void VividDebris::_apply() {
     std::vector<Built> parts;
     {
@@ -1511,9 +1680,13 @@ void VividDebris::_apply() {
         result_slides.clear();
     }
     if (task_seed == manager->seed && !blades.empty()) {
-        int64_t freed = 0;
-        for (const Built &p : parts) freed += p.samples;
-        for (const VividBlow &b : blades) if ((float)freed < 0.2f * b.half.x * b.half.y) manager->fissures.open(b);
+        int64_t freed = 0, block = 0; // crumbs shaken off do not make a cut that went through
+        for (const Built &p : parts) { freed += p.samples; block = MAX(block, (int64_t)p.samples); }
+        for (const VividBlow &b : blades) {
+            const float sheet = 0.2f * b.half.x * b.half.y;
+            if (std::abs(b.basis.get_column(1).y) >= 0.7f) { if ((float)block < sheet) _break_up(b); }
+            else if ((float)freed < sheet) manager->fissures.open(b);
+        }
     }
     blades.clear();
     if (task_seed != manager->seed || parts.empty()) { in_flight = false; return; }
@@ -1621,15 +1794,17 @@ VividDebris::Piece VividDebris::_make(Built &p_piece) {
     body->set_freeze_mode(RigidBody3D::FREEZE_MODE_STATIC);
     body->set_freeze_enabled(true);
     body->add_child(look);
-    std::vector<uint64_t> hulls;
+    const uint32_t shapes = body->create_shape_owner(body); // dozens of hulls: no node for each
+    const bool shown = manager->get_tree()->is_debugging_collisions_hint();
     for (const PackedVector3Array &points : p_piece.hulls) {
         Ref<ConvexPolygonShape3D> hull;
         hull.instantiate();
         hull->set_points(points);
-        CollisionShape3D *shape = memnew(CollisionShape3D);
-        shape->set_shape(hull);
-        body->add_child(shape);
-        hulls.push_back(shape->get_instance_id());
+        body->shape_owner_add_shape(shapes, hull);
+        if (!shown) continue;
+        MeshInstance3D *lines = memnew(MeshInstance3D); // the engine draws only the shapes that are nodes
+        lines->set_mesh(hull->get_debug_mesh());
+        body->add_child(lines);
     }
     Piece piece;
     piece.body_id = body->get_instance_id();
@@ -1637,8 +1812,6 @@ VividDebris::Piece VividDebris::_make(Built &p_piece) {
     piece.radius = radius;
     piece.gravity_scale = p_piece.spec.gravity_scale;
     piece.look_id = look->get_instance_id();
-    piece.hulls = std::move(hulls);
-    piece.faces = std::move(p_piece.faces);
     piece.centre = p_piece.centre;
     piece.spec = p_piece.spec;
     piece.unit_mass = p_piece.unit_mass;
@@ -1680,14 +1853,24 @@ VividDebris::Piece *VividDebris::_place(Piece &&p_piece, const Transform3D &p_at
 
 bool VividDebris::_ready_to_fall(Piece &p_piece) {
     if (!p_piece.cut && !p_piece.merging) return false;
-    if (p_piece.wait > RELEASE_TIMEOUT) return true;
+    if (p_piece.wait > RELEASE_TIMEOUT) {
+        int behind = 0;
+        for (const auto &w : p_piece.waiting) {
+            const VividTerrainChunk *c = manager->active_chunks.has(w.first) ? manager->active_chunks[w.first] : nullptr;
+            behind += c && c->sparse_voxel_chunk && (int32_t)(c->sparse_voxel_chunk->shown_edit_revision() - w.second) < 0;
+        }
+        VIVID_WARN("[DEBRIS] ", p_piece.samples, " m3 waited too long: coarse ground ", p_piece.grounded, ", far shell ", !p_piece.shell || manager->far_terrain.shows(p_piece.shell_stamp), ", chunks behind ", behind, " of ", (int)p_piece.waiting.size());
+        return true;
+    }
     if (!p_piece.grounded) return false;
     if (p_piece.shell && !manager->far_terrain.shows(p_piece.shell_stamp)) return false;
     for (const auto &w : p_piece.waiting) {
         if (!manager->active_chunks.has(w.first)) continue;
         const VividTerrainChunk *chunk = manager->active_chunks[w.first];
         if (!chunk || !chunk->sparse_voxel_chunk) continue;
-        if ((int32_t)(chunk->sparse_voxel_chunk->applied_edit_revision() - w.second) < 0) return false;
+        // A big piece moves on the coarse ground: for it the land only has to look right.
+        const uint32_t done = p_piece.radius >= BIG_RADIUS ? chunk->sparse_voxel_chunk->shown_edit_revision() : chunk->sparse_voxel_chunk->applied_edit_revision();
+        if ((int32_t)(done - w.second) < 0) return false;
     }
     return true;
 }
@@ -1699,6 +1882,46 @@ void VividDebris::_free_ground(Ground &p_ground) {
     p_ground.body = p_ground.shape = RID();
 }
 
+// Cells of COARSE metres, and of FINE ones where edits left it uneven. With wide cells only, the foot
+// of a cliff was a ramp metres inside the block that had just been cut out there: it was shot upwards.
+// A wall stands back from its foot for the same reason.
+static void coarse_ground(int p_size, bool p_edited, const std::function<float(int, int)> &p_height, std::vector<Vector3> &r_tris) {
+    constexpr int COARSE = 8, FINE = 2, STEP = COARSE / FINE;
+    constexpr float WALL = 3.0f; // metres between neighbours
+    const auto quad = [&](const Vector3 &a, const Vector3 &b, const Vector3 &c, const Vector3 &d) { for (const Vector3 &p : { a, b, c, b, d, c }) r_tris.push_back(p); };
+    if (!p_edited) {
+        const int n = p_size / COARSE;
+        std::vector<Vector3> p;
+        for (int j = 0; j <= n; j++) for (int i = 0; i <= n; i++) p.push_back(Vector3((float)(i * COARSE), p_height(i * COARSE, j * COARSE), (float)(j * COARSE)));
+        for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) quad(p[(size_t)(j * (n + 1) + i)], p[(size_t)(j * (n + 1) + i + 1)], p[(size_t)((j + 1) * (n + 1) + i)], p[(size_t)((j + 1) * (n + 1) + i + 1)]);
+        return;
+    }
+    const int n = p_size / FINE, wide = n + 3; // a cell more on every side
+    std::vector<float> raw((size_t)(wide * wide)), h((size_t)((n + 1) * (n + 1)));
+    for (int j = 0; j < wide; j++) for (int i = 0; i < wide; i++) raw[(size_t)(j * wide + i)] = p_height((i - 1) * FINE, (j - 1) * FINE);
+    for (int j = 0; j <= n; j++)
+        for (int i = 0; i <= n; i++) {
+            const float own = raw[(size_t)((j + 1) * wide + i + 1)];
+            float least = own;
+            for (int k = 0; k < 9; k++) least = std::min(least, raw[(size_t)((j + k / 3) * wide + i + k % 3)]);
+            h[(size_t)(j * (n + 1) + i)] = own - least > WALL ? least : own;
+        }
+    const auto at = [&](int i, int j) { return Vector3((float)(i * FINE), h[(size_t)(j * (n + 1) + i)], (float)(j * FINE)); };
+    for (int j = 0; j < n; j += STEP)
+        for (int i = 0; i < n; i += STEP) {
+            const Vector3 a = at(i, j), b = at(i + STEP, j), c = at(i, j + STEP), d = at(i + STEP, j + STEP);
+            bool even = true;
+            for (int v = 0; v <= STEP && even; v++)
+                for (int u = 0; u <= STEP && even; u++) {
+                    const float s = (float)u / STEP, t = (float)v / STEP;
+                    const float flat = s + t <= 1.0f ? a.y + (b.y - a.y) * s + (c.y - a.y) * t : d.y + (c.y - d.y) * (1.0f - s) + (b.y - d.y) * (1.0f - t);
+                    even = std::abs(at(i + u, j + v).y - flat) < 0.4f;
+                }
+            if (even) { quad(a, b, c, d); continue; }
+            for (int v = 0; v < STEP; v++) for (int u = 0; u < STEP; u++) quad(at(i + u, j + v), at(i + u + 1, j + v), at(i + u, j + v + 1), at(i + u + 1, j + v + 1));
+        }
+}
+
 void VividDebris::_update_ground() {
     const int cs = manager->chunk_size;
     for (Ground &g : grounds) g.used = false;
@@ -1706,7 +1929,7 @@ void VividDebris::_update_ground() {
     const auto late = [&] { return vivid_prof::now_usec() - t0 > GROUND_BUDGET_USEC; };
     for (Piece &piece : pieces) {
         RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(piece.body_id));
-        if (!body || !piece.cut || piece.settled) continue;
+        if (!body || !piece.cut || (piece.settled && !piece.unsure)) continue;
         bool complete = true;
         const Vector3 at = body->get_global_position();
         // Wide enough to have the ground ready before the piece gets there; only what is right under it cannot wait.
@@ -1728,7 +1951,7 @@ void VividDebris::_update_ground() {
                         PhysicsServer3D::get_singleton()->body_set_collision_layer(have->body, vivid_layers::COARSE_GROUND | (far ? vivid_layers::FAR_GROUND : 0u));
                     have->far = far;
                     if (have->revision == revision) continue;
-                    if (late()) { ground_timer = 0.0f; continue; }
+                    if (late()) { complete = false; ground_timer = 0.0f; continue; }
                     _free_ground(*have);
                 } else {
                     const bool under = piece.released && at.x + touch > (float)(x * cs) && at.x - touch < (float)((x + 1) * cs) &&
@@ -1743,20 +1966,15 @@ void VividDebris::_update_ground() {
                 have->far = far;
                 const PackedFloat32Array heights = chunk && chunk->get_cached_heightmap().size() == full * full ? chunk->get_cached_heightmap() : PackedFloat32Array();
                 const bool edited = edits && !edits->is_empty();
-                Vector3 p[COARSE_CELLS + 1][COARSE_CELLS + 1];
-                for (int j = 0; j <= COARSE_CELLS; j++)
-                    for (int i = 0; i <= COARSE_CELLS; i++) {
-                        const int lx = i * cs / COARSE_CELLS, lz = j * cs / COARSE_CELLS;
-                        float y = heights.is_empty() ? manager->biome_data->calculate_height((float)(x * cs + lx), (float)(z * cs + lz)) : heights.ptr()[lz * full + lx];
-                        if (edited) y = edits->carve_height((float)(x * cs + lx), (float)(z * cs + lz), y);
-                        p[j][i] = Vector3((float)lx, y, (float)lz);
-                    }
-                PackedVector3Array faces;
-                faces.resize(COARSE_CELLS * COARSE_CELLS * 6);
-                Vector3 *f = faces.ptrw();
-                for (int j = 0; j < COARSE_CELLS; j++)
-                    for (int i = 0; i < COARSE_CELLS; i++)
-                        for (const Vector3 &corner : { p[j][i], p[j][i + 1], p[j + 1][i], p[j][i + 1], p[j + 1][i + 1], p[j + 1][i] }) *f++ = corner;
+                const auto height_at = [&](int lx, int lz) {
+                    const float wx = (float)(x * cs + lx), wz = (float)(z * cs + lz);
+                    const bool inside = lx >= 0 && lz >= 0 && lx <= cs && lz <= cs;
+                    const float y = heights.is_empty() || !inside ? manager->biome_data->calculate_height(wx, wz) : heights.ptr()[lz * full + lx];
+                    return edited ? edits->carve_height(wx, wz, y) : y;
+                };
+                std::vector<Vector3> tris;
+                coarse_ground(cs, edited, height_at, tris);
+                const PackedVector3Array faces = pack<PackedVector3Array>(tris);
                 PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
                 Dictionary data;
                 data["faces"] = faces;
@@ -1793,11 +2011,26 @@ bool VividDebris::_seen(const Piece &p_piece) const {
 }
 
 // The body moves 60 times a second, the screen refreshes more often: draw it in between.
-void VividDebris::_smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, float p_fraction) {
+// EASE-OUT: the solver undoes an overlap at once, however deep: a mountain let go on a heap of rubble
+// stood two metres higher in the next frame. The body may; what is drawn follows by and by.
+void VividDebris::_smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, float p_fraction, float p_passed) {
     const Transform3D xf = p_body->get_global_transform();
-    if (p_new_tick) { p_piece.before = p_piece.now; p_piece.now = xf; }
-    if (MeshInstance3D *look = Object::cast_to<MeshInstance3D>(ObjectDB::get_instance(p_piece.look_id)))
-        look->set_global_transform(p_piece.before.interpolate_with(p_piece.now, p_fraction));
+    if (p_new_tick) {
+        p_piece.before = p_piece.now;
+        p_piece.now = xf;
+        const Vector3 step = xf.origin - p_piece.before.origin;
+        const float far = step.length(), own = 1.2f * MAX(p_body->get_linear_velocity().length(), p_piece.speed) * p_passed + 0.05f;
+        if (far > own && far < 6.0f) {
+            const Vector3 leap = step * (1.0f - own / far);
+            p_piece.slack += leap;
+            p_piece.before.origin += leap;
+        }
+    }
+    if (MeshInstance3D *look = Object::cast_to<MeshInstance3D>(ObjectDB::get_instance(p_piece.look_id))) {
+        Transform3D shown = p_piece.before.interpolate_with(p_piece.now, p_fraction);
+        shown.origin -= p_piece.slack;
+        look->set_global_transform(shown);
+    }
 }
 
 float VividDebris::_crack_speed(const Piece &p_piece) {
@@ -1841,9 +2074,10 @@ void VividDebris::process(double delta) {
 
     const uint64_t tick = Engine::get_singleton()->get_physics_frames();
     const bool new_tick = tick != last_tick;
+    const float passed = (float)MIN(tick - last_tick, (uint64_t)8) / (float)Engine::get_singleton()->get_physics_ticks_per_second();
     last_tick = tick;
     const float fraction = (float)Engine::get_singleton()->get_physics_interpolation_fraction();
-    bool let_go = false, exact_built = false;
+    bool let_go = false;
     for (size_t i = 0; i < pieces.size();) {
         Piece &p = pieces[i];
         RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p.body_id));
@@ -1881,12 +2115,39 @@ void VividDebris::process(double delta) {
             if (p.stir > STIR_NOTICE && p.released && _ready_to_fall(p)) p.stir = STIR_NOTICE;
             if ((p.stir -= (float)delta) <= 0.0f) body->set_can_sleep(true);
         }
+        if (p.settled && p.unsure && !p.stamping && vivid_prof::now_usec() - t2 < SUPPORT_BUDGET_USEC) {
+            p.wait += delta;
+            if (_ready_to_fall(p)) {
+                p.unsure = false;
+                if (!_supported(p, body)) {
+                    _settle(p, body, false);
+                    p.still = 0.0f;
+                    p.before = p.now = body->get_global_transform();
+                    body->set_sleeping(false);
+                }
+            }
+        }
         if (p.released && !p.settled) {
-            _smooth(p, body, new_tick, fraction);
+            const float lag = p.slack.length();
+            if (lag > 0.0f) p.slack *= MAX(0.0f, lag - (EASE_OUT + 3.0f * lag) * (float)delta) / lag;
+            _smooth(p, body, new_tick, fraction, passed);
             p.dent_pause -= (float)delta;
             const bool driven = new_tick && (tick + i) % 6 == 0 && _in_ground(body);
             if (new_tick) {
-                const float speed = body->get_linear_velocity().length();
+                float speed = body->get_linear_velocity().length();
+                // SQUEEZED: a collision cannot make a body faster than it or what hit it was. The solver can:
+                // a stone caught between a mountain and the ground left at 400 m/s, one beside a boulder hopped.
+                // Whoever throws a piece on purpose does it through _push.
+                if (speed > p.speed + 1.0f) {
+                    float most = p.speed;
+                    for (const Piece &q : pieces)
+                        if (&q != &p && !q.settled && q.released && q.speed > most && q.now.origin.distance_to(p.now.origin) < q.radius + p.radius + 3.0f) most = q.speed;
+                    const float limit = most + 1.0f;
+                    if (speed > limit) {
+                        body->set_linear_velocity(body->get_linear_velocity() * (limit / speed));
+                        speed = limit;
+                    }
+                }
                 const float depth = MIN(2.5f, 0.02f * p.speed * std::cbrt((float)p.samples));
                 if (p.speed - speed > DENT_SPEED && depth > 0.3f && p.dent_pause <= 0.0f && !p.stamping && !p.striking && p.spec.softness <= 0.0f) {
                     p.dent_pause = 0.5f;
@@ -1920,9 +2181,7 @@ void VividDebris::process(double delta) {
                         RigidBody3D *other = &q == &p || !q.settled || q.merging ? nullptr : Object::cast_to<RigidBody3D>(ObjectDB::get_instance(q.body_id));
                         if (!other) continue;
                         if (other->get_global_position().y < body->get_global_position().y || !mine.intersects(box(q))) continue;
-                        _settle(q, other, false);
-                        q.still = 0.0f;
-                        other->set_sleeping(false);
+                        q.unsure = true;
                     }
                 }
             }
@@ -1932,13 +2191,13 @@ void VividDebris::process(double delta) {
             const float ease = p.spec.merges ? (p.fell ? 10.0f : 4.0f) : CLAMP(p.restless / (p.samples < 200 ? 1.5f : 4.0f), 1.0f, 3.0f); // soil does not balance on an edge, and once it has hit the ground it is a heap
             const bool slow = body->get_linear_velocity().length() < SETTLE_SPEED * ease && body->get_angular_velocity().length() < SETTLE_SPIN * ease;
             // A piece that floats is free to be pushed; one that only just began to fall is slow too.
-            p.still = slow && p.stir <= 0.0f && p.gravity_scale > 0.0f ? p.still + (float)delta : 0.0f;
+            p.still = slow && p.slack == Vector3() && p.stir <= 0.0f && p.gravity_scale > 0.0f ? p.still + (float)delta : 0.0f;
             if (body->is_sleeping() || p.still > SETTLE_SECONDS / (p.spec.merges ? 3.0f : 1.0f) || driven) {
                 p.buried = driven;
                 if (driven) VIVID_LOG("[DEBRIS] ", p.samples, " m3 driven into the ground");
                 if (p.gravity_scale > 0.0f) {
                     _settle(p, body, true);
-                    _smooth(p, body, true, 1.0f);
+                    _smooth(p, body, true, 1.0f, passed);
                     if (MeshInstance3D *look = Object::cast_to<MeshInstance3D>(ObjectDB::get_instance(p.look_id))) look->set_transform(Transform3D());
                 }
             }
@@ -1946,23 +2205,6 @@ void VividDebris::process(double delta) {
         if (p.no_merge && p.merge_wait > 0.0f && (p.merge_wait -= (float)delta) <= 0.0f && ++p.merge_tries < 8) p.no_merge = false;
         if (p.settled && p.spec.merges && !p.no_merge && !p.stamping && !p.striking && p.hits.empty())
             _dispatch_stamp(p, body->get_global_transform(), true, 0.0f);
-        // The physics engine builds a block of triangles when it is first switched on: one a frame.
-        if (p.settled && !p.stamping && !exact_built && p.exact_on < p.faces.size()) {
-            exact_built = true;
-            if (p.exact_on >= p.exact.size()) { // it lies for the first time
-                Ref<ConcavePolygonShape3D> exact;
-                exact.instantiate();
-                exact->set_faces(p.faces[p.exact_on]);
-                CollisionShape3D *shape = memnew(CollisionShape3D);
-                shape->set_shape(exact);
-                shape->set_disabled(true);
-                body->add_child(shape);
-                p.exact.push_back(shape->get_instance_id());
-            }
-            Object::cast_to<CollisionShape3D>(ObjectDB::get_instance(p.exact[p.exact_on++]))->set_disabled(false);
-            if (p.exact_on == p.faces.size())
-                for (const uint64_t id : p.hulls) Object::cast_to<CollisionShape3D>(ObjectDB::get_instance(id))->set_disabled(true);
-        }
         const bool lost = p.lost;
         if (lost || (p.samples < SMALL_SAMPLES && !p.stamping && p.age > SMALL_LIFETIME && p.settled && !_seen(p))) {
             body->queue_free();

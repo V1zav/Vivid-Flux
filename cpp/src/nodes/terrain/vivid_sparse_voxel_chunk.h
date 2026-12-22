@@ -213,6 +213,9 @@ public:
     bool has_edits() const { return !edits->is_empty(); }
     // The edit revision the player sees and stands on: mesh, and collider where there is one.
     uint32_t applied_edit_revision() const;
+    // The last edit a new mesh was asked for: a slit (BLADE) raises the revision and shows nothing.
+    uint32_t asked_edit_revision = 0;
+    uint32_t shown_edit_revision() const { return mesh_edit_revision; }
     uint32_t get_edit_revision() const { return edits->revision(); }
 
     // Takes this chunk's edits from the persistence layer. Called once, right after creation.

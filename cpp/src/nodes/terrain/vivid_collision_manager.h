@@ -75,6 +75,8 @@ private:
         PackedInt32Array indices;
         uint32_t revision = 0;
         bool planned = false;
+        bool newer = false;  // the mesh here is newer than the plan being built
+        uint64_t asked = 0;  // usec
         VividSparseVoxelChunk::ColliderPlan plan;
     };
     static void free_plan_shapes(VoxelColliderJob &p_job);

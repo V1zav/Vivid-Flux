@@ -10,9 +10,7 @@ using namespace godot;
 
 void VividFissures::open(const VividBlow &p_blow) {
     const Vector3 normal = p_blow.basis.get_column(1);
-    // Into the ground along the blade: downwards, or for a level blade the way the blow went.
-    const bool steep = std::abs(normal.y) < 0.7f;
-    Vector3 down = steep ? Vector3(0, -1, 0) : p_blow.momentum;
+    Vector3 down(0, -1, 0); // only for a blade that goes down: see the caller
     down -= normal * down.dot(normal);
     if (down.length_squared() < 1e-6f) return;
     down.normalize();
@@ -23,7 +21,7 @@ void VividFissures::open(const VividBlow &p_blow) {
     const float length = reach(along), deep = reach(down);
     const float from = p_blow.momentum.dot(along) >= 0.0f ? -1.0f : 1.0f; // the near end
     const float widest = std::clamp(0.05f * std::min(length, deep), 0.6f, 1.5f);
-    const float deepest = steep ? std::clamp(0.45f * std::min(length, deep), 3.0f, MAX_DEPTH) : std::min(8.0f, 0.3f * deep);
+    const float deepest = std::clamp(0.45f * std::min(length, deep), 3.0f, MAX_DEPTH);
     // The crack wanders: its corners lie off the line by a metre or two.
     const int count = std::max(1, (int)std::lround(2.0f * length / STEP));
     std::vector<Vector3> corners;
@@ -31,7 +29,7 @@ void VividFissures::open(const VividBlow &p_blow) {
     for (int i = 0; i <= count; i++) {
         const float s = 2.0f * (float)i / (float)count - 1.0f;
         const uint32_t n = ((uint32_t)i * 2654435761u) ^ (uint32_t)std::lround(p_blow.at.x * 7.0f + p_blow.at.z * 13.0f);
-        const float off = ((float)((n >> 8) & 255) / 255.0f - 0.5f) * (steep ? std::min(2.4f, 0.12f * length) : 0.0f);
+        const float off = ((float)((n >> 8) & 255) / 255.0f - 0.5f) * std::min(2.4f, 0.12f * length);
         const Vector3 p = p_blow.at + along * (length * s * -from * -1.0f) + normal * off;
         // Where the blade enters the ground, or nowhere.
         Vector3 hit = p;

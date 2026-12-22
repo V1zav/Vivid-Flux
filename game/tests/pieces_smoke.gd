@@ -114,7 +114,7 @@ func _physics_process(_delta: float) -> bool:
 			_cut_block(_at, 3.0, 5.0)
 		920:
 			_check(_new().size() == 1, "a boulder: %d" % _new().size())
-			_m.call("deform_sphere", _new()[0].global_position + Vector3(0, -6, 0), 1.5) # wakes it
+			_m.call("deform_sphere", _new()[0].global_position + Vector3(0, -4, 0), 4.0) # takes the ground from under it: it falls, awake
 			for g in _m.get("ground_materials"): g.softness = 1.0 # the boulder itself stays hard
 			_at += Vector3(14, 0, 0)
 			_before = _ground(_at.x, _at.z)

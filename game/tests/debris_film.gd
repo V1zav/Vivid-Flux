@@ -20,6 +20,12 @@ var _cams: Array[Camera3D] = []
 var _view_b: SubViewport
 var _dir := ""
 var _perf := false
+var _state := {}
+var _half := 75.0
+var _struck_at := -9.0
+var _rose := {}
+var _pops := []
+var _flick := {"shape": 0, "woken": 0, "pops": 0, "worst_pop": 0.0, "jumps": 0}
 var _focus := Vector3.ZERO
 var _hill := Vector3.ZERO
 var _toward := Vector3.RIGHT # from the hill to its steepest side
@@ -260,12 +266,35 @@ func _plan(what: String) -> void:
 			for i in 6:
 				for k in 3: _ball(4.0 + i * 0.7, _on(6.0 - 2.5 * i, (float(k) - 1.0) * 2.8, -1.0), 3.0)
 			_limit = 16.0
+		"session": # what the author did: three great cuts through one mountain, then blows on what lies. at=-10,130 world=3716
+			var cut := func(at: float, p: Vector3, fwd: Vector3, slant: float) -> void:
+				var right := fwd.cross(Vector3.UP).normalized().rotated(fwd, deg_to_rad(slant))
+				_blade(at, p + fwd * (_half - 25.0), Vector2(_half, _half), Basis(right, right.cross(fwd), -fwd), fwd * 3e8)
+			_toward = Vector3(0, 0, -1)
+			_half = float(_args.get("r", 75.0))
+			_focus = Vector3(0, 45, 130)
+			_dist = 130.0
+			_high = 45.0
+			cut.call(0.3, Vector3(26.3, 9.6, 90.8), Vector3(0.5, 0, 0.87).normalized(), 0.0)
+			cut.call(3.0, Vector3(-4, 38.8, 109), Vector3(-0.1, 0, 0.995).normalized(), 0.0)
+			cut.call(5.0, Vector3(8.4, 53.2, 112), Vector3(-0.43, 0, 0.9).normalized(), 24.0)
+			cut.call(8.0, Vector3(-38.5, 44.3, 110), Vector3(-0.24, 0, 0.97).normalized(), 24.0)
+			var x := [-40.0, -39.0, -21.0, 5.5, 26.0, 42.5, -10.0, -15.0, 15.0, -30.0]
+			for i in x.size():
+				_do(11.0 + i * 1.6, _strike_down.bind(x[i]), "row at x=%d" % x[i])
+			_limit = float(_args.get("seconds", 34.0))
 		"look": # nothing happens: what the place looks like
 			_focus = _hill
 			_limit = float(_args.get("seconds", 2.0))
 			_strike_end = _limit
 		_: printerr("FILM unknown scene ", what)
 	_script.sort_custom(func(a, b): return a[0] < b[0])
+
+func _strike_down(x: float) -> void: # a row of three into the flank of whatever is there, seen from the south
+	for k in 3:
+		var from := Vector3(x + (k - 1) * 2.8, 47.0, 40.0)
+		var hit := root.world_3d.direct_space_state.intersect_ray(PhysicsRayQueryParameters3D.create(from, from + Vector3(0, 0, 160), 32 | 2))
+		if hit: _m.call("deform_sphere", hit["position"], 3.0)
 
 func _hit_biggest(r: float) -> void:
 	var best: RigidBody3D = null
@@ -343,6 +372,58 @@ func _hanging() -> Dictionary:
 	for k in out: if out[k] is float: out[k] = snappedf(out[k], 0.1)
 	return out
 
+func _drawn(b: RigidBody3D) -> Vector3: # where the player sees it
+	for c in b.get_children(): if c is MeshInstance3D: return c.global_position
+	return b.global_position
+
+## The heaviest mover around a body that was thrown: tonnes and m/s.
+func _beside(b: RigidBody3D) -> String:
+	var said := "nothing moves beside it"
+	var most := 0.0
+	for o in _bodies():
+		if o == b or not o.visible or o.freeze or o.mass <= most: continue
+		var gap: float = o.global_position.distance_to(b.global_position) - pow(o.mass / 2600.0, 0.333) - pow(b.mass / 2600.0, 0.333)
+		if gap > 4.0: continue
+		most = o.mass
+		said = "beside %d t at %.1f m/s" % [o.mass / 1000.0, o.linear_velocity.length()]
+	return said
+
+## Every physics step: a body that gains energy while nobody strikes it has been shot out of another
+## body ("pop"); one that changes its shape or is let loose again and again flickers.
+func _physics_process(delta: float) -> bool:
+	if not _running: return false
+	var g := 14.7
+	for b in _bodies():
+		var id: int = b.get_instance_id()
+		var on := 0
+		for o in b.get_shape_owners(): on = on * 31 + int(not b.is_shape_owner_disabled(o)) + 1
+		var e: float = 0.5 * b.linear_velocity.length_squared() + g * b.global_position.y
+		var was: Array = _state.get(id, [])
+		if not b.visible or not b.can_process():
+			_state.erase(id) # shards made ready, not in play yet
+			continue
+		if not was.is_empty():
+			if was[1] != on: _flick["shape"] += 1
+			if was[2] and not b.freeze: _flick["woken"] += 1
+			if not was[2] and not b.freeze and _t - was[3] > 0.25:
+				var rise: float = b.linear_velocity.y - was[4]
+				if _rose.has(id) and b.linear_velocity.y - _rose[id] > 0.7: # it lasted: the game did not hold it back
+					rise = b.linear_velocity.y - _rose[id]
+					_flick["pops"] += 1
+					_flick["worst_pop"] = maxf(_flick["worst_pop"], rise)
+					if _pops.size() < 40: _pops.append([snappedf(_t, 0.01), roundf(b.mass / 1000.0), snappedf(rise, 0.1), b.global_position.round(), _beside(b)])
+			if b.linear_velocity.length() > 60.0 and was[6] <= 60.0:
+				_flick["fast"] = _flick.get("fast", 0) + 1
+				_pops.append([snappedf(_t, 0.01), roundf(b.mass / 1000.0), "from %.0f to %.0f m/s" % [was[6], b.linear_velocity.length()], b.global_position.round(), _beside(b)])
+			_rose.erase(id)
+			if not b.freeze and _t - was[3] > 0.25 and e - was[0] > 3.0 and b.linear_velocity.y - was[4] > 1.0 and _t - _struck_at > 0.3: _rose[id] = was[4]
+			var moved: float = _drawn(b).distance_to(was[5])
+			if moved > maxf(1.0, 3.0 * delta * maxf(b.linear_velocity.length(), was[6])):
+				_flick["jumps"] += 1
+				if _pops.size() < 40: _pops.append([snappedf(_t, 0.01), roundf(b.mass / 1000.0), "jump %.1f m at %.1f m/s" % [moved, b.linear_velocity.length()], b.global_position.round()])
+		_state[id] = [e, on, b.freeze, was[3] if not was.is_empty() and was[2] == b.freeze else _t, b.linear_velocity.y, _drawn(b), b.linear_velocity.length()]
+	return false
+
 func _process(_delta: float) -> bool:
 	if not _running: return false
 	var now := Time.get_ticks_usec()
@@ -352,7 +433,7 @@ func _process(_delta: float) -> bool:
 	var label := ""
 	while not _script.is_empty() and _script[0][0] <= _t:
 		var step: Array = _script.pop_front()
-		step[1].call()
+		_struck_at = _t; step[1].call()
 		label = step[2]
 		_events.append([snappedf(_t, 0.001), step[2]])
 	var awake := 0
@@ -380,6 +461,9 @@ func _process(_delta: float) -> bool:
 func _finish(mass: float) -> void:
 	_report["hang_after"] = _hanging()
 	_report["seconds"] = _t
+	_report["flicker"] = _flick
+	_report["pops"] = _pops
+	print("FILM flicker ", _flick)
 	_report["mass_left_t"] = mass
 	_report["events"] = _events
 	var ms := []
