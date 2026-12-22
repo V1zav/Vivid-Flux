@@ -1407,8 +1407,15 @@ void VividDebris::_apply_stamped() {
             manager->add_terrain_layers(r.layers);
             if (r.merge) {
                 std::vector<Vector2i> columns;
-                for (const auto &l : r.layers) columns.push_back(Vector2i(l.x, l.z));
+                Vector2i lo(INT_MAX, INT_MAX), hi(INT_MIN, INT_MIN);
+                for (const auto &l : r.layers) {
+                    columns.push_back(Vector2i(l.x, l.z));
+                    lo = lo.min(columns.back());
+                    hi = hi.max(columns.back());
+                }
                 _wait_for_chunks(p, columns);
+                // HEAP-CHECK: the ground may have gone from under the heap while it was worked out.
+                request_check(lo, hi);
                 p.merging = true;
                 VIVID_LOG("[DEBRIS] ", p.samples, " m3 merge with the land");
             } else {

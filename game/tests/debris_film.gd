@@ -156,6 +156,8 @@ func _add_cameras() -> void:
 		_cams.append(c)
 
 func _aim() -> void:
+	_dist = float(_args.get("dist", _dist)) # dist= high=: a scene looked at from further away
+	_high = float(_args.get("high", _high))
 	var side := _toward.cross(Vector3.UP)
 	# A: across the scene from above. B: near and low, from the other hand of the slope.
 	var dirs := [_toward * 0.92 + side * 0.4, _toward * 0.75 - side * 0.66]
@@ -394,6 +396,16 @@ func _finish(mass: float) -> void:
 			if img.get_width() > VIEW.x: img.resize(VIEW.x, VIEW.y, Image.INTERPOLATE_BILINEAR)
 			img.convert(Image.FORMAT_RGB8)
 			img.save_jpg(_dir + "%s_%06d.jpg" % ["ab"[k], int(_shots[i][0] * 1000.0)], 0.88)
+	if _args.has("probe"): # probe=0.68,0.1: what is under this point of the first camera's picture
+		var p: PackedStringArray = _args["probe"].split(",")
+		var on := Vector2(float(p[0]), float(p[1])) * Vector2(root.size)
+		var from := _cams[0].project_ray_origin(on)
+		var hit := root.world_3d.direct_space_state.intersect_ray(PhysicsRayQueryParameters3D.create(from, from + _cams[0].project_ray_normal(on) * 400.0))
+		var what: Object = hit.get("collider")
+		print("FILM probe ", hit.get("position"), " ", what, " from ", from)
+		if what is RigidBody3D:
+			var look: MeshInstance3D = what.get_children().filter(func(c): return c is MeshInstance3D)[0]
+			print("FILM probe %.0f t at %s box %s frozen %s asleep %s" % [what.mass / 1000.0, what.global_position, look.get_aabb().size, what.freeze, what.sleeping])
 	print("FILM %s hang %s -> %s frame %s" % [_dir.get_base_dir().get_file(), _report["hang_before"], _report["hang_after"], _report["frame"]])
 	if not _args.has("world"): _wipe()
 	quit()

@@ -329,12 +329,20 @@ VividEditBounds VividVoxelEdits::carve_cone(const Vector3 &p_apex, float p_slope
 bool VividVoxelEdits::add_run(const Run &p_run, float p_time) {
     if (removed_.use_count() > 1) removed_ = std::make_shared<Removed>(*removed_);
     auto &column = (*removed_)[column_key(p_run.x, p_run.z)];
-    for (const auto &r : column) {
-        if (r.y0 <= p_run.y0 && r.y1 >= p_run.y1) return false;
-    }
-    column.push_back({ p_run.y0, p_run.y1, p_time });
-    removed_count++;
     const auto put_down = layers_->find(column_key(p_run.x, p_run.z));
+    if (std::any_of(column.begin(), column.end(), [&](const auto &r) { return r.y0 <= p_run.y0 && r.y1 >= p_run.y1; })) {
+        // Gone before. Ground heaped here since then goes too, or it breaks off again for ever.
+        bool heaped = false;
+        if (put_down != layers_->end())
+            for (const Span &s : put_down->second) {
+                if (s.solid) heaped = heaped || (s.y0 <= (float)p_run.y1 && s.y1 >= (float)p_run.y0);
+                else if (s.y0 <= (float)p_run.y0 - 0.5f && s.y1 >= (float)p_run.y1 + 0.5f) heaped = false;
+            }
+        if (!heaped) return false;
+    } else {
+        column.push_back({ p_run.y0, p_run.y1, p_time });
+        removed_count++;
+    }
     if (put_down != layers_->end()) {
         push_span(put_down->first, { (float)p_run.y0 - 0.5f, (float)p_run.y1 + 0.5f, p_time, false });
     }

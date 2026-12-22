@@ -458,6 +458,18 @@ void test_edits_primitives() {
         }
     std::snprintf(buf, sizeof(buf), "%d samples differ", differ);
     check(differ == 0, "edits.cut_column_matches_grid", buf);
+    // Broken off, heaped over, broken off again: the second time counts too.
+    VividVoxelEdits twice;
+    twice.remove_runs({ { 0, 0, 14, 18 } }, 1.0);
+    twice.add_layers({ { 0, 0, 12.0f, 17.3f, true } }, 2.0);
+    const uint32_t heaped_over = twice.revision();
+    twice.remove_runs({ { 0, 0, 14, 17 } }, 3.0);
+    runs = { { INT_MIN, 18 } };
+    twice.cut_column(0, 0, runs);
+    check(twice.revision() != heaped_over && runs.back().second == 13, "edits.removed_again");
+    const uint32_t clear = twice.revision();
+    twice.remove_runs({ { 0, 0, 14, 17 } }, 4.0);
+    check(twice.revision() == clear, "edits.removed_once_is_enough");
     // EDIT-LAYER: a heap put into an old crater, cut again, a print pressed in, a piece taken out.
     VividVoxelEdits heap;
     heap.carve_sphere(Vector3(0, 18, 0), 4.0f, VividEditBounds(), 1.0);
