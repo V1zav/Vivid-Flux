@@ -1,6 +1,7 @@
 #ifndef VIVID_DEBRIS_H
 #define VIVID_DEBRIS_H
 
+#include "vivid_blocks.h"
 #include "vivid_voxel_edits.h"
 #include "../../data/resources/vivid_ground_material.h"
 
@@ -70,8 +71,9 @@ struct VividBlow {
 // At rest a piece of ground that `merges` (soil, dust) is poured back into the land as a heap and
 // its body goes; rock stays a body. A boulder that comes down hard presses soft ground in.
 //
-// Big pieces fall on a coarse copy of the land (COARSE_GROUND): the cost of a physics step is the
-// number of ground triangles under the bodies, not the number of bodies.
+// BLOCKS: a big piece is not moved by the physics engine but by vivid_blocks.h, against the voxels of the
+// land (LandTile) and of the other big pieces. For the engine it is a body that nothing can push:
+// a stone of 20 t does not shift a mountain, it is the stone that gives way.
 //
 // A piece of rock lives until the world is left: it is not saved, the hole is.
 //
@@ -104,13 +106,16 @@ private:
     // LANDING: a big piece that hits the ground hard breaks. How hard: stronger and smaller ones bear more.
     static constexpr int CRACK_SAMPLES = 60, BRUSH_CRACK = -1;
     static constexpr float SETTLE_SPEED = 0.25f, SETTLE_SPIN = 0.1f, SETTLE_SECONDS = 0.6f;
+    static constexpr float BLOCK_STILL = 0.06f; // m/s, of its furthest point
     static constexpr double RELEASE_TIMEOUT = 4.0;
     static constexpr float STIR_SECONDS = 3.0f; // at most, if the edit does not reach the collider
     static constexpr float STIR_NOTICE = 0.25f;
 
-    static constexpr float BIG_RADIUS = 8.0f;    // m; from here on a piece uses the coarse ground
+    static constexpr float BIG_RADIUS = 8.0f;    // m; from here on a piece is a block, if it is no splinter
+    static constexpr int BIG_SAMPLES = 400;
     static constexpr int MAX_MARKS = 64;         // newest cuts a piece remembers, for the shader
     static constexpr int MAX_HANGING = 150000;   // columns of one overhang; more is not judged
+    static constexpr float CRUSH_STRENGTH = 1e7f; // Pa of a free edge per unit of `strength`: ground bears ten times more pressed than bent
     // SLICK: a face a blade left is polished until the piece has slid off it.
     static constexpr float SLICK_FRICTION = 0.45f, SLICK_SECONDS = 8.0f;
     static constexpr float EASE_OUT = 1.5f;       // m/s, how the drawn piece follows a leap of its body
@@ -139,6 +144,7 @@ private:
         PackedFloat32Array rest;              // world position at rest, for the shader
         PackedInt32Array indices;
         std::vector<PackedVector3Array> hulls;
+        std::shared_ptr<const vivid_blocks::Shape> block; // only a big one has it
         std::shared_ptr<const Solid> solid;
         std::shared_ptr<const VividVoxelEdits> marks; // the cuts that shaped it, for the shader
         float unit_mass = 1000.0f;            // kg per sample
@@ -207,7 +213,9 @@ private:
         std::shared_ptr<const VividVoxelEdits> marks;
         std::vector<Hit> hits; // not worked on yet
         uint32_t mask = 0;
-        int stood = -1;        // corners it was found to lie on when the engine last said it stands
+        std::shared_ptr<const vivid_blocks::Shape> shape; // BLOCKS; null = the physics engine moves it
+        vivid_blocks::Block block;
+        float peak = 0.0f;     // m/s, lately: a mountain does not stop within one step
         bool unsure = false;   // at rest, but something changed under it: SUPPORT-TEST due
         uint64_t look_id = 0;  // its mesh, drawn between physics ticks
         Transform3D before, now;
@@ -220,9 +228,21 @@ private:
         Vector2i coords;
         RID body, shape;
         uint32_t revision = 0;
-        bool used = false, far = false;
+        bool used = false;
         float idle = 0.0f; // seconds nobody needed it
     };
+
+    struct LandTile { // solid ground of one chunk as it is now, column by column
+        uint32_t revision = 0;
+        std::vector<float> top;
+        std::unordered_map<int, std::vector<std::pair<float, float>>> spans; // columns with air in them, bottom up
+        bool ready = false, asked = false;
+        float idle = 0.0f;
+    };
+    struct LandTask;
+    std::unordered_map<int64_t, LandTile> land;
+    std::vector<std::pair<Vector2i, LandTile>> result_land;
+    int land_tasks = 0;
 
     void _break_up(const VividBlow &p_blow);
     void _dispatch();
@@ -232,7 +252,7 @@ private:
     void _drop_shards();
     void _snapshot(Task &r_task, const Vector2i &p_chunk) const;
     void _dispatch_strike(Piece &p_piece);
-    void _dispatch_stamp(Piece &p_piece, const Transform3D &p_at, bool p_merge, float p_depth);
+    void _dispatch_stamp(Piece &p_piece, const Transform3D &p_at, bool p_merge, float p_depth, bool p_crush = false);
     void _apply_struck();
     void _apply_stamped();
     void _settle(Piece &p_piece, RigidBody3D *p_body, bool p_on);
@@ -241,7 +261,18 @@ private:
     static float _crack_speed(const Piece &p_piece);
     bool _seen(const Piece &p_piece) const; // could the player see it go?
     bool _in_ground(const RigidBody3D *p_body) const;
-    bool _supported(Piece &p_piece, RigidBody3D *p_body) const;
+    bool _supported(const Piece &p_piece, RigidBody3D *p_body) const;
+    // BLOCKS
+    static void _shape_block(const Solid &p_solid, const PackedVector3Array &p_normals, Built &r_piece);
+    static void _read_land(void *p_userdata);
+    void _update_land();
+    float _land_at(const Vector3 &p_at) const;
+    void _step_blocks(int p_ticks);
+    bool _in_block(const Vector3 &p_at) const;
+    bool _lies_still(const RigidBody3D *p_body) const;
+    static Vector3 _velocity(const Piece &p_piece, const RigidBody3D *p_body) { return p_piece.shape ? p_piece.block.v : p_body->get_linear_velocity(); }
+    static Vector3 _turning(const Piece &p_piece, const RigidBody3D *p_body) { return p_piece.shape ? p_piece.block.w : p_body->get_angular_velocity(); }
+    static void _set_motion(Piece &p_piece, RigidBody3D *p_body, const Vector3 &p_velocity, const Vector3 &p_spin);
     void _let_go(Piece &p_piece, RigidBody3D *p_body);
     static void _push(Piece &p_piece, RigidBody3D *p_body, const Vector3 &p_velocity, const Vector3 &p_spin);
     void _wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &p_columns) const;

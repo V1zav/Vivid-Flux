@@ -21,7 +21,6 @@ constexpr uint32_t ENEMY = 1u << 3;   // layer 4: enemy bodies; melee hitbox and
 constexpr uint32_t BARRIER = 1u << 4; // layer 5: conjured walls; solid for bodies, optical for beams
 constexpr uint32_t DEBRIS = 1u << 5;  // layer 6: pieces that broke off the terrain
 constexpr uint32_t FAR_GROUND = 1u << 6; // layer 7: the land under debris where chunks have no collider
-constexpr uint32_t COARSE_GROUND = 1u << 7; // layer 8: the same coarse land everywhere, for big debris only
 
 } // namespace vivid_layers
 } // namespace godot

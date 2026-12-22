@@ -25,6 +25,11 @@ var _half := 75.0
 var _struck_at := -9.0
 var _rose := {}
 var _pops := []
+const GIANT := 5000.0 # tonnes
+var _v := {} # body: [where, velocity]
+var _giants := {}
+var _giant_log := []
+var _giant_tick := 0
 var _flick := {"shape": 0, "woken": 0, "pops": 0, "worst_pop": 0.0, "jumps": 0}
 var _focus := Vector3.ZERO
 var _hill := Vector3.ZERO
@@ -105,6 +110,14 @@ func _run() -> void:
 	for b in _bodies(): _known[b.get_instance_id()] = [b.mass, b.global_position]
 	_last = Time.get_ticks_usec()
 	_running = true
+
+## A big block is always "frozen" for the engine: the game itself moves it.
+func _rests(b: RigidBody3D) -> bool:
+	return b.freeze and b.freeze_mode == RigidBody3D.FREEZE_MODE_STATIC
+
+## How fast it really goes: from where it was a step ago.
+func _speed(b: RigidBody3D) -> Vector3:
+	return _v.get(b.get_instance_id(), [Vector3.ZERO, Vector3.ZERO])[1] if b.freeze else b.linear_velocity
 
 func _all(n: Node) -> Array:
 	var out := [n]
@@ -283,6 +296,12 @@ func _plan(what: String) -> void:
 			for i in x.size():
 				_do(11.0 + i * 1.6, _strike_down.bind(x[i]), "row at x=%d" % x[i])
 			_limit = float(_args.get("seconds", 34.0))
+		"edge": # a hilltop is cut off, then all the ground under it but a ridge 4 m wide, off its middle
+			_focus = _hill - Vector3(0, 10, 0)
+			_dist = 70.0
+			_blade(0.3, _hill - Vector3(0, 12, 0), Vector2(75, 75), Basis())
+			for s in [-1.0, 1.0]: _box(2.5, _hill + Vector3(5.0 + s * 42.0, -14.3, 0), Vector3(40, 2, 60))
+			_limit = 14.0
 		"look": # nothing happens: what the place looks like
 			_focus = _hill
 			_limit = float(_args.get("seconds", 2.0))
@@ -381,48 +400,77 @@ func _beside(b: RigidBody3D) -> String:
 	var said := "nothing moves beside it"
 	var most := 0.0
 	for o in _bodies():
-		if o == b or not o.visible or o.freeze or o.mass <= most: continue
+		if o == b or not o.visible or _rests(o) or o.mass <= most: continue
 		var gap: float = o.global_position.distance_to(b.global_position) - pow(o.mass / 2600.0, 0.333) - pow(b.mass / 2600.0, 0.333)
 		if gap > 4.0: continue
 		most = o.mass
-		said = "beside %d t at %.1f m/s" % [o.mass / 1000.0, o.linear_velocity.length()]
+		said = "beside %d t at %.1f m/s" % [o.mass / 1000.0, _speed(o).length()]
 	return said
 
 ## Every physics step: a body that gains energy while nobody strikes it has been shot out of another
 ## body ("pop"); one that changes its shape or is let loose again and again flickers.
 func _physics_process(delta: float) -> bool:
 	if not _running or _perf: return false # it costs milliseconds itself
+	for b in _bodies():
+		var at: Array = _v.get(b.get_instance_id(), [b.global_position, Vector3.ZERO])
+		if b.visible: _v[b.get_instance_id()] = [b.global_position, (b.global_position - at[0]) / delta]
+	_trace_giants()
 	var g := 14.7
 	for b in _bodies():
 		var id: int = b.get_instance_id()
 		var on := 0
 		for o in b.get_shape_owners(): on = on * 31 + int(not b.is_shape_owner_disabled(o)) + 1
-		var e: float = 0.5 * b.linear_velocity.length_squared() + g * b.global_position.y
+		var e: float = 0.5 * _speed(b).length_squared() + g * b.global_position.y
 		var was: Array = _state.get(id, [])
 		if not b.visible or not b.can_process():
 			_state.erase(id) # shards made ready, not in play yet
 			continue
 		if not was.is_empty():
 			if was[1] != on: _flick["shape"] += 1
-			if was[2] and not b.freeze: _flick["woken"] += 1
-			if not was[2] and not b.freeze and _t - was[3] > 0.25:
-				var rise: float = b.linear_velocity.y - was[4]
-				if _rose.has(id) and b.linear_velocity.y - _rose[id] > 0.7: # it lasted: the game did not hold it back
-					rise = b.linear_velocity.y - _rose[id]
+			if was[2] and not _rests(b): _flick["woken"] += 1
+			if not was[2] and not _rests(b) and _t - was[3] > 0.25:
+				var rise: float = _speed(b).y - was[4]
+				if _rose.has(id) and _speed(b).y - _rose[id] > 0.7: # it lasted: the game did not hold it back
+					rise = _speed(b).y - _rose[id]
 					_flick["pops"] += 1
 					_flick["worst_pop"] = maxf(_flick["worst_pop"], rise)
 					if _pops.size() < 40: _pops.append([snappedf(_t, 0.01), roundf(b.mass / 1000.0), snappedf(rise, 0.1), b.global_position.round(), _beside(b)])
-			if b.linear_velocity.length() > 60.0 and was[6] <= 60.0:
+			if _speed(b).length() > 60.0 and was[6] <= 60.0:
 				_flick["fast"] = _flick.get("fast", 0) + 1
-				_pops.append([snappedf(_t, 0.01), roundf(b.mass / 1000.0), "from %.0f to %.0f m/s" % [was[6], b.linear_velocity.length()], b.global_position.round(), _beside(b)])
+				_pops.append([snappedf(_t, 0.01), roundf(b.mass / 1000.0), "from %.0f to %.0f m/s" % [was[6], _speed(b).length()], b.global_position.round(), _beside(b)])
 			_rose.erase(id)
-			if not b.freeze and _t - was[3] > 0.25 and e - was[0] > 3.0 and b.linear_velocity.y - was[4] > 1.0 and _t - _struck_at > 0.3: _rose[id] = was[4]
+			if not _rests(b) and _t - was[3] > 0.25 and e - was[0] > 3.0 and _speed(b).y - was[4] > 1.0 and _t - _struck_at > 0.3: _rose[id] = was[4]
 			var moved: float = _drawn(b).distance_to(was[5])
-			if moved > maxf(1.0, 3.0 * delta * maxf(b.linear_velocity.length(), was[6])):
+			if moved > maxf(1.0, 3.0 * delta * maxf(_speed(b).length(), was[6])):
 				_flick["jumps"] += 1
-				if _pops.size() < 40: _pops.append([snappedf(_t, 0.01), roundf(b.mass / 1000.0), "jump %.1f m at %.1f m/s" % [moved, b.linear_velocity.length()], b.global_position.round()])
-		_state[id] = [e, on, b.freeze, was[3] if not was.is_empty() and was[2] == b.freeze else _t, b.linear_velocity.y, _drawn(b), b.linear_velocity.length()]
+				if _pops.size() < 40: _pops.append([snappedf(_t, 0.01), roundf(b.mass / 1000.0), "jump %.1f m at %.1f m/s" % [moved, _speed(b).length()], b.global_position.round()])
+		_state[id] = [e, on, _rests(b), was[3] if not was.is_empty() and was[2] == _rests(b) else _t, _speed(b).y, _drawn(b), _speed(b).length()]
 	return false
+
+## Every tenth of a second: where each block of over GIANT tonnes is, how it moves and what touches it.
+func _trace_giants() -> void:
+	_giant_tick += 1
+	for b in _bodies():
+		if not b.visible or b.mass < GIANT * 1000.0: continue
+		b.max_contacts_reported = 64
+		if _giant_tick % 6 != 0: continue
+		var s := PhysicsServer3D.body_get_direct_state(b.get_rid())
+		var touch := {}
+		if s and not _rests(b):
+			for i in s.get_contact_count():
+				var o = s.get_contact_collider_object(i)
+				var who: String = "%dt%s" % [o.mass / 1000.0, "" if _rests(o) else "~"] if o is RigidBody3D else "land"
+				var n: Vector3 = s.get_contact_local_normal(i)
+				var had: Array = touch.get(who, [0, 0.0, 0.0])
+				touch[who] = [had[0] + 1, maxf(had[1], n.y), had[2] + s.get_contact_impulse(i).length() / b.mass]
+		var said := ""
+		for w in touch: said += " %s:%d,ny%.2f,dv%.2f" % [w, touch[w][0], touch[w][1], touch[w][2]]
+		if not _giants.has(b.get_instance_id()): _giants[b.get_instance_id()] = [b.global_position, b.global_basis]
+		var first: Array = _giants[b.get_instance_id()]
+		var gone: Vector3 = b.global_position - first[0]
+		var tilt: float = rad_to_deg((b.global_basis * first[1].inverse()).get_rotation_quaternion().get_angle())
+		_giant_log.append("%.2f id%d %dt %s moved(%.2f %.2f %.2f) tilt %.2f v(%.2f %.2f %.2f) w %.3f |%s" % [_t, b.get_instance_id() % 100000, b.mass / 1000.0,
+			"rest" if _rests(b) else "move", gone.x, gone.y, gone.z, tilt, _speed(b).x, _speed(b).y, _speed(b).z, b.angular_velocity.length(), said])
 
 func _process(_delta: float) -> bool:
 	if not _running: return false
@@ -443,8 +491,8 @@ func _process(_delta: float) -> bool:
 	for b in _bodies():
 		here[b.get_instance_id()] = [b.mass, b.global_position]
 		mass += b.mass / 1000.0
-		if not b.freeze and not b.sleeping: awake += 1
-		if not b.freeze: fastest = maxf(fastest, b.linear_velocity.length())
+		if not _rests(b) and not b.sleeping: awake += 1
+		if not _rests(b): fastest = maxf(fastest, _speed(b).length())
 	for id in here: if not _known.has(id): _events.append([snappedf(_t, 0.001), "born %.0f t" % (here[id][0] / 1000.0)])
 	for id in _known: if not here.has(id): _events.append([snappedf(_t, 0.001), "gone %.0f t at %s" % [_known[id][0] / 1000.0, _known[id][1].round()]])
 	_known = here
@@ -472,6 +520,7 @@ func _finish(mass: float) -> void:
 	ms.sort()
 	_report["frame"] = {"avg": snappedf(ms.reduce(func(a, b): return a + b) / ms.size(), 0.01), "p99": ms[int(ms.size() * 0.99)], "max": ms[-1],
 		"over10": ms.filter(func(v): return v > 10.0).size(), "over33": ms.filter(func(v): return v > 33.0).size(), "n": ms.size()}
+	FileAccess.open(_dir + "giants.txt", FileAccess.WRITE).store_string("\n".join(_giant_log))
 	FileAccess.open(_dir + "frames.csv", FileAccess.WRITE).store_string("\n".join(_csv))
 	FileAccess.open(_dir + "report.json", FileAccess.WRITE).store_string(JSON.stringify(_report, "  "))
 	for i in _shots.size():

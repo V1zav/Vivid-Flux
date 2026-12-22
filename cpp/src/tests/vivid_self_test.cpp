@@ -1,3 +1,4 @@
+#include "../nodes/terrain/vivid_blocks.h"
 #include "../nodes/terrain/vivid_ground_statics.h"
 #include "vivid_self_test.h"
 #include "../core/vivid_input.h"
@@ -99,6 +100,116 @@ void test_edits_floor_revision() {
     check(e.revision() == r0 + 1 && e.required_floor_y() == 5.0f, "edits.floor_lower_bumps");
     e.clear();
     check(e.is_empty() && e.revision() == r0 + 2, "edits.clear_bumps");
+}
+
+// BLOCKS against the textbook: block on an incline (Goodman and Bray), ledge, bearing strength.
+void test_blocks() {
+    using namespace vivid_blocks;
+    const auto box = [](const Vector3 &h, float grain) {
+        Shape s;
+        s.grain = grain;
+        for (int axis = 0; axis < 3; axis++) {
+            const int u = (axis + 1) % 3, v = (axis + 2) % 3;
+            const int nu = MAX(1, (int)std::lround(2.0f * h[u] / grain)), nv = MAX(1, (int)std::lround(2.0f * h[v] / grain));
+            for (int side = -1; side <= 1; side += 2)
+                for (int i = 0; i <= nu; i++)
+                    for (int j = 0; j <= nv; j++) {
+                        Point p;
+                        p.at[axis] = (float)side * h[axis];
+                        p.at[u] = h[u] * (2.0f * (float)i / (float)nu - 1.0f);
+                        p.at[v] = h[v] * (2.0f * (float)j / (float)nv - 1.0f);
+                        p.normal[axis] = (float)side;
+                        p.area = 4.0f * h[u] * h[v] / (float)((nu + 1) * (nv + 1));
+                        s.points.push_back(p);
+                    }
+        }
+        s.unturn = Basis(Vector3(3.0f / (h.y * h.y + h.z * h.z), 0, 0), Vector3(0, 3.0f / (h.x * h.x + h.z * h.z), 0), Vector3(0, 0, 3.0f / (h.x * h.x + h.y * h.y)));
+        return s;
+    };
+    const float G = 14.7f;
+    const auto block = [&](const Shape &s, const Vector3 &h, const Transform3D &at, float mu, float bears, uint64_t id) {
+        Block b;
+        b.id = id; b.shape = &s; b.at = at; b.pull = Vector3(0, -G, 0); b.mass = 8.0f * h.x * h.y * h.z * 2600.0f; b.radius = h.length();
+        b.ground = { mu, bears };
+        b.inside = [h](const Vector3 &p) { return MIN(MIN(h.x - std::abs(p.x), h.y - std::abs(p.y)), h.z - std::abs(p.z)); };
+        return b;
+    };
+    char buf[160];
+    // A block on a slope of `deg` that falls towards +x: how far it slid and how much it turned.
+    struct Went { float slid, tilt, rise; };
+    const auto slope = [&](const Vector3 &h, float deg, float mu, float seconds, float overlap) {
+        const float a = Math::deg_to_rad(deg);
+        const Vector3 n(std::sin(a), std::cos(a), 0), down(std::cos(a), -std::sin(a), 0);
+        const Shape s = box(h, 5.0f);
+        Block b = block(s, h, Transform3D(Basis(Vector3(0, 0, 1), -a), n * (h.y - overlap)), mu, 1e9f, 2);
+        const Vector3 from = b.at.origin;
+        const Basis turn = b.at.basis;
+        std::vector<Block *> all{ &b };
+        float rise = 0.0f;
+        for (int i = 0; i < (int)(seconds * 60.0f); i++) {
+            step(all, [&](const Vector3 &p) { return -n.dot(p) / n.y; }, [&](const Vector3 &) { return Ground{ mu, 1e9f }; }, 1.0f / 60.0f);
+            rise = MAX(rise, (b.at.origin - from).dot(n));
+        }
+        return Went{ (b.at.origin - from).dot(down), Math::rad_to_deg((b.at.basis * turn.transposed()).get_quaternion().get_angle()), rise };
+    };
+    const Vector3 flat(20, 10, 20);
+    Went w = slope(flat, 24.0f, 0.5f, 5.0f, 0.0f);
+    std::snprintf(buf, sizeof(buf), "slid %.3f m, turned %.2f deg, rose %.3f m", w.slid, w.tilt, w.rise);
+    check(std::abs(w.slid) < 0.05f && w.tilt < 0.2f && w.rise < 0.02f, "blocks.lies_below_friction_angle", buf);
+    w = slope(flat, 24.0f, 0.5f, 5.0f, 1.2f);
+    std::snprintf(buf, sizeof(buf), "slid %.3f m, turned %.2f deg, rose %.3f m", w.slid, w.tilt, w.rise);
+    check(std::abs(w.slid) < 0.05f && w.tilt < 0.2f && w.rise < 0.02f, "blocks.born_overlapping_is_not_lifted", buf);
+    w = slope(flat, 35.0f, 0.5f, 2.0f, 0.0f);
+    const float a35 = Math::deg_to_rad(35.0f), should = 0.5f * G * (std::sin(a35) - 0.85f * 0.5f * std::cos(a35)) * 4.0f;
+    std::snprintf(buf, sizeof(buf), "slid %.2f m, should %.2f m, turned %.2f deg", w.slid, should, w.tilt);
+    check(std::abs(w.slid - should) < 0.06f * should && w.tilt < 1.0f, "blocks.slides_by_the_formula", buf);
+    // Base 10, height 40: tips over from atan(10 / 40) = 14 degrees on, whatever the friction.
+    const Went stands = slope(Vector3(5, 20, 5), 12.0f, 1.0f, 4.0f, 0.0f), tips = slope(Vector3(5, 20, 5), 17.0f, 1.0f, 4.0f, 0.0f);
+    std::snprintf(buf, sizeof(buf), "at 12 deg turned %.2f, at 17 deg %.2f", stands.tilt, tips.tilt);
+    check(stands.tilt < 0.3f && tips.tilt > 10.0f, "blocks.tips_by_the_formula", buf);
+
+    // On the lip of a cliff at x = 0, the middle of the mass 7 m (more than a patch) inside or 3 m outside.
+    const auto lip = [&](float x) {
+        const Shape s = box(flat, 5.0f);
+        Block b = block(s, flat, Transform3D(Basis(), Vector3(x, 10, 0)), 0.6f, 1e9f, 2);
+        std::vector<Block *> all{ &b };
+        for (int i = 0; i < 180; i++) step(all, [](const Vector3 &p) { return CLAMP((p.x < 0.0f ? 0.0f : -100.0f) - p.y, -3.0f, 3.0f); }, [](const Vector3 &) { return Ground{ 0.6f, 1e9f }; }, 1.0f / 60.0f);
+        return Math::rad_to_deg(b.at.basis.get_quaternion().get_angle());
+    };
+    const float in = lip(-7.0f), out = lip(3.0f);
+    std::snprintf(buf, sizeof(buf), "middle over the ground turned %.2f deg, over the drop %.2f", in, out);
+    check(in < 0.3f && out > 10.0f, "blocks.ledge", buf);
+
+    // A cube of 40 m on a ridge 3 m high and `wide` m across, off its middle: the ridge is crushed.
+    const auto ridge = [&](float bears, float &r_low, float &r_sunk) {
+        const Vector3 h(20, 20, 20);
+        const Shape s = box(h, 4.0f);
+        Block b = block(s, h, Transform3D(Basis(), Vector3(0, 23, 0)), 0.6f, bears, 2);
+        std::vector<Block *> all{ &b };
+        for (int i = 0; i < 480; i++) step(all, [](const Vector3 &p) { return CLAMP((std::abs(p.x - 1.0f) < 2.0f ? 3.0f : 0.0f) - p.y, -3.0f, 3.0f); }, [&](const Vector3 &) { return Ground{ 0.6f, bears }; }, 1.0f / 60.0f);
+        r_low = 1e9f;
+        for (const Point &p : s.points) r_low = MIN(r_low, b.at.xform(p.at).y);
+        r_sunk = b.crushed;
+        return b.v.length();
+    };
+    float low, sunk, low_hard, sunk_hard;
+    const float still = ridge(1e7f, low, sunk);
+    ridge(1e10f, low_hard, sunk_hard);
+    std::snprintf(buf, sizeof(buf), "rock: lowest %.2f m, crushed %.2f m, %.3f m/s at the end; unbreakable: crushed %.2f m", low, sunk, still, sunk_hard);
+    check(sunk > 0.3f && low < 0.3f && still < 0.05f && sunk_hard < 0.01f, "blocks.thin_support_is_crushed", buf);
+
+    // A heavy block on a hundred times lighter one, and that on the land: nobody hops.
+    const Vector3 small(5, 4, 5);
+    const Shape big_s = box(flat, 5.0f), small_s = box(small, 3.0f);
+    Block under = block(small_s, small, Transform3D(Basis(), Vector3(0, 4, 0)), 0.6f, 1e9f, 2), top = block(big_s, flat, Transform3D(Basis(), Vector3(0, 18, 0)), 0.6f, 1e9f, 3);
+    std::vector<Block *> two{ &top, &under };
+    float hop = 0.0f;
+    for (int i = 0; i < 240; i++) {
+        step(two, [](const Vector3 &p) { return -p.y; }, [](const Vector3 &) { return Ground{ 0.6f, 1e9f }; }, 1.0f / 60.0f);
+        hop = MAX(hop, MAX(under.v.y, top.v.y));
+    }
+    std::snprintf(buf, sizeof(buf), "fastest upwards %.3f m/s, the big one at %.2f m, the small one at %.2f m", hop, top.at.origin.y, under.at.origin.y);
+    check(hop < 0.15f && std::abs(top.at.origin.y - 18.0f) < 0.2f && std::abs(under.at.origin.y - 4.0f) < 0.2f, "blocks.heavy_on_light", buf);
 }
 
 void test_edits_serialize() {
@@ -845,6 +956,7 @@ int VividSelfTest::run() {
     g_checks = 0;
     test_edits_basic();
     test_edits_floor_revision();
+    test_blocks();
     test_edits_serialize();
     test_edits_primitives();
     test_surface_nets_plane();

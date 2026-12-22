@@ -8,6 +8,7 @@ extends SceneTree
 
 const TEST_SEED := 424243
 
+var _held := 0
 var _t := 0
 var _failed := 0
 var _m: Node
@@ -114,6 +115,11 @@ func _physics_process(_delta: float) -> bool:
 			_m.call("deform_sphere", _bodies()[0].global_position - Vector3(0, 5, 0), 6.0)
 		460:
 			var sank: float = float(get_meta("rest")) - _bodies()[0].global_position.y
+			if sank <= 1.0 and _held < 900: # workers take real time, these ticks do not
+				_held += 1
+				_t -= 1
+				return false
+			if _held > 0: print("DEBRIS waited %d ticks more for the ground to go" % _held)
 			_check(sank > 1.0, "falls again when dug under: %.2f" % sank)
 		339:
 			_check(_top - _bodies()[0].global_position.y > 0.8, "it falls: %.2f" % (_top - _bodies()[0].global_position.y))

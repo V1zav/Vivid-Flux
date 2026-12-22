@@ -14,6 +14,9 @@ var _p: CharacterBody3D
 var _home := Vector3.ZERO
 var _at := Vector3.ZERO
 var _before := 0.0
+var _block: RigidBody3D
+var _held := 0
+var _from: Vector3
 var _mass := 0.0
 var _seen: Array = []
 
@@ -68,6 +71,11 @@ func _undercut(at: Vector3) -> void:
 	_m.call("deform_box", Vector3(at.x + 14, top, at.z), Vector3(1.2, 9, 7))
 	for s in [-1.0, 1.0]: _m.call("deform_box", Vector3(at.x + 6, top, at.z + s * 6.0), Vector3(7, 9, 1.2))
 
+func _heaviest() -> RigidBody3D:
+	var best: RigidBody3D = null
+	for b in _new(): if best == null or b.mass > best.mass: best = b
+	return best
+
 func _shot(name: String) -> void:
 	if OS.get_cmdline_user_args().has("shot"): root.get_texture().get_image().save_png("res://logs/pieces_%s.png" % name)
 
@@ -82,7 +90,11 @@ func _physics_process(_delta: float) -> bool:
 			_next(Vector3(0, 0, 0), {})
 			_cut_block(_at, 4.0, 6.0)
 		320:
-			_check(_new().size() == 1, "a block breaks off: %d" % _new().size())
+			if _held == 0: _check(_new().size() == 1, "a block breaks off: %d" % _new().size())
+			if not _new()[0].freeze and _held < 900: # workers take real time, these ticks do not
+				_held += 1
+				_t -= 1
+				return false
 			_check(_new()[0].freeze, "and rests")
 			_mass = _new()[0].mass
 			_shot("block")
@@ -149,8 +161,26 @@ func _physics_process(_delta: float) -> bool:
 		1480:
 			_check(_new().size() >= 1 and _new()[0].mass > 100000.0, "weak ground breaks off: %d" % _new().size())
 			_shot("overhang")
+			_next(Vector3(-60, 0, 40), {"strength": 1.0, "friction": 0.65})
+			_cut_block(_at, 11.0, 14.0) # BLOCKS: big enough to be moved by our own solver
+		1600:
+			_check(_new().size() == 1, "a big block: %d" % _new().size())
+			_block = _new()[0]
+			_from = _block.global_position
+			# stones on it and beside it, then the ground under it but a ridge 2 m wide
+			for k in 3: _m.call("deform_sphere", _from + Vector3(0, 7, 0), 2.0)
+		1700:
+			_block = _heaviest()
+			_from = _block.global_position
+			for s in [-1.0, 1.0]: _m.call("deform_box", Vector3(_at.x + 3.0 + s * 21.0, _ground(_at.x, _at.z) - 1.0, _at.z), Vector3(20, 1.5, 20))
+		1710: _from = _heaviest().global_position
+		2000:
+			_block = _heaviest()
+			_check(_from.y - _block.global_position.y > 1.0, "a ridge does not bear it: down by %.2f" % (_from.y - _block.global_position.y))
+			_check(_block.freeze_mode == RigidBody3D.FREEZE_MODE_STATIC, "it comes to rest")
+			_shot("ridge")
 			_m.set("seed", TEST_SEED + 1)
-		1490:
+		2010:
 			_check(_new().is_empty(), "pieces go with their world")
 			_wipe()
 			quit(_failed)
