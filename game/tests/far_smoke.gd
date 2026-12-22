@@ -34,6 +34,11 @@ func _stay(at: Vector3, frames: int) -> void:
 		_p.velocity = Vector3.ZERO
 		await process_frame
 
+## Until it is so, at most that many real seconds: headless frames go by faster than the workers think.
+func _until(at: Vector3, seconds: float, done: Callable) -> void:
+	var end := Time.get_ticks_msec() + int(seconds * 1000.0)
+	while Time.get_ticks_msec() < end and not done.call(): await _stay(at, 10)
+
 func _snap(name: String, from: Vector3) -> void:
 	if not _args.has("shot"): return
 	_cam.global_position = from
@@ -101,9 +106,11 @@ func _initialize() -> void:
 		await _snap("before", eye)
 		await _stay(_peak + Vector3(0, 30, 0), 420)
 		_m.call("deform_blade", _peak - Vector3(0, 25, 0), Vector2(220, 220), Basis(), Vector3(3e8, 0, 0))
-		await _stay(_peak + Vector3(0, 60, 0), 420)
+		await _until(_peak + Vector3(0, 60, 0), 15.0, func(): return _ground(_peak.x, _peak.z) < before - 15.0)
+		await _stay(_peak + Vector3(0, 60, 0), 300)
 		_check(_ground(_peak.x, _peak.z) < before - 15.0, "the mountain lost its top: %.0f -> %.0f" % [before, _ground(_peak.x, _peak.z)])
-	await _stay(away, 420)
+	await _stay(away, 300)
+	await _until(away, 15.0, func(): var s := _shell(120.0, old); return s[0] > 60 and s[1] < 0.6)
 	var told := _shell(120.0, old)
 	_check(told[0] > 60 and told[1] < 0.6 and told[2] == 0, "the far land is as it was left%s: %d vertices, worst %.2f m off, %d of the old mountain" % [" after a restart" if reload else "", told[0], told[1], told[2]])
 	await _snap("reload" if reload else "after", eye)

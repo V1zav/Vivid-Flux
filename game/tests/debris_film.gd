@@ -391,7 +391,7 @@ func _beside(b: RigidBody3D) -> String:
 ## Every physics step: a body that gains energy while nobody strikes it has been shot out of another
 ## body ("pop"); one that changes its shape or is let loose again and again flickers.
 func _physics_process(delta: float) -> bool:
-	if not _running: return false
+	if not _running or _perf: return false # it costs milliseconds itself
 	var g := 14.7
 	for b in _bodies():
 		var id: int = b.get_instance_id()

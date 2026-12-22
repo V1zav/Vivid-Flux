@@ -15,6 +15,8 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/physics_material.hpp>
+#include <godot_cpp/classes/physics_direct_space_state3d.hpp>
+#include <godot_cpp/classes/physics_point_query_parameters3d.hpp>
 #include <godot_cpp/classes/physics_server3d.hpp>
 #include <godot_cpp/classes/physics_test_motion_parameters3d.hpp>
 #include <godot_cpp/classes/physics_test_motion_result3d.hpp>
@@ -459,7 +461,7 @@ void VividDebris::_finish_piece(const VividBiomeData *p_biome, float p_sharpness
 
     std::vector<Vector3> in_grid((size_t)count);
     for (int i = 0; i < count; i++) in_grid[(size_t)i] = verts[(size_t)i] + r_piece.centre - origin;
-    const int most = r_piece.samples < 100 ? 4 : r_piece.samples < 1000 ? 10 : r_piece.samples < 8000 ? 24 : 48;
+    const int most = r_piece.samples < 100 ? 2 : r_piece.samples < 1000 ? 5 : r_piece.samples < 8000 ? 16 : 40;
     for (HullBlock &b : fit_hulls(g.d, sx, sy, std::move(in_grid), most)) {
         for (Vector3 &p : b.corners) p += origin - r_piece.centre;
         r_piece.hulls.push_back(pack<PackedVector3Array>(b.corners));
@@ -1554,10 +1556,60 @@ bool VividDebris::_in_ground(const RigidBody3D *p_body) const {
 
 // SUPPORT-TEST: does a piece at rest still lie on something, on all sides of its middle? Waking every
 // piece near an edit "to see" let the whole heap twitch each time a pebble melted into the land.
-bool VividDebris::_supported(const Piece &p_piece, RigidBody3D *p_body) const {
+bool VividDebris::_supported(Piece &p_piece, RigidBody3D *p_body) const {
     const Vector3 pull = p_body->get_gravity();
     if (pull.length_squared() < 1e-4f || p_piece.gravity_scale <= 0.0f) return true;
     const Vector3 down = pull.normalized();
+    const Vector3 side = (std::abs(down.x) < 0.9f ? Vector3(1, 0, 0) : Vector3(0, 0, 1)).cross(down).normalized(), front = down.cross(side);
+    const Vector3 middle = p_body->get_global_position();
+    std::vector<float> round;
+    const auto stands = [&](const Vector3 &p_on) { // one more point it lies on; is that enough?
+        const Vector3 to = p_on - middle;
+        const float x = to.dot(side), y = to.dot(front);
+        if (x * x + y * y < 0.01f * p_piece.radius * p_piece.radius) return true; // right under the middle
+        round.push_back(std::atan2(y, x));
+        return false;
+    };
+    const auto all_round = [&] {
+        if (round.size() < 2) return false;
+        std::sort(round.begin(), round.end());
+        float gap = round.front() + (float)Math_TAU - round.back();
+        for (size_t i = 1; i < round.size(); i++) gap = MAX(gap, round[i] - round[i - 1]);
+        return gap < (float)Math_PI + 0.15f;
+    };
+    int found = -1;
+    // A giant by the lowest corners of its hulls: asking the physics engine takes it 15 ms.
+    if (p_piece.radius >= BIG_RADIUS && down.y < -0.9f) {
+        const Transform3D xf = p_body->get_global_transform();
+        const uint32_t owner = (uint32_t)(int32_t)p_body->get_shape_owners()[0];
+        PhysicsDirectSpaceState3D *space = p_body->get_world_3d()->get_direct_space_state();
+        Ref<PhysicsPointQueryParameters3D> point;
+        point.instantiate();
+        point->set_collision_mask(vivid_layers::DEBRIS);
+        TypedArray<RID> own;
+        own.push_back(p_body->get_rid());
+        point->set_exclude(own);
+        const auto on_a_piece = [&](const Vector3 &p_at) { // that lies still itself
+            point->set_position(p_at + down * 0.4f);
+            const TypedArray<Dictionary> hit = space->intersect_point(point, 1);
+            const RigidBody3D *under = hit.is_empty() ? nullptr : Object::cast_to<RigidBody3D>(Dictionary(hit[0])["collider"]);
+            return under && (under->is_freeze_enabled() || under->get_linear_velocity().length() < 0.3f);
+        };
+        for (int s = 0; s < p_body->shape_owner_get_shape_count(owner); s++) {
+            const Ref<ConvexPolygonShape3D> hull = p_body->shape_owner_get_shape(owner, s);
+            if (hull.is_null()) continue;
+            std::vector<Vector3> low;
+            for (const Vector3 &p : hull->get_points()) low.push_back(xf.xform(p));
+            const size_t few = MIN((size_t)4, low.size());
+            std::partial_sort(low.begin(), low.begin() + (ptrdiff_t)few, low.end(), [](const Vector3 &a, const Vector3 &b) { return a.y < b.y; });
+            for (size_t i = 0; i < few; i++)
+                if ((manager->ground_height(low[i].x, low[i].z) > low[i].y - 0.7f || (i < 2 && on_a_piece(low[i]))) && stands(low[i])) return true;
+        }
+        if (all_round()) return true;
+        found = (int)round.size();
+        if (p_piece.stood >= 0 && found >= p_piece.stood) return true; // no less than when the engine said it stands
+        round.clear();
+    }
     Ref<PhysicsTestMotionParameters3D> ask;
     ask.instantiate();
     ask->set_from(p_body->get_global_transform());
@@ -1567,23 +1619,17 @@ bool VividDebris::_supported(const Piece &p_piece, RigidBody3D *p_body) const {
     Ref<PhysicsTestMotionResult3D> told;
     told.instantiate();
     if (!PhysicsServer3D::get_singleton()->body_test_motion(p_body->get_rid(), ask, told)) return false;
-    const Vector3 side = (std::abs(down.x) < 0.9f ? Vector3(1, 0, 0) : Vector3(0, 0, 1)).cross(down).normalized(), front = down.cross(side);
-    const Vector3 middle = p_body->get_global_position();
-    std::vector<float> round;
     for (int i = 0; i < told->get_collision_count(); i++) {
         if (told->get_collision_normal(i).dot(down) > -0.3f) continue;
         const RigidBody3D *under = Object::cast_to<RigidBody3D>(told->get_collider(i));
         if (under && !under->is_freeze_enabled() && under->get_linear_velocity().length() > 0.3f) continue;
-        const Vector3 to = told->get_collision_point(i) - middle;
-        const float x = to.dot(side), y = to.dot(front);
-        if (x * x + y * y < 0.01f * p_piece.radius * p_piece.radius) return true; // right under the middle
-        round.push_back(std::atan2(y, x));
+        if (!stands(told->get_collision_point(i))) continue;
+        p_piece.stood = found;
+        return true;
     }
-    if (round.size() < 2) return false;
-    std::sort(round.begin(), round.end());
-    float gap = round.front() + (float)Math_TAU - round.back();
-    for (size_t i = 1; i < round.size(); i++) gap = MAX(gap, round[i] - round[i - 1]);
-    return gap < (float)Math_PI + 0.15f;
+    const bool firm = all_round();
+    p_piece.stood = firm ? found : -1;
+    return firm;
 }
 
 // At rest a piece is static ground.
@@ -1592,8 +1638,8 @@ void VividDebris::_settle(Piece &p_piece, RigidBody3D *p_body, bool p_on) {
     p_piece.settled = p_on;
     p_piece.buried = p_piece.buried && p_on;
     p_piece.restless = 0.0f;
-    if (p_on) p_body->set_freeze_enabled(true);
-    if (!p_on) p_body->set_freeze_enabled(false);
+    p_piece.stood = -1;
+    p_body->set_freeze_enabled(p_on);
     const uint64_t t1 = vivid_prof::now_usec();
     if (t1 - t0 > 3000) VIVID_LOG("[SLOW-DEBRIS] settle ", p_on, " ", (double)(t1 - t0) / 1000.0, " ms, ", p_piece.samples, " m3");
 }
@@ -1954,7 +2000,7 @@ void VividDebris::_update_ground() {
                     if (late()) { complete = false; ground_timer = 0.0f; continue; }
                     _free_ground(*have);
                 } else {
-                    const bool under = piece.released && at.x + touch > (float)(x * cs) && at.x - touch < (float)((x + 1) * cs) &&
+                    const bool under = piece.released && !piece.settled && at.x + touch > (float)(x * cs) && at.x - touch < (float)((x + 1) * cs) &&
                                        at.z + touch > (float)(z * cs) && at.z - touch < (float)((z + 1) * cs);
                     if (late() && !under) { complete = false; ground_timer = 0.0f; continue; }
                     grounds.push_back(Ground());
@@ -1996,7 +2042,9 @@ void VividDebris::_update_ground() {
         if (at.y < manager->ground_height(at.x, at.z) - 40.0f) piece.lost = true; // fell into a slit out of collider range
     }
     for (size_t i = 0; i < grounds.size();) {
-        if (grounds[i].used) { i++; continue; }
+        // Kept for a while: a mountain at rest is asked about its support again and again.
+        grounds[i].idle = grounds[i].used ? 0.0f : grounds[i].idle + GROUND_EVERY;
+        if (grounds[i].idle < GROUND_KEEP) { i++; continue; }
         _free_ground(grounds[i]);
         grounds.erase(grounds.begin() + (ptrdiff_t)i);
     }
@@ -2078,6 +2126,14 @@ void VividDebris::process(double delta) {
     last_tick = tick;
     const float fraction = (float)Engine::get_singleton()->get_physics_interpolation_fraction();
     bool let_go = false;
+    const char *slow_what = "-"; // the dearest single call, for the log
+    uint64_t slow_usec = 0;
+    const auto timed = [&](const char *p_what, auto &&p_do) {
+        const uint64_t a = vivid_prof::now_usec();
+        p_do();
+        const uint64_t b = vivid_prof::now_usec() - a;
+        if (b > slow_usec) { slow_usec = b; slow_what = p_what; }
+    };
     for (size_t i = 0; i < pieces.size();) {
         Piece &p = pieces[i];
         RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p.body_id));
@@ -2086,7 +2142,7 @@ void VividDebris::process(double delta) {
             p.wait += delta;
             if (_ready_to_fall(p)) {
                 let_go = true;
-                _let_go(p, body);
+                timed("let go", [&] { _let_go(p, body); });
                 VIVID_LOG("[DEBRIS] let go of ", p.samples, " m3 after ", p.wait * 1000.0, " ms");
             }
         }
@@ -2104,7 +2160,7 @@ void VividDebris::process(double delta) {
             i++;
             continue;
         }
-        if (!p.hits.empty() && p.cut && !p.striking && !p.stamping) _dispatch_strike(p);
+        if (!p.hits.empty() && p.cut && !p.striking && !p.stamping) timed("strike", [&] { _dispatch_strike(p); });
         if (p.released && p.slick && ((p.slick_time += (float)delta) > SLICK_SECONDS || p.settled ||
                                       body->get_global_position().distance_to(p.slick_from) > 0.7f * p.radius + 2.0f)) {
             p.slick = false;
@@ -2119,7 +2175,9 @@ void VividDebris::process(double delta) {
             p.wait += delta;
             if (_ready_to_fall(p)) {
                 p.unsure = false;
-                if (!_supported(p, body)) {
+                bool firm = true;
+                timed("support", [&] { firm = _supported(p, body); });
+                if (!firm) {
                     _settle(p, body, false);
                     p.still = 0.0f;
                     p.before = p.now = body->get_global_transform();
@@ -2151,7 +2209,7 @@ void VividDebris::process(double delta) {
                 const float depth = MIN(2.5f, 0.02f * p.speed * std::cbrt((float)p.samples));
                 if (p.speed - speed > DENT_SPEED && depth > 0.3f && p.dent_pause <= 0.0f && !p.stamping && !p.striking && p.spec.softness <= 0.0f) {
                     p.dent_pause = 0.5f;
-                    _dispatch_stamp(p, body->get_global_transform(), false, depth);
+                    timed("dent", [&] { _dispatch_stamp(p, body->get_global_transform(), false, depth); });
                 }
                 if (p.spec.merges && p.speed - speed > 1.5f) p.fell = true;
                 p.crack_pause -= 1.0f / 60.0f;
@@ -2196,7 +2254,7 @@ void VividDebris::process(double delta) {
                 p.buried = driven;
                 if (driven) VIVID_LOG("[DEBRIS] ", p.samples, " m3 driven into the ground");
                 if (p.gravity_scale > 0.0f) {
-                    _settle(p, body, true);
+                    timed("settle", [&] { _settle(p, body, true); });
                     _smooth(p, body, true, 1.0f, passed);
                     if (MeshInstance3D *look = Object::cast_to<MeshInstance3D>(ObjectDB::get_instance(p.look_id))) look->set_transform(Transform3D());
                 }
@@ -2204,7 +2262,7 @@ void VividDebris::process(double delta) {
         }
         if (p.no_merge && p.merge_wait > 0.0f && (p.merge_wait -= (float)delta) <= 0.0f && ++p.merge_tries < 8) p.no_merge = false;
         if (p.settled && p.spec.merges && !p.no_merge && !p.stamping && !p.striking && p.hits.empty())
-            _dispatch_stamp(p, body->get_global_transform(), true, 0.0f);
+            timed("merge", [&] { _dispatch_stamp(p, body->get_global_transform(), true, 0.0f); });
         const bool lost = p.lost;
         if (lost || (p.samples < SMALL_SAMPLES && !p.stamping && p.age > SMALL_LIFETIME && p.settled && !_seen(p))) {
             body->queue_free();
@@ -2213,9 +2271,11 @@ void VividDebris::process(double delta) {
         }
         i++;
     }
+    const uint64_t t5 = vivid_prof::now_usec();
+    if (t5 - t2 > 3000) VIVID_LOG("[SLOW-DEBRIS] pieces ", (double)(t5 - t2) / 1000.0, " ms: worst ", slow_what, " ", (double)slow_usec / 1000.0, " ms");
     ground_timer -= (float)delta;
     if (let_go || ground_timer <= 0.0f) { // the ground is there before the piece moves
-        ground_timer = 0.2f;
+        ground_timer = GROUND_EVERY;
         const uint64_t t3 = vivid_prof::now_usec();
         _update_ground();
         const uint64_t t4 = vivid_prof::now_usec();

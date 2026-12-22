@@ -97,6 +97,7 @@ private:
     static constexpr float SMALL_LIFETIME = 45.0f;
     static constexpr uint64_t SUPPORT_BUDGET_USEC = 1500;
     static constexpr uint64_t GROUND_BUDGET_USEC = 2000;
+    static constexpr float GROUND_EVERY = 0.2f, GROUND_KEEP = 20.0f; // seconds
     static constexpr uint64_t SPAWN_BUDGET_USEC = 2000; // bodies made per frame, at least one
     // SETTLE: a piece this slow for this long becomes static. Jolt keeps a whole heap awake while
     // any body in it twitches: 48 stacked pieces cost 5-20 ms per physics step, for good.
@@ -206,6 +207,7 @@ private:
         std::shared_ptr<const VividVoxelEdits> marks;
         std::vector<Hit> hits; // not worked on yet
         uint32_t mask = 0;
+        int stood = -1;        // corners it was found to lie on when the engine last said it stands
         bool unsure = false;   // at rest, but something changed under it: SUPPORT-TEST due
         uint64_t look_id = 0;  // its mesh, drawn between physics ticks
         Transform3D before, now;
@@ -219,6 +221,7 @@ private:
         RID body, shape;
         uint32_t revision = 0;
         bool used = false, far = false;
+        float idle = 0.0f; // seconds nobody needed it
     };
 
     void _break_up(const VividBlow &p_blow);
@@ -238,7 +241,7 @@ private:
     static float _crack_speed(const Piece &p_piece);
     bool _seen(const Piece &p_piece) const; // could the player see it go?
     bool _in_ground(const RigidBody3D *p_body) const;
-    bool _supported(const Piece &p_piece, RigidBody3D *p_body) const;
+    bool _supported(Piece &p_piece, RigidBody3D *p_body) const;
     void _let_go(Piece &p_piece, RigidBody3D *p_body);
     static void _push(Piece &p_piece, RigidBody3D *p_body, const Vector3 &p_velocity, const Vector3 &p_spin);
     void _wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &p_columns) const;

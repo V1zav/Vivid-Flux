@@ -41,7 +41,7 @@ static const float DEBUG_SPHERE_RADIUS = 4.0f;
 // slips between the samples in places, which is what made the old blade cut ragged.
 static const Vector2 DEBUG_BLADE_HALF = Vector2(45.0f, 40.0f); // along, deep
 static const float DEBUG_BLADE_MOMENTUM = 2.0e7f;
-static const Vector2 DEBUG_FELL_HALF = Vector2(250.0f, 250.0f);
+static const Vector2 DEBUG_FELL_HALF = Vector2(75.0f, 75.0f);
 static const float DEBUG_FELL_MOMENTUM = 3.0e8f; // kg m/s: 2 m/s to a hilltop of 150 000 t
 static const float DEBUG_FELL_SLANT_DEG = 24.0f;
 static const float DEBUG_FELL_REACH = 300.0f;
