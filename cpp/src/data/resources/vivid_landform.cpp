@@ -89,6 +89,33 @@ float range_field(const Params &p, float x, float z) {
     return body + 0.8f * chain;
 }
 
+// ===== WALL-RAMP =====
+// The world is sampled every metre. A wall whose foot-to-top run is about two samples falls
+// between them differently along its length, and a smooth cliff comes out ribbed. So walls are
+// laid out in METRES: noise is turned into a distance by its own gradient, and the profile is a
+// straight incline (which a metre grid reproduces exactly, however steep) with rounded ends no
+// tighter than WALL_ROUND. p_run is the full foot-to-top run.
+constexpr float WALL_ROUND = 1.6f;
+inline float wall(float p_dist, float p_run) {
+    const float t = clamp01(p_dist / p_run);
+    const float k = std::min(0.5f, WALL_ROUND / p_run);
+    const float v = 1.0f / (1.0f - k);
+    if (t < k) return v * t * t / (2.0f * k);
+    if (t > 1.0f - k) return 1.0f - v * (1.0f - t) * (1.0f - t) / (2.0f * k);
+    return v * (t - 0.5f * k);
+}
+
+// Value of a field plus how fast it changes per metre. The floor keeps the distance finite
+// around the field's own peaks, where there is no wall anyway.
+template <typename Field>
+inline float with_slope(const Field &p_field, float x, float z, float p_floor, float &r_slope) {
+    constexpr float E = 1.5f;
+    const float v = p_field(x, z);
+    const float dx = (p_field(x + E, z) - v) / E, dz = (p_field(x, z + E) - v) / E;
+    r_slope = std::max(p_floor, std::sqrt(dx * dx + dz * dz));
+    return v;
+}
+
 inline float arrival(float x, float z) {
     return 1.0f - smooth(ARRIVAL_INNER, ARRIVAL_OUTER, std::sqrt(x * x + z * z));
 }
@@ -97,17 +124,25 @@ inline float arrival(float x, float z) {
 
 float terrace(const Params &p, float x, float z, float ground) {
     const uint32_t s = (uint32_t)p.seed + 100;
-    const float mound = smooth(-0.35f, 0.75f, gnoise(x / 105.0f, z / 105.0f, s));
-    const float h = ground + mound * p.terrace_height * 4.0f;
+    float slope;
+    const float rise = p.terrace_height * 4.0f;
+    const float h = ground + with_slope([s, rise](float a, float b) {
+        return rise * smooth(-0.35f, 0.75f, gnoise(a / 105.0f, b / 105.0f, s));
+    }, x, z, 0.0f, slope);
+    // Steeper hillside: the riser takes more of the step, so it never gets shorter than ~4 m.
+    const float riser = std::min(0.8f, std::max(0.3f, 4.0f * slope / p.terrace_height));
     const float wobble = 1.2f * gnoise(x / 24.0f, z / 24.0f, s + 1);
-    return lerp(h, steps(h + wobble, p.terrace_height, 0.3f), p.terrace_strength);
+    return lerp(h, steps(h + wobble, p.terrace_height, riser), p.terrace_strength);
 }
 
 float plateau(const Params &p, float x, float z, float ground) {
     const uint32_t s = (uint32_t)p.seed + 200;
-    const float n = gnoise(x / 92.0f, z / 92.0f, s) + 0.3f * gnoise(x / 31.0f, z / 31.0f, s + 1);
-    const float tier1 = smooth(0.02f, 0.13f, n);
-    const float tier2 = smooth(0.36f, 0.46f, n);
+    float slope;
+    const float n = with_slope([s](float a, float b) {
+        return gnoise(a / 92.0f, b / 92.0f, s) + 0.3f * gnoise(a / 31.0f, b / 31.0f, s + 1);
+    }, x, z, 0.006f, slope);
+    const float tier1 = wall((n - 0.04f) / slope, 5.5f);
+    const float tier2 = wall((n - 0.38f) / slope, 4.0f);
     // Tops are cut level: the ground's own swell mostly disappears under the table.
     const float level = lerp(ground, ground * 0.55f, tier1 * p.plateau_amount);
     return level + p.plateau_height * (tier1 + 0.55f * tier2) * p.plateau_amount;
@@ -115,13 +150,17 @@ float plateau(const Params &p, float x, float z, float ground) {
 
 float canyon(const Params &p, float x, float z, float ground) {
     const uint32_t s = (uint32_t)p.seed + 300;
-    const float wx = x + 16.0f * gnoise(x / 48.0f, z / 48.0f, s + 1);
-    const float wz = z + 16.0f * gnoise(x / 48.0f, z / 48.0f, s + 2);
     // Zero lines of a noise are connected by construction: corridors join, never dead-end.
-    const float c = std::fabs(gnoise(wx / 125.0f, wz / 125.0f, s));
+    float slope;
+    const float c = std::fabs(with_slope([s](float a, float b) {
+        const float wx = a + 16.0f * gnoise(a / 48.0f, b / 48.0f, s + 1);
+        const float wz = b + 16.0f * gnoise(a / 48.0f, b / 48.0f, s + 2);
+        return gnoise(wx / 125.0f, wz / 125.0f, s);
+    }, x, z, 0.005f, slope));
     const float w = p.canyon_width * (0.75f + 0.5f * gnoise(x / 210.0f, z / 210.0f, s + 3));
-    const float ledge = smooth(w * 0.55f, w * 0.75f, c);
-    const float rim = smooth(w * 1.15f, w * 1.4f, c);
+    const float d = (c - w * 0.55f) / slope; // metres from the foot of the wall
+    const float ledge = wall(d, 3.8f);
+    const float rim = wall(d - 8.0f, 4.2f); // a ledge ~4 m wide between the two walls
     // The tableland stands above its surroundings and the floor sits near them, so a corridor
     // is a road through the region, not a pit.
     return ground * 0.6f + p.canyon_depth * (0.45f * ledge + 0.55f * rim);
@@ -150,8 +189,7 @@ float basalt(const Params &p, float x, float z, float ground) {
     // Nearest centre on a slightly shaken hexagonal lattice: columns, not a Voronoi mess.
     const float row_h = COL * 0.866f;
     const int rz = (int)std::floor(z / row_h);
-    float best = 1e9f, cx = 0.0f, cz = 0.0f;
-    uint32_t bh = 0;
+    struct Column { float d = 1e9f, x = 0.0f, z = 0.0f; uint32_t h = 0; } a, b; // nearest two
     for (int j = rz - 1; j <= rz + 2; j++) {
         const float shift = (j & 1) ? 0.5f : 0.0f;
         const int rx = (int)std::floor(x / COL - shift);
@@ -160,14 +198,24 @@ float basalt(const Params &p, float x, float z, float ground) {
             const float px = ((float)i + shift + 0.22f * (unit(h) - 0.5f)) * COL;
             const float pz = ((float)j + 0.22f * (unit(rehash(h)) - 0.5f)) * row_h;
             const float d = (x - px) * (x - px) + (z - pz) * (z - pz);
-            if (d < best) { best = d; cx = px; cz = pz; bh = h; }
+            if (d < a.d) { b = a; a = { d, px, pz, h }; }
+            else if (d < b.d) { b = { d, px, pz, h }; }
         }
     }
     // Height is decided per column, so tops are level and sides are walls. Clusters rise in
     // steps of a jumpable height at their edge and stand as walls in the middle.
-    const float cluster = smooth(0.0f, 0.62f, gnoise(cx / 62.0f, cz / 62.0f, s + 1));
-    const float r = unit(rehash(bh ^ 0xA5A5u));
-    return ground + 0.35f * r + p.basalt_height * cluster * (0.7f + 0.6f * r);
+    auto top = [&](const Column &c) {
+        const float cluster = smooth(0.0f, 0.62f, gnoise(c.x / 62.0f, c.z / 62.0f, s + 1));
+        const float r = unit(rehash(c.h ^ 0xA5A5u));
+        return 0.35f * r + p.basalt_height * cluster * (0.7f + 0.6f * r);
+    };
+    constexpr float EDGE = 1.2f; // half the run of a column's wall
+    // Distance to the shared face; the wall straddles it, so faces come out straight.
+    const float gap = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z));
+    const float face = (b.d - a.d) / (2.0f * std::max(1.0f, gap));
+    const float ha = top(a);
+    if (face >= EDGE) return ground + ha;
+    return ground + lerp(top(b), ha, wall(face + EDGE, 2.0f * EDGE));
 }
 
 float glacier(const Params &p, float x, float z, float ground) {
@@ -177,9 +225,12 @@ float glacier(const Params &p, float x, float z, float ground) {
     const float along = x * ca + z * sa, across = -x * sa + z * ca;
     // A tongue of ice: raised, smooth, long swells like a stopped sea.
     float h = ground * 0.8f + 5.0f + 2.4f * gnoise(along / 95.0f, across / 38.0f, s + 1);
-    const float c = std::fabs(gnoise(along / 120.0f, (across + 9.0f * gnoise(x / 40.0f, z / 40.0f, s + 4)) / 42.0f, s + 2));
+    float slope;
+    const float c = std::fabs(with_slope([s](float u, float v) {
+        return gnoise(u / 120.0f, (v + 9.0f * gnoise(u / 40.0f, v / 40.0f, s + 4)) / 42.0f, s + 2);
+    }, along, across, 0.004f, slope));
     const float open = smooth(-0.15f, 0.25f, gnoise(x / 85.0f, z / 85.0f, s + 3));
-    return h - p.glacier_depth * (1.0f - smooth(0.03f, 0.10f, c)) * open;
+    return h - p.glacier_depth * (1.0f - wall(c / slope - 1.2f, 3.4f)) * open;
 }
 
 float facets(const Params &p, float x, float z, float ground) {

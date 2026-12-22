@@ -22,6 +22,7 @@ class VividWorldSaveSystem;
 class VividTerrainManager;
 class Area3D;
 class VividWorkbench;
+class VividSettingsMenu;
 
 class VividPlayer : public CharacterBody3D {
     GDCLASS(VividPlayer, CharacterBody3D)
@@ -34,9 +35,21 @@ private:
     // Movement parameters
     float speed = 5.0f;
     float sprint_multiplier = 1.6f;   // hold Shift → speed * this
-    float jump_velocity = 4.5f;
-    float gravity = 9.8f;
+    float jump_velocity = 6.2f;       // ~2 m at normal gravity
+    int air_jumps = 1;                // extra jumps before touching the ground again
+    int air_jumps_left = 0;
+    float gravity_scale = 1.0f;       // on top of what the world applies here (GRAVITY)
+    Vector3 up = Vector3(0, 1, 0);    // away from the local pull; the body and camera turn to it
+    bool observer = false;            // free flight through anything, no body (debug)
+    float observer_speed = 30.0f;
+    float step_distance = 0.0f;       // walked since the last footstep
+    int step_side = 1;
+    void _move_observer(const Vector2 &p_dir, double delta);
+    void _turn_to_gravity(const Vector3 &p_pull, double delta);
+    void _update_footsteps(double delta);
     float sensitivity = 0.1f;          // mouse; user value in settings [controls] mouse_sensitivity
+    bool invert_y = false;
+    float fov = 75.0f;
     float look_stick_speed = 2.5f;     // gamepad right stick, rad/s at full deflection ([controls])
     float interact_range = 3.0f;      // metres for the interact ray
 
@@ -90,6 +103,8 @@ private:
     TypedArray<VividSpellFilter> equipped_filters; // parts in the scheme: distinct, at most scheme_capacity
     int scheme_capacity = 2;                       // later: from the Prism's purity (SPELLCRAFT §5)
     VividWorkbench *workbench = nullptr;           // child UI, created in _ready
+    VividSettingsMenu *settings_menu = nullptr;    // Esc menu, created in _ready
+    bool _ui_open() const;
     void _update_magic(double delta);
     void _add_overload(float p_cost);
     void _burn_terrain(const Vector3 &p_at, float p_radius);
@@ -134,8 +149,24 @@ public:
     void set_sensitivity(float p_sensitivity);
     float get_sensitivity() const;
 
-    void set_gravity(float p_gravity);
-    float get_gravity() const;
+    // The pull itself is PhysicsBody3D::get_gravity(): the world plus any Area3D zone here.
+    void set_gravity_scale(float p_scale) { gravity_scale = p_scale; }
+    float get_gravity_scale() const { return gravity_scale; }
+    void set_air_jumps(int p_count) { air_jumps = MAX(0, p_count); }
+    int get_air_jumps() const { return air_jumps; }
+
+    // Observer: noclip flight, untouchable, leaves no footsteps.
+    void set_observer(bool p_on);
+    bool is_observer() const { return observer; }
+
+    // User preferences (settings file over the inspector defaults); called again on every change.
+    void apply_user_settings();
+    float get_look_stick_speed() const { return look_stick_speed; }
+    bool get_invert_y() const { return invert_y; }
+    float get_fov() const { return fov; }
+    enum HudMode { HUD_PLAY = 0, HUD_DEBUG = 1, HUD_OFF = 2, HUD_MODE_COUNT = 3 };
+    void set_hud_mode(int p_mode);
+    int get_hud_mode() const { return hud_mode; }
 
     void set_sprint_multiplier(float v);
     float get_sprint_multiplier() const;
@@ -144,7 +175,7 @@ public:
     // Actions return false when they cannot happen right now (cooldown, recovery, overheat).
     bool start_dash();
     bool get_is_dashing() const { return is_dashing; }
-    bool is_invulnerable() const { return is_dashing; }
+    bool is_invulnerable() const { return is_dashing || observer; }
 
     // Combat
     bool start_attack();
@@ -213,7 +244,9 @@ private:
 
     // ===== DEBUG HUD + TELEPORT (extends the existing FPSLabel/Display) =====
     VividTerrainManager *terrain_manager = nullptr; // valid only right after _ensure_terrain_manager()
-    bool show_debug_hud = true;
+    int hud_mode = HUD_PLAY;
+    void _debug_gravity_zone();
+    void _debug_next_weather();
     void _ensure_terrain_manager();
 
     // ===== TERRAFORM DEBUG (hotkeys G / J) =====

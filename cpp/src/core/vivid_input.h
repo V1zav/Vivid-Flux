@@ -32,10 +32,12 @@ extern const char *const LOOK_LEFT, *const LOOK_RIGHT, *const LOOK_UP, *const LO
 extern const char *const JUMP, *const SPRINT, *const DASH;
 extern const char *const ATTACK, *const CAST, *const CAST_WALL, *const CYCLE_ELEMENT,
     *const WORKBENCH;
-extern const char *const INTERACT, *const EXTRACT, *const ABORT_RUN, *const TOGGLE_MOUSE;
+extern const char *const INTERACT, *const EXTRACT, *const ABORT_RUN, *const TOGGLE_MOUSE,
+    *const TOGGLE_FULLSCREEN;
 extern const char *const DEBUG_HUD, *const DEBUG_TP_PLAINS, *const DEBUG_TP_HILLS,
     *const DEBUG_TP_MOUNTAINS, *const DEBUG_TP_ORIGIN, *const DEBUG_UNSTUCK,
-    *const DEBUG_CARVE, *const DEBUG_CUT;
+    *const DEBUG_CARVE, *const DEBUG_CUT, *const DEBUG_FLY, *const FLY_DOWN, *const DEBUG_GRAVITY,
+    *const DEBUG_WEATHER;
 
 // Registers every action with its default events (skipping actions the project already
 // defines), then applies [input] overrides from user settings and writes the file if it had

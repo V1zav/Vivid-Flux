@@ -75,6 +75,7 @@ VividTerrainManager::VividTerrainManager() {
     generator.init(this);
     jobs.init(this);
     lifecycle.init(this);
+    far_terrain.init(this);
     persistence.init(save_system);
 }
 
@@ -318,6 +319,13 @@ void VividTerrainManager::_process(double delta) {
     }
     // FULL_VOXEL colliders queued by mesh finalize, within their frame budget (COL-QUEUE).
     collision_mgr.process_voxel_colliders(get_player_position());
+    far_terrain.process(get_player_position());
+}
+
+void VividTerrainManager::set_ground_parameter(const StringName &p_name, const Variant &p_value) {
+    const Ref<ShaderMaterial> near_material = terrain_material;
+    if (near_material.is_valid()) near_material->set_shader_parameter(p_name, p_value);
+    if (far_terrain.get_material().is_valid()) far_terrain.get_material()->set_shader_parameter(p_name, p_value);
 }
 
 // ========================================================================

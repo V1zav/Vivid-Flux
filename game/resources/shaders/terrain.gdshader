@@ -22,6 +22,17 @@ uniform float snow_level = 34.0;
 uniform float snow_band = 16.0;
 uniform float crystal_glow : hint_range(0.0, 1.0) = 0.12;
 
+// Дальняя оболочка (FAR-SHELL): тот же материал, но плитки под загруженными чанками схлопнуты.
+uniform bool far_shell = false;
+uniform sampler2D chunk_mask : filter_nearest, repeat_disable, hint_default_black;
+
+// Погода (VividWeather) и следы (VividGroundTraces).
+uniform float wetness : hint_range(0.0, 1.0) = 0.0;
+uniform float snow_cover : hint_range(0.0, 1.0) = 0.0;
+uniform sampler2D trace_map : repeat_enable, filter_linear, hint_default_black;
+uniform vec3 trace_center = vec3(0.0); // xz — центр окна, y — есть ли следы вообще
+uniform float trace_window = 64.0;
+
 varying vec3 world_pos;
 varying vec3 world_normal;
 varying vec4 cover;
@@ -30,6 +41,9 @@ void vertex() {
     world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
     world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
     cover = COLOR;
+    if (far_shell && texelFetch(chunk_mask, ivec2(round(UV)) & ivec2(63), 0).r > 0.5) {
+        VERTEX = vec3(0.0);
+    }
 }
 
 // Трипланар в мировых координатах (непрерывен через чанки). Градиенты передаются явно: выборка
@@ -104,12 +118,39 @@ void fragment() {
         spec = mix(spec, 0.5, k.g);
     }
 
-    float snow = smoothstep(snow_level, snow_level + snow_band, world_pos.y + grain * 14.0)
-               * smoothstep(0.55, 0.80, up);
+    // Мокрая порода темнее и глаже; лёд и кристалл и так гладкие.
+    if (wetness > 0.0) {
+        float soak = wetness * (0.45 + 0.55 * up);
+        ground *= 1.0 - 0.38 * soak * (1.0 - max(k.g, k.b));
+        rough = mix(rough, 0.38, soak * 0.8);
+        spec = mix(spec, 0.4, soak);
+    }
+
+    float level = up > 0.5 ? smoothstep(0.55, 0.80, up) : 0.0;
+    float snow = smoothstep(snow_level, snow_level + snow_band, world_pos.y + grain * 14.0);
+    // Выпавший снег ложится пятнами: сперва в низинах рельефа породы, потом сплошь.
+    snow = max(snow, smoothstep(0.0, 0.35, snow_cover * 1.35 - 0.35 - grain * 1.2)) * level;
     if (snow > 0.0) {
         ground = mix(ground, tri(snow_texture, world_pos, dx, dy, w, uv_scale * 0.5) * 0.85, snow);
         rough = mix(rough, 0.8, snow);
         glow *= 1.0 - snow;
+    }
+
+    // Следы: вмятина читается наклоном нормали и тоном. Мягкость решает материал под ногой.
+    if (trace_center.y > 0.5) {
+        float near_fade = 1.0 - smoothstep(24.0, 30.0, distance(world_pos.xz, trace_center.xz));
+        float soft = max(snow, max(0.55 * k.a, 0.6 * wetness * soil * (1.0 - max(k.r, max(k.g, k.b)))));
+        if (near_fade * soft > 0.01) {
+            vec2 uv = world_pos.xz / trace_window;
+            float e = 0.07 / trace_window;
+            float mark = textureLod(trace_map, uv, 0.0).r;
+            vec2 dent = vec2(textureLod(trace_map, uv + vec2(e, 0.0), 0.0).r - textureLod(trace_map, uv - vec2(e, 0.0), 0.0).r,
+                             textureLod(trace_map, uv + vec2(0.0, e), 0.0).r - textureLod(trace_map, uv - vec2(0.0, e), 0.0).r);
+            float a = near_fade * soft;
+            ground *= 1.0 - 0.45 * mark * a;
+            n = normalize(n + vec3(dent.x, 0.0, dent.y) * 0.9 * a);
+            NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
+        }
     }
 
     ALBEDO = ground;

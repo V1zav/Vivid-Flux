@@ -41,6 +41,7 @@ enum Section : uint8_t {
     SPARSE_FREE,    // deferred sparse chunk frees
     HM_COLLISION,   // heightmap collision manager
     COLLIDER,       // _setup_voxel_collision (deferred call, outside TERRAIN)
+    FAR_SHELL,      // far terrain mask + mesh upload
     BRUSH,          // _apply_brush CSG write + remesh requests
     SECTION_COUNT
 };

@@ -17,7 +17,6 @@ class VividEnemy : public CharacterBody3D {
 private:
     float max_hp = 30.0f;
     float hp = 30.0f;
-    float gravity = 9.8f;
 
     // Aggro / approach (no navmesh — just walk toward the player's XZ; terrain / magic walls block
     // it via physics). Enemy commits (stops moving) once it is winding up an attack.

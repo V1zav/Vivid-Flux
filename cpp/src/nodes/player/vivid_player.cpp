@@ -6,6 +6,9 @@
 #include "../magic/vivid_magic_wall.h"
 #include "../magic/vivid_beam_optics.h"
 #include "../magic/vivid_workbench.h"
+#include "../world/vivid_gravity_zone.h"
+#include "../world/vivid_weather.h"
+#include "vivid_settings_menu.h"
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/viewport.hpp>
@@ -50,8 +53,6 @@ static const float HUD_PERIOD = 0.1f;
 VividPlayer::VividPlayer() {
     // Дефолтные настройки
     speed = 15.0f;
-    jump_velocity = 4.5f;
-    gravity = 9.8f;
     sensitivity = 0.1f;
     camera_rotation_x = 0.0f;
     fps_label = nullptr;
@@ -75,9 +76,20 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_sensitivity"), &VividPlayer::get_sensitivity);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "sensitivity", PROPERTY_HINT_RANGE, "0.01,1.0,0.01"), "set_sensitivity", "get_sensitivity");
 
-    ClassDB::bind_method(D_METHOD("set_gravity", "p_gravity"), &VividPlayer::set_gravity);
-    ClassDB::bind_method(D_METHOD("get_gravity"), &VividPlayer::get_gravity);
-    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "gravity", PROPERTY_HINT_RANGE, "0.0,50.0,0.1"), "set_gravity", "get_gravity");
+    ClassDB::bind_method(D_METHOD("set_gravity_scale", "p_scale"), &VividPlayer::set_gravity_scale);
+    ClassDB::bind_method(D_METHOD("get_gravity_scale"), &VividPlayer::get_gravity_scale);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "gravity_scale", PROPERTY_HINT_RANGE, "0.0,4.0,0.05"), "set_gravity_scale", "get_gravity_scale");
+    ClassDB::bind_method(D_METHOD("set_air_jumps", "p_count"), &VividPlayer::set_air_jumps);
+    ClassDB::bind_method(D_METHOD("get_air_jumps"), &VividPlayer::get_air_jumps);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "air_jumps", PROPERTY_HINT_RANGE, "0,5,1"), "set_air_jumps", "get_air_jumps");
+    ClassDB::bind_method(D_METHOD("set_observer", "p_on"), &VividPlayer::set_observer);
+    ClassDB::bind_method(D_METHOD("is_observer"), &VividPlayer::is_observer);
+    ClassDB::bind_method(D_METHOD("set_hud_mode", "p_mode"), &VividPlayer::set_hud_mode);
+    ClassDB::bind_method(D_METHOD("get_hud_mode"), &VividPlayer::get_hud_mode);
+    // A foot touched the ground. `position` is the contact point, `direction` the way of travel,
+    // `side` -1 left / +1 right. Emitted from walked distance until a rigged character's feet
+    // emit it from the animation; a character that floats has no contact and emits nothing.
+    ADD_SIGNAL(MethodInfo("footstep", PropertyInfo(Variant::VECTOR3, "position"), PropertyInfo(Variant::VECTOR3, "direction"), PropertyInfo(Variant::INT, "side")));
 
     ClassDB::bind_method(D_METHOD("set_sprint_multiplier", "v"), &VividPlayer::set_sprint_multiplier);
     ClassDB::bind_method(D_METHOD("get_sprint_multiplier"), &VividPlayer::get_sprint_multiplier);
@@ -154,8 +166,7 @@ void VividPlayer::_ready() {
         vivid_settings::set("controls", "look_stick_speed", look_stick_speed);
         vivid_settings::save();
     }
-    sensitivity = (float)vivid_settings::get("controls", "mouse_sensitivity", sensitivity);
-    look_stick_speed = (float)vivid_settings::get("controls", "look_stick_speed", look_stick_speed);
+    VividSettingsMenu::apply_display();
 
     // ELEMENT-DATA: the scene may set `elements`; otherwise the spectrum set from disk.
     if (elements.is_empty()) {
@@ -194,6 +205,7 @@ void VividPlayer::_ready() {
     camera->set_position(Vector3(0, CAMERA_EYE_HEIGHT, 0));
     // Camera Z-Far: Increase far plane to make sure terrain is visible
     camera->set_far(2000.0f);
+    apply_user_settings();
 
     collision_shape = memnew(CollisionShape3D);
     add_child(collision_shape);
@@ -228,6 +240,12 @@ void VividPlayer::_ready() {
     workbench = memnew(VividWorkbench);
     workbench->set_name("Workbench");
     add_child(workbench);
+    settings_menu = memnew(VividSettingsMenu);
+    settings_menu->set_name("SettingsMenu");
+    add_child(settings_menu);
+
+    // Footprints: whatever node keeps ground traces listens to this body's feet.
+    if (Object *traces = get_tree()->get_first_node_in_group("ground_traces")) connect("footstep", Callable(traces, "on_footstep"));
 
     Input::get_singleton()->set_mouse_mode(Input::MOUSE_MODE_CAPTURED);
 }
@@ -246,6 +264,20 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
         return;
     }
     if (workbench->is_visible()) return;
+    if (event->is_action_pressed(act::TOGGLE_FULLSCREEN)) {
+        const bool on = !VividSettingsMenu::is_fullscreen();
+        VividSettingsMenu::set_fullscreen(on);
+        vivid_settings::set("display", "fullscreen", on);
+        vivid_settings::save();
+        return;
+    }
+    if (event->is_action_pressed(act::TOGGLE_MOUSE)) { // Esc / Start: menu, which also frees the mouse
+        buffered_command = CMD_NONE;
+        settings_menu->toggle();
+        get_viewport()->set_input_as_handled();
+        return;
+    }
+    if (settings_menu->is_visible()) return;
 
     // A click on a released mouse takes it back; it is not an attack.
     Input *i = Input::get_singleton();
@@ -255,25 +287,29 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
         return;
     }
 
-    // Toggle mouse capture (Esc / Start).
-    if (event->is_action_pressed(act::TOGGLE_MOUSE)) {
-        i->set_mouse_mode(i->get_mouse_mode() == Input::MOUSE_MODE_CAPTURED ? 
-                          Input::MOUSE_MODE_VISIBLE : Input::MOUSE_MODE_CAPTURED);
-    }
-
     // Вращение камеры
     Ref<InputEventMouseMotion> mouse_motion = event;
     if (mouse_motion.is_valid() && Input::get_singleton()->get_mouse_mode() == Input::MOUSE_MODE_CAPTURED) {
         Vector2 delta = mouse_motion->get_relative();
 
-        rotate_y(-delta.x * sensitivity * 0.002f);
+        rotate_object_local(Vector3(0, 1, 0), -delta.x * sensitivity * 0.002f);
 
-        camera_rotation_x -= delta.y * sensitivity * 0.002f;
+        camera_rotation_x -= delta.y * sensitivity * 0.002f * (invert_y ? -1.0f : 1.0f);
         camera_rotation_x = CLAMP(camera_rotation_x, -Math_PI / 2.1f, Math_PI / 2.1f);
     }
 
+    // The wheel sets the flight speed.
+    if (observer && click.is_valid() && click->is_pressed()) {
+        const float factor = click->get_button_index() == MOUSE_BUTTON_WHEEL_UP ? 1.25f
+                           : click->get_button_index() == MOUSE_BUTTON_WHEEL_DOWN ? 0.8f : 1.0f;
+        observer_speed = CLAMP(observer_speed * factor, 4.0f, 200.0f);
+    }
+
     // Edge-triggered actions (is_action_pressed without echo: one fire per press).
-    if (event->is_action_pressed(act::ATTACK)) _press_command(CMD_ATTACK);
+    if (event->is_action_pressed(act::DEBUG_FLY)) set_observer(!observer);
+    else if (event->is_action_pressed(act::DEBUG_WEATHER)) _debug_next_weather();
+    else if (event->is_action_pressed(act::DEBUG_GRAVITY)) _debug_gravity_zone();
+    else if (event->is_action_pressed(act::ATTACK)) _press_command(CMD_ATTACK);
     else if (event->is_action_pressed(act::CAST)) _press_command(CMD_CAST);
     else if (event->is_action_pressed(act::INTERACT)) _try_interact();          // pick up loot / POI
     else if (event->is_action_pressed(act::CAST_WALL)) _press_command(CMD_WALL); // magic form 2
@@ -282,7 +318,7 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     else if (event->is_action_pressed(act::DASH)) _press_command(CMD_DASH);      // i-frames while dashing
     else if (event->is_action_pressed(act::EXTRACT)) extract_run();             // TEMP stub (no Hub yet)
     else if (event->is_action_pressed(act::ABORT_RUN)) abort_run();             // TEMP fail-run stub
-    else if (event->is_action_pressed(act::DEBUG_HUD)) show_debug_hud = !show_debug_hud;
+    else if (event->is_action_pressed(act::DEBUG_HUD)) set_hud_mode((hud_mode + 1) % HUD_MODE_COUNT);
     else if (event->is_action_pressed(act::DEBUG_TP_PLAINS)) _teleport_to_nearest_biome(0);
     else if (event->is_action_pressed(act::DEBUG_TP_HILLS)) _teleport_to_nearest_biome(1);
     else if (event->is_action_pressed(act::DEBUG_TP_MOUNTAINS)) _teleport_to_nearest_biome(2);
@@ -314,28 +350,45 @@ void VividPlayer::_physics_process(double delta) {
     
     // Movement / look through gameplay actions (INPUT-ACTIONS), never ui_* or raw keys.
     namespace act = vivid_input;
-    const bool busy = workbench->is_visible();
+    const bool busy = _ui_open();
     Vector2 input_dir, look;
     if (!busy) {
         input_dir = input->get_vector(act::MOVE_LEFT, act::MOVE_RIGHT, act::MOVE_FORWARD, act::MOVE_BACK);
         look = input->get_vector(act::LOOK_LEFT, act::LOOK_RIGHT, act::LOOK_UP, act::LOOK_DOWN);
     }
     if (look.length_squared() > 0.0f) {
-        rotate_y(-look.x * look_stick_speed * (float)delta);
-        camera_rotation_x = CLAMP(camera_rotation_x - look.y * look_stick_speed * (float)delta,
+        rotate_object_local(Vector3(0, 1, 0), -look.x * look_stick_speed * (float)delta);
+        camera_rotation_x = CLAMP(camera_rotation_x - look.y * look_stick_speed * (invert_y ? -1.0f : 1.0f) * (float)delta,
                                   -Math_PI / 2.1f, Math_PI / 2.1f);
     }
-    Vector3 direction = (get_transform().basis.xform(Vector3(input_dir.x, 0, input_dir.y))).normalized();
+    if (observer) {
+        _move_observer(input_dir, delta);
+        _update_debug_hud(delta);
+        update_camera(delta);
+        return;
+    }
 
-    // Гравитация и Прыжок
-    if (!is_on_floor()) {
-        velocity.y -= gravity * (float)delta;
+    // GRAVITY: the pull comes from the world (Area3D zones included) and may point anywhere.
+    // Motion is split along `up`, never along world Y.
+    const Vector3 pull = get_gravity() * gravity_scale;
+    _turn_to_gravity(pull, delta);
+    Vector3 direction = (get_global_transform().basis.xform(Vector3(input_dir.x, 0, input_dir.y))).normalized();
+    const bool grounded = is_on_floor();
+    const bool lifted = pull.dot(up) > 0.0f; // pulled off the ground (a zone, not a jump)
+    float rise = velocity.dot(up);
+    Vector3 slide = velocity - up * rise;
+
+    if (grounded) air_jumps_left = air_jumps;
+    if (!grounded || lifted) {
+        const Vector3 dv = pull * (float)delta;
+        rise += dv.dot(up);
+        slide += dv - up * dv.dot(up);
     } else {
-        if (!busy && input->is_action_just_pressed(act::JUMP)) {
-            velocity.y = jump_velocity;
-        } else {
-            velocity.y = -0.1f; // Прижим к полу
-        }
+        rise = -0.1f; // Прижим к полу
+    }
+    if (!busy && input->is_action_just_pressed(act::JUMP) && (grounded || air_jumps_left > 0)) {
+        if (!grounded) air_jumps_left--;
+        rise = MAX(rise, jump_velocity);
     }
 
     // Dash timers.
@@ -348,22 +401,21 @@ void VividPlayer::_physics_process(double delta) {
     }
 
     if (is_dashing) {
-        // Dash overrides horizontal control with a fixed burst (gravity/jump still apply via velocity.y).
-        velocity.x = dash_dir.x * dash_speed;
-        velocity.z = dash_dir.z * dash_speed;
+        // Dash overrides horizontal control with a fixed burst (gravity/jump still apply via `rise`).
+        slide = dash_dir * dash_speed;
     } else {
         // Sprint: hold Shift for a faster ground speed (a run-pacing knob, not a new system).
         bool sprinting = input->is_action_pressed(act::SPRINT) && input_dir.length() > 0.01f;
         float move_speed = speed * (sprinting ? sprint_multiplier : 1.0f);
 
         // Интерполяция движения (Lerp)
-        float accel = is_on_floor() ? 10.0f : 3.0f;
-        velocity.x = Math::lerp(velocity.x, direction.x * move_speed, accel * (float)delta);
-        velocity.z = Math::lerp(velocity.z, direction.z * move_speed, accel * (float)delta);
+        float accel = grounded ? 10.0f : 3.0f;
+        slide = slide.lerp(direction * move_speed, MIN(1.0f, accel * (float)delta));
     }
 
-    set_velocity(velocity);
+    set_velocity(slide + up * rise);
     move_and_slide();
+    _update_footsteps(delta);
 
     _update_attack(delta);
     _update_magic(delta);
@@ -373,6 +425,100 @@ void VividPlayer::_physics_process(double delta) {
     _update_debug_hud(delta);
 
     update_camera(delta);
+}
+
+// ========================================================================
+// GRAVITY / OBSERVER / FOOTSTEPS
+// ========================================================================
+
+// The body stands up against the pull. A weak pull (weightless pocket, gentle lift) turns
+// nothing: flipping the view for it would only be disorienting.
+void VividPlayer::_turn_to_gravity(const Vector3 &p_pull, double delta) {
+    static const float MIN_TURNING_PULL = 3.0f; // m/s²
+    static const float TURN_SPEED = 6.0f;
+    const float g = p_pull.length();
+    if (g < MIN_TURNING_PULL) return;
+    const Vector3 target = -p_pull / g;
+    if (up.dot(target) > 0.99999f) return;
+    const float angle = up.angle_to(target);
+    Vector3 axis = up.cross(target);
+    // Exactly opposite: any axis works, the body's own right keeps the view continuous.
+    axis = axis.length_squared() > 1e-8f ? axis.normalized() : get_global_transform().basis.get_column(0).normalized();
+    const float turn = MIN(angle, MAX(angle * TURN_SPEED, 1.0f) * (float)delta);
+    const Basis rotation(axis, turn);
+    up = rotation.xform(up).normalized();
+    Transform3D xf = get_global_transform();
+    xf.basis = (rotation * xf.basis).orthonormalized();
+    set_global_transform(xf);
+    set_up_direction(up);
+}
+
+void VividPlayer::set_observer(bool p_on) {
+    if (observer == p_on) return;
+    observer = p_on;
+    set_velocity(Vector3());
+    is_dashing = false;
+    dash_timer = 0.0f;
+    if (collision_shape) collision_shape->set_disabled(p_on); // nothing bumps into an observer
+}
+
+void VividPlayer::_move_observer(const Vector2 &p_dir, double delta) {
+    Vector3 way = camera->get_global_transform().basis.xform(Vector3(p_dir.x, 0, p_dir.y));
+    if (!_ui_open()) {
+        const Input *input = Input::get_singleton();
+        way += up * (input->get_action_strength(vivid_input::JUMP) - input->get_action_strength(vivid_input::FLY_DOWN));
+        if (input->is_action_pressed(vivid_input::SPRINT)) way *= 3.0f;
+    }
+    set_global_position(get_global_position() + way * observer_speed * (float)delta);
+}
+
+void VividPlayer::_update_footsteps(double delta) {
+    if (!is_on_floor() || is_dashing) return;
+    const Vector3 v = get_real_velocity();
+    const float pace = v.length();
+    if (pace < 0.5f) return;
+    step_distance += pace * (float)delta;
+    // A faster gait is a longer stride first and a higher cadence second.
+    if (step_distance < CLAMP(0.7f + pace * 0.1f, 0.8f, 2.6f)) return;
+    step_distance = 0.0f;
+    step_side = -step_side;
+    const Vector3 way = v / pace;
+    const Vector3 sole = get_global_position() - up * (capsule_shape->get_height() * 0.5f);
+    emit_signal("footstep", sole + way.cross(up).normalized() * (0.17f * (float)step_side), way, step_side);
+}
+
+bool VividPlayer::_ui_open() const { return workbench->is_visible() || settings_menu->is_visible(); }
+
+void VividPlayer::apply_user_settings() {
+    sensitivity = (float)vivid_settings::get("controls", "mouse_sensitivity", sensitivity);
+    look_stick_speed = (float)vivid_settings::get("controls", "look_stick_speed", look_stick_speed);
+    invert_y = vivid_settings::get("controls", "invert_y", invert_y);
+    fov = CLAMP((float)vivid_settings::get("controls", "fov", fov), 40.0f, 130.0f);
+    hud_mode = CLAMP((int)vivid_settings::get("display", "hud_mode", hud_mode), 0, HUD_MODE_COUNT - 1);
+    if (camera) camera->set_fov(fov);
+}
+
+void VividPlayer::set_hud_mode(int p_mode) {
+    hud_mode = CLAMP(p_mode, 0, HUD_MODE_COUNT - 1);
+    hud_timer = 0.0f;
+    vivid_settings::set("display", "hud_mode", hud_mode);
+    vivid_settings::save();
+}
+
+// A bubble that gently lifts whoever is inside, a few metres ahead.
+void VividPlayer::_debug_gravity_zone() {
+    Node *scene = get_tree()->get_current_scene();
+    if (!scene) return;
+    VividGravityZone *zone = memnew(VividGravityZone);
+    zone->set_lifetime(12.0f);
+    zone->set_position(get_global_position() - get_global_transform().basis.get_column(2) * 10.0f);
+    scene->add_child(zone);
+}
+
+// By the clock → clear → rain → snow → by the clock.
+void VividPlayer::_debug_next_weather() {
+    VividWeather *weather = Object::cast_to<VividWeather>(get_tree()->get_first_node_in_group("weather"));
+    if (weather) weather->set_forced(weather->get_forced() + 1);
 }
 
 // ========================================================================
@@ -465,10 +611,24 @@ void VividPlayer::_update_debug_hud(double delta) {
     if (hud_timer > 0.0f) return;
     hud_timer = HUD_PERIOD;
 
-    int fps = (int)Engine::get_singleton()->get_frames_per_second();
-    String text = "FPS: " + String::num_int64(fps);
+    fps_label->set_visible(hud_mode != HUD_OFF);
+    if (hud_mode == HUD_OFF) return;
 
-    if (show_debug_hud) {
+    const Ref<VividElementData> el = get_element_data(cast_element);
+    const String spell = (el.is_valid() ? el->get_element_name() : String("-"))
+          + " [" + _key_label(vivid_input::CYCLE_ELEMENT) + "]   Beam: " + get_scheme()->get_filter_name()
+          + " [" + _key_label(vivid_input::WORKBENCH) + "]";
+    if (hud_mode == HUD_PLAY) {
+        String text = "HP " + String::num_int64((int)hp) + "    Overload " + String::num_int64((int)overload)
+              + (overheat_timer > 0.0f ? "  OVERHEAT" : "") + "\n" + spell;
+        if (run_loot.size() > 0) text += "\nCarrying: " + String::num_int64(run_loot.size());
+        if (observer) text += "\nObserver [" + _key_label(vivid_input::DEBUG_FLY) + "]";
+        fps_label->set_text(text);
+        return;
+    }
+
+    String text = "FPS: " + String::num_int64((int)Engine::get_singleton()->get_frames_per_second());
+    {
         _ensure_terrain_manager();
         Vector3 p = get_global_position();
         text += "\nPos: " + String::num(p.x, 1) + ", " + String::num(p.y, 1) + ", " + String::num(p.z, 1);
@@ -490,12 +650,13 @@ void VividPlayer::_update_debug_hud(double delta) {
                         : attack_state == ATK_RECOVERY ? " ATK:recovery" : "";
         text += "\nHP: " + String::num((int)hp) + "/" + String::num((int)max_hp)
               + (is_dashing ? "  [DASH i-frames]" : "") + atk;
-        const Ref<VividElementData> el = get_element_data(cast_element);
         text += "\nOverload: " + String::num((int)overload) + "/" + String::num((int)overload_max)
               + (overheat_timer > 0.0f ? "  [OVERHEAT]" : "")
-              + "   Element: " + (el.is_valid() ? el->get_element_name() : String("-"))
-              + " [" + _key_label(vivid_input::CYCLE_ELEMENT) + "]";
-        text += "   Beam: " + get_scheme()->get_filter_name() + " [" + _key_label(vivid_input::WORKBENCH) + "]";
+              + "   Element: " + spell;
+        if (const VividWeather *weather = Object::cast_to<VividWeather>(get_tree()->get_first_node_in_group("weather")))
+            text += "\nWeather: " + weather->get_kind_name() + (weather->get_forced() >= 0 ? " (forced)" : "")
+                  + "  wet " + String::num(weather->get_wetness(), 1) + "  snow " + String::num(weather->get_snow_cover(), 1)
+                  + "   Gravity: " + String::num(get_gravity().length(), 1);
         text += "\nCarrying: " + String::num_int64(run_loot.size()) + " (run loot)";
         // Key hints follow the current bindings (INPUT-ACTIONS), not literals.
         namespace act = vivid_input;
@@ -507,6 +668,9 @@ void VividPlayer::_update_debug_hud(double delta) {
               + _key_label(act::DEBUG_TP_MOUNTAINS) + "]Mtn [" + _key_label(act::DEBUG_TP_ORIGIN) + "]Origin ["
               + _key_label(act::DEBUG_UNSTUCK) + "]Unstuck [" + _key_label(act::DEBUG_HUD) + "]HUD";
         text += "\n[" + _key_label(act::DEBUG_CARVE) + "]Carve sphere r4  [" + _key_label(act::DEBUG_CUT) + "]Blade cut 6x2x0.6";
+        text += "\n[" + _key_label(act::DEBUG_FLY) + "]Observer" + (observer ? " ON, wheel = speed " + String::num(observer_speed, 0) : String(""))
+              + "  [" + _key_label(act::DEBUG_GRAVITY) + "]Gravity bubble  [" + _key_label(act::DEBUG_WEATHER) + "]Weather  ["
+              + _key_label(act::TOGGLE_FULLSCREEN) + "]Fullscreen  [" + _key_label(act::TOGGLE_MOUSE) + "]Settings";
     }
 
     fps_label->set_text(text);
@@ -563,8 +727,8 @@ void VividPlayer::update_camera(double delta) {
 
     if (World3D *w = get_world_3d().ptr()) {
         if (PhysicsDirectSpaceState3D *space = w->get_direct_space_state()) {
-            const Vector3 base = get_global_position() + Vector3(0.0f, CAMERA_PROBE_BASE, 0.0f);
-            const Vector3 top = get_global_position() + Vector3(0.0f, CAMERA_EYE_HEIGHT, 0.0f);
+            const Vector3 base = get_global_position() + up * CAMERA_PROBE_BASE;
+            const Vector3 top = get_global_position() + up * CAMERA_EYE_HEIGHT;
 
             Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(base, top);
             q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER);
@@ -573,9 +737,9 @@ void VividPlayer::update_camera(double delta) {
             q->set_exclude(exclude);
 
             Dictionary hit = space->intersect_ray(q);
-            if (!hit.is_empty()) {
+            if (!hit.is_empty() && !observer) {
                 const Vector3 hp = hit["position"];
-                const float clearance = hp.y - get_global_position().y - CAMERA_CEILING_MARGIN;
+                const float clearance = (hp - get_global_position()).dot(up) - CAMERA_CEILING_MARGIN;
                 target_eye = Math::max(CAMERA_MIN_EYE_HEIGHT, Math::min(CAMERA_EYE_HEIGHT, clearance));
             }
         }
@@ -595,8 +759,6 @@ void VividPlayer::set_jump_velocity(float p_jump_velocity) { jump_velocity = p_j
 float VividPlayer::get_jump_velocity() const { return jump_velocity; }
 void VividPlayer::set_sensitivity(float p_sensitivity) { sensitivity = p_sensitivity; }
 float VividPlayer::get_sensitivity() const { return sensitivity; }
-void VividPlayer::set_gravity(float p_gravity) { gravity = p_gravity; }
-float VividPlayer::get_gravity() const { return gravity; }
 void VividPlayer::set_sprint_multiplier(float v) { sprint_multiplier = v < 1.0f ? 1.0f : v; }
 float VividPlayer::get_sprint_multiplier() const { return sprint_multiplier; }
 
@@ -605,11 +767,11 @@ bool VividPlayer::start_dash() {
     Input *input = Input::get_singleton();
     Vector2 idir = input->get_vector(vivid_input::MOVE_LEFT, vivid_input::MOVE_RIGHT,
                                      vivid_input::MOVE_FORWARD, vivid_input::MOVE_BACK);
-    Vector3 d = get_transform().basis.xform(Vector3(idir.x, 0.0f, idir.y));
+    Vector3 d = get_global_transform().basis.xform(Vector3(idir.x, 0.0f, idir.y));
     if (d.length() < 0.01f) {
-        d = -get_transform().basis.get_column(2); // no input → dash where we face (forward, -Z)
+        d = -get_global_transform().basis.get_column(2); // no input → dash where we face (forward, -Z)
     }
-    d.y = 0.0f;
+    d -= up * d.dot(up);
     if (d.length() < 0.01f) return false;
     dash_dir = d.normalized();
     dash_timer = dash_time;

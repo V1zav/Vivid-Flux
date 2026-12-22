@@ -2,10 +2,10 @@
 
 [ext_resource type="Material" uid="uid://bxrbytb3e2m43" path="res://resources/shaders/terrain_material.tres" id="2_noarx"]
 [ext_resource type="Script" uid="uid://b5l674m0drbih" path="res://vfx/magic_beam_vfx.gd" id="3_a0tk4"]
-[ext_resource type="Environment" path="res://resources/environment/arca_environment.tres" id="4_arcaenv"]
+[ext_resource type="Environment" uid="uid://dfbspaaokqava" path="res://resources/environment/arca_environment.tres" id="4_arcaenv"]
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_a202f"]
-seed = 3716
+seed = 3715
 frequency = 0.008
 fractal_lacunarity = 2.5
 fractal_weighted_strength = 0.5
@@ -17,21 +17,21 @@ domain_warp_fractal_lacunarity = 2.0
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_noarx"]
 noise_type = 0
-seed = 3722
+seed = 3721
 frequency = 0.015
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_detail"]
-seed = 3717
+seed = 3716
 frequency = 0.35
 fractal_octaves = 3
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_erosion"]
-seed = 3718
+seed = 3717
 frequency = 1.0
 fractal_octaves = 1
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_overhang"]
-seed = 3719
+seed = 3718
 frequency = 0.022
 fractal_octaves = 2
 
@@ -44,10 +44,7 @@ erosion_noise = SubResource("FastNoiseLite_erosion")
 erosion_weight = 3.0
 overhang_noise = SubResource("FastNoiseLite_overhang")
 overhang_intensity = 0.09
-seed = 3716
-plains_ratio = 66.0
-hills_ratio = 24.0
-mountains_ratio = 10.0
+seed = 3715
 terrace_ratio = 0.07
 plateau_ratio = 0.08
 canyon_ratio = 0.09
@@ -78,7 +75,7 @@ use_sparse_voxel_mode = true
 biome_data = SubResource("VividBiomeData_noarx")
 render_distance = 4
 terrain_material = ExtResource("2_noarx")
-seed = 3716
+seed = 3715
 player_node_path = NodePath("../VividPlayer")
 collision_radius_chunks = 3
 hysteresis_chunks = 10
@@ -90,7 +87,7 @@ voxel_mesh_algorithm = 1
 verbose_logging = true
 surface_nets_sharpness = 0.75
 
-[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=2125071124]
 environment = ExtResource("4_arcaenv")
 
 [node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=2122762368]
@@ -98,6 +95,10 @@ transform = Transform3D(0.97317886, 0.12630257, 0.19227725, 0, -0.8358073, 0.549
 light_color = Color(1, 0.94, 0.83, 1)
 light_indirect_energy = 2.0
 shadow_enabled = true
+
+[node name="VividWeather" type="VividWeather" parent="." unique_id=1904417731]
+
+[node name="VividGroundTraces" type="VividGroundTraces" parent="." unique_id=1377025516]
 
 [node name="VividPickup" type="VividPickup" parent="." unique_id=1616136076]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0)

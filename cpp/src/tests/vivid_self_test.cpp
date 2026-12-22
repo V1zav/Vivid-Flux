@@ -12,6 +12,7 @@
 #include "../core/vivid_log.h"
 #include "../nodes/magic/vivid_beam_optics.h"
 #include "../data/resources/vivid_landform.h"
+#include "../nodes/world/vivid_weather.h"
 #include "../data/elements/vivid_spell_filter.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
@@ -521,6 +522,41 @@ void test_landform_shares() {
     }
 }
 
+void test_landform_walls() {
+    // WALL-RAMP: a cliff must span several one-metre samples or it meshes with ribs. The old
+    // profile rose up to ~7 m between neighbours.
+    using namespace vivid_landform;
+    Params p;
+    p.seed = 3715;
+    p.mountains = 0.0f;
+    p.share[PLATEAU] = 0.34f;
+    p.share[CANYON] = 0.33f;
+    p.share[GLACIER] = 0.33f;
+    prepare_relief(p);
+    prepare_regions(p);
+    float worst = 0.0f;
+    for (int line = 0; line < 60; line++) {
+        const float z = 200.0f + (float)line * 41.0f;
+        float before = height_at(p, 200.0f, z, 0.0f);
+        for (int x = 201; x < 1700; x++) {
+            const float h = height_at(p, (float)x, z, 0.0f);
+            worst = std::max(worst, std::abs(h - before));
+            before = h;
+        }
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "steepest %.2f m per metre", worst);
+    check(worst < 5.0f, "landform.walls_span_samples", buf);
+}
+
+void test_weather_schedule() {
+    int count[VividWeather::KIND_COUNT] = {};
+    const int slots = 2000;
+    for (int i = 1; i <= slots; i++) count[VividWeather::kind_at(3715, i * 180.0 + 5.0, 180.0f, 0.25f, 0.2f)]++;
+    check(std::abs(count[VividWeather::RAIN] - 500) < 15 && std::abs(count[VividWeather::SNOW] - 400) < 15, "weather.shares");
+    check(VividWeather::kind_at(3715, 10.0, 180.0f, 1.0f, 0.0f) == VividWeather::CLEAR, "weather.starts_clear");
+}
+
 } // namespace
 
 int VividSelfTest::run() {
@@ -538,6 +574,8 @@ int VividSelfTest::run() {
     test_filter_scheme();
     test_marching_cubes_plane();
     test_landform_shares();
+    test_landform_walls();
+    test_weather_schedule();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);
     return g_failures;

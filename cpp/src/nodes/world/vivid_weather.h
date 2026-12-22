@@ -1,0 +1,66 @@
+#ifndef VIVID_WEATHER_H
+#define VIVID_WEATHER_H
+
+#include <godot_cpp/classes/gpu_particles3d.hpp>
+#include <godot_cpp/classes/node3d.hpp>
+
+namespace godot {
+
+class VividTerrainManager;
+
+// WEATHER: a variable of the world that does not depend on the player. What falls is a pure
+// function of (world seed, world clock), so a run replays the same sky and rewinding the clock
+// rewinds it. What stays on the ground — wetness and snow cover — accumulates here and is read
+// by gameplay (get_wetness / get_snow_cover) and by terrain.gdshader through
+// VividTerrainManager::set_ground_parameter. Found by group "weather".
+class VividWeather : public Node3D {
+    GDCLASS(VividWeather, Node3D)
+
+public:
+    enum Kind { CLEAR = 0, RAIN = 1, SNOW = 2, KIND_COUNT = 3 };
+
+private:
+    float slot_seconds = 180.0f; // length of one spell of weather
+    float rain_share = 0.25f, snow_share = 0.2f;
+    int forced = -1;             // >= 0: this kind, whatever the clock says (debug, events)
+    int kind = CLEAR;
+    float falling = 0.0f;        // 0..1, how hard it falls right now
+    float wetness = 0.0f, snow_cover = 0.0f;
+    float open_sky = 1.0f;       // 0 under a roof: nothing falls in a cave
+    float roof_timer = 0.0f;
+    float warm_up = 0.5f;        // both effects run faintly at start: their shaders compile while loading
+    float fog_begin = 0.0f, fog_end = 0.0f; // the scene's own fog, restored in clear weather
+    GPUParticles3D *rain = nullptr, *snow = nullptr;
+
+    GPUParticles3D *_make_fall(bool p_snow);
+    void _update_roof(const Vector3 &p_eye, double delta);
+
+protected:
+    static void _bind_methods();
+
+public:
+    void _ready() override;
+    void _process(double delta) override;
+
+    // Pure schedule, no node state (tests).
+    static int kind_at(int p_seed, double p_time, float p_slot, float p_rain, float p_snow);
+
+    void set_forced(int p_kind) { forced = p_kind >= KIND_COUNT ? -1 : p_kind; }
+    int get_forced() const { return forced; }
+    int get_kind() const { return kind; }
+    String get_kind_name() const;
+    float get_wetness() const { return wetness; }
+    float get_snow_cover() const { return snow_cover; }
+    void set_wetness(float p_v) { wetness = CLAMP(p_v, 0.0f, 1.0f); }
+    void set_snow_cover(float p_v) { snow_cover = CLAMP(p_v, 0.0f, 1.0f); }
+    void set_slot_seconds(float p_v) { slot_seconds = MAX(10.0f, p_v); }
+    float get_slot_seconds() const { return slot_seconds; }
+    void set_rain_share(float p_v) { rain_share = CLAMP(p_v, 0.0f, 1.0f); }
+    float get_rain_share() const { return rain_share; }
+    void set_snow_share(float p_v) { snow_share = CLAMP(p_v, 0.0f, 1.0f); }
+    float get_snow_share() const { return snow_share; }
+};
+
+} // namespace godot
+
+#endif // VIVID_WEATHER_H

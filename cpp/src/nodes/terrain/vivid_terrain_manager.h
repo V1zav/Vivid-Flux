@@ -21,6 +21,7 @@
 #include "vivid_voxel_modification.h"
 
 #include "vivid_collision_manager.h"
+#include "vivid_far_terrain.h"
 #include "vivid_terrain_persistence.h"
 #include "vivid_chunk_streamer.h"
 #include "vivid_terrain_generator.h"
@@ -160,6 +161,7 @@ public:
     VividTerrainGenerator generator;
     VividCollisionManager collision_mgr;
     VividTerrainPersistence persistence;
+    VividFarTerrain far_terrain; // the horizon beyond the streamed chunks (FAR-SHELL)
     // Seed changes, reconfiguration, wholesale clears and the editor's static grid. Everything
     // that discards and rebuilds the WHOLE world, as opposed to the per-frame streaming cycle.
     VividWorldLifecycle lifecycle;
@@ -343,6 +345,8 @@ public:
     void set_verbose_logging(bool p_enabled);
     bool get_verbose_logging() const { return verbose_logging; }
 
+    // Shader parameter of the ground (weather, traces): goes to the chunks and the far shell alike.
+    void set_ground_parameter(const StringName &p_name, const Variant &p_value);
     Vector3 get_player_position() const;
 
     PackedFloat32Array generate_chunk_data(const Vector2i &coords);

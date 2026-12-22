@@ -33,6 +33,7 @@ const char *const INTERACT = "interact";
 const char *const EXTRACT = "extract";
 const char *const ABORT_RUN = "abort_run";
 const char *const TOGGLE_MOUSE = "toggle_mouse";
+const char *const TOGGLE_FULLSCREEN = "toggle_fullscreen";
 const char *const DEBUG_HUD = "debug_hud";
 const char *const DEBUG_TP_PLAINS = "debug_tp_plains";
 const char *const DEBUG_TP_HILLS = "debug_tp_hills";
@@ -41,6 +42,10 @@ const char *const DEBUG_TP_ORIGIN = "debug_tp_origin";
 const char *const DEBUG_UNSTUCK = "debug_unstuck";
 const char *const DEBUG_CARVE = "debug_carve";
 const char *const DEBUG_CUT = "debug_cut";
+const char *const DEBUG_FLY = "debug_fly";
+const char *const FLY_DOWN = "fly_down";
+const char *const DEBUG_GRAVITY = "debug_gravity";
+const char *const DEBUG_WEATHER = "debug_weather";
 
 namespace {
 
@@ -72,6 +77,7 @@ const ActionDef ACTIONS[] = {
     { &EXTRACT, "key:X" },
     { &ABORT_RUN, "key:Z" },
     { &TOGGLE_MOUSE, "key:Escape, joy_button:6" },
+    { &TOGGLE_FULLSCREEN, "key:F11" },
     { &DEBUG_HUD, "key:H" },
     { &DEBUG_TP_PLAINS, "key:1" },
     { &DEBUG_TP_HILLS, "key:2" },
@@ -80,6 +86,10 @@ const ActionDef ACTIONS[] = {
     { &DEBUG_UNSTUCK, "key:T" },
     { &DEBUG_CARVE, "key:G" },
     { &DEBUG_CUT, "key:J" },
+    { &DEBUG_FLY, "key:V" },
+    { &FLY_DOWN, "key:Ctrl" },
+    { &DEBUG_GRAVITY, "key:B" },
+    { &DEBUG_WEATHER, "key:K" },
 };
 constexpr int ACTION_COUNT = (int)(sizeof(ACTIONS) / sizeof(ACTIONS[0]));
 

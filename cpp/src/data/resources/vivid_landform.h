@@ -63,7 +63,7 @@ struct Params {
 
 // Bump whenever the same Params would give a different surface: it is part of the world hash, so
 // saved height caches of older worlds are recomputed instead of loaded (GEN-VERSION).
-constexpr int GENERATOR_VERSION = 3;
+constexpr int GENERATOR_VERSION = 5;
 
 // Call after changing the seed or a relief share; a few ms (samples the relief field).
 void prepare_relief(Params &p);

@@ -117,7 +117,8 @@ void VividEnemy::_physics_process(double delta) {
     if (Engine::get_singleton()->is_editor_hint()) return;
 
     Vector3 v = get_velocity();
-    if (!is_on_floor()) v.y -= gravity * (float)delta;
+    const Vector3 pull = get_gravity(); // world + any gravity zone (GRAVITY)
+    if (!is_on_floor() || pull.y > 0.0f) v += pull * (float)delta;
     else if (v.y < 0.0f) v.y = -0.1f;
 
     // Approach: when active (enable_attack) and NOT committed to a swing, walk toward the player's

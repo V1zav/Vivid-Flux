@@ -132,7 +132,7 @@ func _process(delta: float) -> bool:
 		var cs: int = _manager.get("chunk_size")
 		if _frame == WARMUP_FRAMES and _player:
 			var x := _player.global_position.x + 3.5 * cs
-			var z := _player.global_position.z + 0.5
+			var z := _player.global_position.z + 0.5 * cs # chunk centre: border skirts hang below the crater
 			var biome = _manager.call("get_biome_data")
 			var h := float(biome.call("get_terrain_info", x, z)["height"])
 			_probe = Vector3(x, h, z)
@@ -220,6 +220,7 @@ func _lowest_visible_vertex(p_at: Vector3, p_radius: float) -> float:
 		if mi == null or mi.mesh == null or not mi.is_visible_in_tree():
 			continue
 		var xf := mi.global_transform
+		if mi.name == "FarTerrain": continue # its tiles under loaded chunks are hidden in the shader
 		for si in mi.mesh.get_surface_count():
 			var verts: PackedVector3Array = mi.mesh.surface_get_arrays(si)[Mesh.ARRAY_VERTEX]
 			for v in verts:

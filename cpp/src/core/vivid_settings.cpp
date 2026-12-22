@@ -3,6 +3,7 @@
 
 #include <godot_cpp/classes/config_file.hpp>
 #include <godot_cpp/classes/global_constants.hpp>
+#include <godot_cpp/classes/os.hpp>
 
 namespace godot {
 namespace vivid_settings {
@@ -12,7 +13,12 @@ namespace {
 Ref<ConfigFile> g_cfg;
 String *g_path = nullptr;
 String &path_ref() {
-    if (!g_path) g_path = memnew(String("user://settings.cfg"));
+    if (!g_path) {
+        g_path = memnew(String("user://settings.cfg"));
+        // Automated runs change settings; "-- settings=<path>" keeps them off the player's file.
+        for (const String &arg : OS::get_singleton()->get_cmdline_user_args())
+            if (arg.begins_with("settings=")) *g_path = arg.substr(9);
+    }
     return *g_path;
 }
 } // namespace
