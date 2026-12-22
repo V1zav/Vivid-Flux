@@ -284,6 +284,50 @@ void test_edits_primitives() {
     check(past_loaded.deserialize(past_blob.data(), past_blob.size(), &blob_version) && blob_version == 6 && past_loaded.rewind(1.5).valid &&
           column_at(past_loaded, 1, 1).size() == 2, "edits.rewind_after_load");
     check(!past.rewind(3.0).valid, "edits.rewind_nothing");
+    // BLADE: takes nothing; once one side is gone the face is the plane, at any step of the grid and
+    // for the far ground alike.
+    {
+        VividVoxelEdits e;
+        const Basis tilt(Vector3(0, 0, 1), 0.3f);
+        const Vector3 at(8.0f, 5.3f, 8.0f), n = tilt.get_column(1);
+        e.part(at, Vector2(20, 20), tilt, VividEditBounds(), 1.0);
+        std::vector<std::pair<int, int>> whole(1, { -50, 12 });
+        e.cut_column(8, 8, whole);
+        check(whole.size() == 1 && whole[0].second == 12 && e.blades().size() == 1, "edits.blade_takes_nothing");
+        std::vector<VividVoxelEdits::Run> gone;
+        for (int z = -4; z < 24; z++)
+            for (int x = -4; x < 24; x++) {
+                int y = 12;
+                while (e.blades()[0].side(Vector3((float)x, (float)(y - 1), (float)z)) >= 0.0f) y--;
+                gone.push_back({ x, z, y, 12 });
+            }
+        e.remove_runs(gone, 1.0);
+        for (const float step : { 1.0f, 2.0f }) {
+            const int size = 17, tall = 28;
+            const float origin = step == 1.0f ? 0.0f : -4.0f;
+            std::vector<float> grid((size_t)size * size * tall);
+            for (int z = 0; z < size; z++) for (int y = 0; y < tall; y++) for (int x = 0; x < size; x++) grid[(size_t)(z * tall + y) * size + x] = 12.4f - (float)(y - 10);
+            e.apply_to_grid(grid.data(), size, tall, Vector3(origin, -10.0f, origin), step);
+            float worst = 0.0f;
+            for (int z = 4; z < 12; z++)
+                for (int x = 4; x < 12; x++)
+                    for (int y = 0; y + 1 < tall; y++) {
+                        const float a = grid[(size_t)(z * tall + y) * size + x], b = grid[(size_t)(z * tall + y + 1) * size + x];
+                        if (a < 0.0f || b >= 0.0f) continue;
+                        const Vector3 p(origin + (float)x * step, -10.0f + (float)y + a / (a - b), origin + (float)z * step);
+                        worst = std::max(worst, std::abs(n.dot(p - at)));
+                        worst = std::max(worst, std::abs(e.carve_height(p.x, p.z, 12.4f) - p.y));
+                    }
+            std::snprintf(buf, sizeof(buf), "step %.0f: %.3f m off", step, worst);
+            check(worst < 0.03f, "edits.blade_face_is_flat", buf);
+        }
+        VividVoxelEdits back;
+        const std::vector<uint8_t> file = e.serialize();
+        check(back.deserialize(file.data(), file.size()) && back.blades().size() == 1 && back.blades()[0].parts(Vector3(8, 5, 8), Vector3(8, 6, 8)) &&
+              !back.blades()[0].parts(Vector3(8, 6, 8), Vector3(8, 7, 8)), "edits.blade_roundtrip");
+        back.bake_primitives();
+        check(back.blades().size() == 1, "edits.blade_survives_bake");
+    }
     // SEAM-HEAL: a brush that only the neighbour has recorded.
     VividEditBounds left, right, left_own;
     left.min_voxel = Vector3i(-8, -1000, -8); left.max_voxel = Vector3i(40, 1000, 40); left.valid = true;

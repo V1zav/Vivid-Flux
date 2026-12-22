@@ -9,6 +9,7 @@
 #include "../../data/resources/vivid_biome_data.h"
 
 #include <godot_cpp/classes/array_mesh.hpp>
+#include <godot_cpp/classes/camera3d.hpp>
 #include <godot_cpp/classes/collision_shape3d.hpp>
 #include <godot_cpp/classes/concave_polygon_shape3d.hpp>
 #include <godot_cpp/classes/convex_polygon_shape3d.hpp>
@@ -16,6 +17,7 @@
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/physics_material.hpp>
 #include <godot_cpp/classes/physics_server3d.hpp>
+#include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 
@@ -26,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <tuple>
 #include <unordered_map>
 
 using namespace godot;
@@ -87,6 +90,7 @@ struct VividDebris::Task {
     struct Chunk {
         PackedFloat32Array heights; // empty: the chunk is not in the scene, the generator knows them
         VividVoxelEdits edits;
+        std::vector<VividVoxelEdits::Blade> blades;
     };
     uint64_t manager_id = 0;
     Ref<VividBiomeData> biome;
@@ -125,7 +129,35 @@ struct VividDebris::Task {
             if (r_out.back().second == y - 1) r_out.back().second = y;
             else r_out.emplace_back(y, y);
         }
-        if (const Chunk *c = chunk_at(x, z)) c->edits.cut_column(x, z, r_out);
+        const Chunk *c = chunk_at(x, z);
+        if (!c) return;
+        c->edits.cut_column(x, z, r_out);
+        for (const VividVoxelEdits::Blade &b : c->blades) { // BLADE: a run it crosses is two runs that touch
+            if (std::abs(b.normal.y) < 1e-3f) continue;
+            const float level = b.center.y - b.side(Vector3((float)x, b.center.y, (float)z)) / b.normal.y;
+            if (!b.covers(Vector3((float)x, level, (float)z))) continue;
+            int under = (int)std::floor(level);
+            const auto upper = [&](int y) { return (b.side(Vector3((float)x, (float)y, (float)z)) >= 0.0f) == (b.normal.y > 0.0f); };
+            if (upper(under)) under--; // the sample in the plane itself belongs to one side only
+            else if (!upper(under + 1)) under++;
+            for (size_t k = 0; k < r_out.size(); k++) {
+                const std::pair<int, int> r = r_out[k];
+                if (r.first > under || r.second <= under) continue;
+                r_out[k].second = under;
+                r_out.insert(r_out.begin() + (ptrdiff_t)k + 1, { under + 1, r.second });
+                break;
+            }
+        }
+    }
+    // Do two neighbouring columns hold together anywhere between these heights?
+    bool linked(int ax, int az, int bx, int bz, int y0, int y1) const {
+        const Chunk *c = chunk_at(ax, az);
+        if (!c || c->blades.empty()) return true;
+        for (int y = y0; y <= y1; y++) {
+            const Vector3 a((float)ax, (float)y, (float)az), b((float)bx, (float)y, (float)bz);
+            if (std::none_of(c->blades.begin(), c->blades.end(), [&](const VividVoxelEdits::Blade &q) { return q.parts(a, b); })) return true;
+        }
+        return false;
     }
     // Top of the ground as it is now.
     float ground(int x, int z) const {
@@ -139,6 +171,7 @@ struct VividDebris::StrikeTask {
     uint64_t manager_id = 0, body_id = 0;
     Ref<VividBiomeData> biome;
     float sharpness = 0.6f, unit_mass = 1000.0f;
+    int samples = 0;
     Vector3 centre;
     VividGroundSpec spec;
     std::shared_ptr<const Solid> solid;
@@ -203,21 +236,11 @@ void VividDebris::_build_piece(const Task &p_task, Built &r_piece) {
     std::vector<uint8_t> mine(d.size(), 0);
     for (const VividVoxelEdits::Run &r : r_piece.runs)
         for (int y = r.y0; y <= r.y1; y++) mine[solid->at(r.x - ox, y - oy, r.z - oz)] = 1;
-    // CLEAN-CUT: how far it can come straight down before it touches what it was cut from.
-    float drop = 1e9f;
-    for (const VividVoxelEdits::Run &r : r_piece.runs) {
-        int y = r.y0 - oy - 1;
-        const size_t foot = solid->at(r.x - ox, y + 1, r.z - oz);
-        const float under = d[foot - sx], bottom = (float)(y + 1) - (under < 0.0f ? std::max(d[foot], 0.0f) / (std::max(d[foot], 0.0f) - under) : 0.0f);
-        while (y >= 0 && d[solid->at(r.x - ox, y, r.z - oz)] < 0.0f) y--;
-        if (y < 0) { drop = std::min(drop, bottom); continue; }
-        const size_t top = solid->at(r.x - ox, y, r.z - oz);
-        if (mine[top]) continue; // stands over a part of itself
-        const float over = d[top + sx];
-        drop = std::min(drop, bottom - ((float)y + (over < 0.0f ? d[top] / (d[top] - over) : 1.0f)));
-    }
-    r_piece.drop = drop < 1e8f ? std::max(0.0f, drop - 0.03f) : 0.0f;
     _keep_part(*solid, mine);
+    for (const VividVoxelEdits::Blade &b : marks->blades()) {
+        b.flatten(d.data(), sx, sy, Vector3((float)ox, (float)oy, (float)oz), 1.0f);
+        r_piece.clean = true;
+    }
     r_piece.solid = solid;
     r_piece.marks = marks;
     _finish_piece(p_task.biome.ptr(), p_task.sharpness, r_piece);
@@ -289,18 +312,18 @@ void VividDebris::_keep_part(Solid &r_solid, const std::vector<uint8_t> &p_mine)
         for (int y = 0; y < sy; y++)
             for (int x = 0; x < sx; x++) {
                 const size_t i = r_solid.at(x, y, z);
-                if (!p_mine[i]) { if (was[i] >= 0.0f) d[i] = -0.5f; continue; }
+                if (!p_mine[i]) { if (was[i] >= 0.0f) d[i] = VividVoxelEdits::GONE; continue; }
                 d[i] = std::max(d[i], 0.02f);
                 if (x == 0 || y == 0 || z == 0 || x == sx - 1 || y == sy - 1 || z == sx - 1) continue;
                 for (const ptrdiff_t step : steps) {
                     const size_t n = (size_t)((ptrdiff_t)i + step);
-                    if (!p_mine[n] && was[n] >= 0.0f) { d[i] = std::min(d[i], 0.48f); break; }
+                    if (!p_mine[n] && was[n] >= 0.0f) { d[i] = std::min(d[i], -0.97f * VividVoxelEdits::GONE); break; }
                 }
             }
 }
 
 // Shards around every blow: cells of jittered seeds, never more than there may be bodies.
-void VividDebris::_crack(const Solid &g, const StrikeTask &p_task, const std::vector<Hit> &p_hits, bool p_changed, std::vector<int32_t> &label) {
+void VividDebris::_crack(const Solid &g, const StrikeTask &p_task, const std::vector<Hit> &p_hits, bool p_changed, std::vector<int32_t> &label, std::unordered_map<int32_t, Vector3> &r_seeds) {
     const int sx = g.sx, sy = g.sy;
     const Vector3 origin((float)g.ox, (float)g.oy, (float)g.oz);
     label.assign(g.d.size(), 0);
@@ -326,6 +349,7 @@ void VividDebris::_crack(const Solid &g, const StrikeTask &p_task, const std::ve
                             if (pass == 0) { inside++; continue; }
                             const int bx = (int)std::floor(q.x / cell), by = (int)std::floor(q.y / cell), bz = (int)std::floor(q.z / cell);
                             float best = 1e9f;
+                            Vector3 nearest;
                             for (int k = 0; k < 27; k++) { // nearest of the jittered seeds
                                 const int ix = bx + k % 3 - 1, iy = by + (k / 3) % 3 - 1, iz = bz + k / 9 - 1;
                                 uint32_t n = (uint32_t)(ix * 73856093) ^ (uint32_t)(iy * 19349663) ^ (uint32_t)(iz * 83492791) ^ (uint32_t)(base * 7919);
@@ -335,8 +359,10 @@ void VividDebris::_crack(const Solid &g, const StrikeTask &p_task, const std::ve
                                 const float far = seed.distance_squared_to(q);
                                 if (far >= best) continue;
                                 best = far;
+                                nearest = seed;
                                 label[g.at(x, y, z)] = base + ((iz + across / 2) * across + iy + across / 2) * across + ix + across / 2;
                             }
+                            r_seeds[label[g.at(x, y, z)]] = nearest + c;
                         }
                 if (pass == 1) base += across * across * across;
             }
@@ -358,71 +384,64 @@ void VividDebris::_strike(void *p_userdata) {
     Solid g = *t->solid;
     const int sx = g.sx, sy = g.sy;
     const Vector3 origin((float)g.ox, (float)g.oy, (float)g.oz);
-    // PART: a thin blade takes nothing out of a loose piece, it parts it along its middle. Eating
-    // the width of the slit made thin pieces disappear under a few cuts.
-    struct Blade { Vector3 centre, half; Basis inv; int axis; double time; };
-    std::vector<Blade> blades;
+    // PART: blades take nothing, they part. The slits of earlier ones that did not go through are
+    // still there, and a new one may meet them.
     std::vector<Hit> eating;
+    bool cracked = false;
+    auto marks = std::make_shared<VividVoxelEdits>();
+    marks->copy_from(*t->marks);
     for (const Hit &h : t->hits) {
-        const int axis = h.extents.min_axis_index();
-        const float next = std::min(h.extents[(axis + 1) % 3], h.extents[(axis + 2) % 3]);
-        if (h.shape == VividTerrainManager::BRUSH_BOX && h.extents[axis] <= 1.5f && next >= 3.0f * h.extents[axis] && blades.size() < 15)
-            blades.push_back({ h.centre - origin, h.extents, h.basis.inverse(), axis, h.time });
-        else eating.push_back(h);
+        if (h.shape == VividTerrainManager::BRUSH_BLADE) { marks->part(h.centre, Vector2(h.extents.x, h.extents.z), h.basis, VividEditBounds(), h.time); continue; }
+        eating.push_back(h);
+        if (h.shape == VividTerrainManager::BRUSH_SPHERE) { // a blast bites a small piece and throws it, it does not evaporate it
+            for (size_t i = 0; i < g.d.size() && !cracked; i++)
+                cracked = g.d[i] >= 0.0f && (origin + Vector3((float)(i % sx), (float)(i / sx % sy), (float)(i / ((size_t)sx * sy)))).distance_to(h.centre) < h.extents.x;
+            const float bite = std::min(h.extents.x, 0.35f * std::cbrt((float)t->samples));
+            eating.back().extents = Vector3(bite, bite, bite);
+        }
+        if (h.shape == VividTerrainManager::BRUSH_BOX) marks->carve_box(h.centre, h.extents, h.basis, VividEditBounds(), h.time);
+        else marks->carve_sphere(h.centre, eating.back().extents.x, VividEditBounds(), h.time);
     }
-    static constexpr float CLOSE = 2.5f; // metres from the plane that decide whether a blade went through
-    // Where a sample lies: 0 away from the blade, 1 and 2 its two sides. r_far: signed distance.
-    const auto side_of = [](const Blade &b, const Vector3 &p, float &r_far) {
-        const Vector3 l = b.inv.xform(p - b.centre);
-        r_far = l[b.axis];
-        for (int k = 0; k < 3; k++) if (k != b.axis && std::abs(l[k]) > b.half[k]) return 0;
-        return std::abs(r_far) > CLOSE ? 0 : (r_far >= 0.0f ? 1 : 2);
-    };
+    marks->keep_newest(MAX_MARKS);
+    out.marks = marks;
+    std::vector<VividVoxelEdits::Blade> blades = marks->blades();
+    if (blades.size() > 16) blades.erase(blades.begin(), blades.end() - 16); // two bits each
 
     const std::vector<float> was = g.d;
-    std::vector<uint32_t> sides;
-    std::vector<int32_t> owner; // part a sample belongs to, -1 = none
+    std::vector<uint32_t> sides(g.d.size(), 0u); // of each blade: 0 away from it, 1 and 2 its two sides
+    std::vector<int32_t> owner(g.d.size(), -1); // part a sample belongs to, -1 = none
     std::vector<std::vector<uint32_t>> parts;
     const ptrdiff_t steps[6] = { 1, -1, sx, -sx, (ptrdiff_t)sx * sy, -(ptrdiff_t)sx * sy };
     const auto parted = [&](size_t a, size_t b) { // a blade between two neighbours
         const uint32_t x = sides[a] ^ sides[b];
-        for (size_t k = 0; k < blades.size(); k++)
-            if (((x >> (2 * k)) & 3u) == 3u) return true; // 1 against 2
-        return false;
+        return (x & (x >> 1) & 0x55555555u) != 0u; // 1 against 2 somewhere
     };
     std::vector<int32_t> label; // which shard a sample belongs to; 0 = whole
-    for (bool again = true; again && !mgr->shutting_down.load();) {
-        again = false;
-        g.d = was;
+    std::unordered_map<int32_t, Vector3> seeds; // of each shard, in the grid
+    {
         VividVoxelEdits brush;
         for (const Hit &h : eating) {
             if (h.shape == VividTerrainManager::BRUSH_BOX) brush.carve_box(h.centre, h.extents, h.basis, VividEditBounds(), h.time);
             else brush.carve_sphere(h.centre, h.extents.x, VividEditBounds(), h.time);
         }
         brush.apply_to_grid(g.d.data(), sx, sy, origin, 1.0f);
-        out.changed = false;
         for (size_t i = 0; i < was.size() && !out.changed; i++) out.changed = was[i] >= 0.0f && g.d[i] < 0.0f;
-        sides.assign(g.d.size(), 0u);
         for (size_t k = 0; k < blades.size(); k++)
             for (int z = 0; z < sx; z++)
                 for (int y = 0; y < sy; y++)
                     for (int x = 0; x < sx; x++) {
-                        const size_t i = g.at(x, y, z);
-                        float far;
-                        if (g.d[i] >= 0.0f) sides[i] |= (uint32_t)side_of(blades[k], Vector3((float)x, (float)y, (float)z), far) << (2 * k);
+                        const Vector3 p = origin + Vector3((float)x, (float)y, (float)z);
+                        const float far = blades[k].side(p);
+                        if (std::abs(far) <= 1.01f && blades[k].covers(p)) sides[g.at(x, y, z)] |= (far >= 0.0f ? 1u : 2u) << (2 * k);
                     }
-        _crack(g, *t, eating, out.changed, label);
+        _crack(g, *t, t->hits, cracked, label, seeds);
 
-        owner.assign(g.d.size(), -1);
-        parts.clear();
         for (size_t i = 0; i < g.d.size() && !mgr->shutting_down.load(); i++) {
             if (owner[i] >= 0 || g.d[i] < 0.0f) continue;
             const int32_t id = (int32_t)parts.size();
             std::vector<uint32_t> part(1, (uint32_t)i);
             owner[i] = id;
-            uint32_t touched = 0;
             for (size_t k = 0; k < part.size(); k++) {
-                touched |= sides[part[k]];
                 for (const ptrdiff_t step : steps) { // the grid's rim is air: never out of bounds
                     const size_t n = (size_t)((ptrdiff_t)part[k] + step);
                     if (owner[n] >= 0 || g.d[n] < 0.0f || label[n] != label[i] || parted(part[k], n)) continue;
@@ -431,35 +450,9 @@ void VividDebris::_strike(void *p_userdata) {
                 }
             }
             parts.push_back(std::move(part));
-            for (size_t k = blades.size(); k-- > 0;) {
-                if (((touched >> (2 * k)) & 3u) != 3u) continue;
-                // It did not go all the way through: that is a slit, and a slit has a width.
-                const Blade b = blades[k];
-                Hit h;
-                h.shape = VividTerrainManager::BRUSH_BOX;
-                h.centre = b.centre + origin; h.extents = b.half; h.basis = b.inv.inverse(); h.time = b.time;
-                eating.push_back(h);
-                blades.erase(blades.begin() + (ptrdiff_t)k);
-                again = true;
-                break;
-            }
-            if (again) break;
         }
     }
     out.changed = out.changed || parts.size() > 1;
-
-    auto marks = std::make_shared<VividVoxelEdits>();
-    marks->copy_from(*t->marks);
-    for (const Hit &h : eating) {
-        if (h.shape == VividTerrainManager::BRUSH_BOX) marks->carve_box(h.centre, h.extents, h.basis, VividEditBounds(), h.time);
-        else marks->carve_sphere(h.centre, h.extents.x, VividEditBounds(), h.time);
-    }
-    for (const Blade &b : blades) {
-        Vector3 thin = b.half;
-        thin[b.axis] = 0.1f;
-        marks->carve_box(b.centre + origin, thin, b.inv.inverse(), VividEditBounds(), b.time);
-    }
-    marks->keep_newest(MAX_MARKS);
 
     if (out.changed) {
         // What is too small for a body of its own stays with a neighbour it touches.
@@ -501,29 +494,45 @@ void VividDebris::_strike(void *p_userdata) {
                         const int gx = x + lo[0] - CLEAR, gy = y + lo[1] - CLEAR, gz = z + lo[2] - CLEAR;
                         if (gx >= 0 && gx < sx && gy >= 0 && gy < sy && gz >= 0 && gz < sx) own->d[own->at(x, y, z)] = g.d[g.at(gx, gy, gz)];
                     }
-            uint32_t touched = 0;
-            for (const uint32_t i : part) touched |= sides[i];
-            for (size_t k = 0; k < blades.size(); k++) { // the face a blade left is flat, not stepped
-                const uint32_t side = (touched >> (2 * k)) & 3u;
-                if (side == 0) continue;
-                for (int z = 0; z < own->sx; z++)
-                    for (int y = 0; y < own->sy; y++)
-                        for (int x = 0; x < own->sx; x++) {
-                            float far;
-                            if (side_of(blades[k], Vector3((float)(x + own->ox - g.ox), (float)(y + own->oy - g.oy), (float)(z + own->oz - g.oz)), far) == 0) continue;
-                            float &d = own->d[own->at(x, y, z)];
-                            d = std::min(d, (side == 1 ? far : -far) - 0.03f);
-                        }
-            }
             std::vector<uint8_t> mine(own->d.size(), 0);
             for (const uint32_t i : part)
                 mine[own->at((int)i % sx - lo[0] + CLEAR, ((int)i / sx) % sy - lo[1] + CLEAR, (int)i / (sx * sy) - lo[2] + CLEAR)] = 1;
             _keep_part(*own, mine);
+            if (!seeds.empty()) { // two shards meet in the plane half way between their seeds: flat faces, sharp edges
+                const int32_t id = owner[part[0]];
+                const Vector3 shift((float)(lo[0] - CLEAR), (float)(lo[1] - CLEAR), (float)(lo[2] - CLEAR));
+                const auto across = [&](const Vector3 &p, int32_t a, int32_t b) { // metres into a's cell, away from b's
+                    const Vector3 &sa = seeds.at(a), &sb = seeds.at(b);
+                    return (p.distance_squared_to(sb) - p.distance_squared_to(sa)) / (2.0f * sa.distance_to(sb));
+                };
+                for (int z = 1; z < own->sx - 1; z++)
+                    for (int y = 1; y < own->sy - 1; y++)
+                        for (int x = 1; x < own->sx - 1; x++) {
+                            const Vector3 p = shift + Vector3((float)x, (float)y, (float)z);
+                            const Vector3i at(p);
+                            if (at.x < 1 || at.y < 1 || at.z < 1 || at.x > sx - 2 || at.y > sy - 2 || at.z > sx - 2) continue;
+                            const size_t i = g.at(at.x, at.y, at.z);
+                            float &d = own->d[own->at(x, y, z)];
+                            const bool here = owner[i] == id;
+                            if (label[i] == 0 || (!here && d != VividVoxelEdits::GONE)) continue;
+                            float deep = here ? 1e9f : 0.0f;
+                            for (int k = 0; k < 27; k++) {
+                                const size_t n = g.at(at.x + k % 3 - 1, at.y + (k / 3) % 3 - 1, at.z + k / 9 - 1);
+                                if (label[n] == 0 || label[n] == label[i] || g.d[n] < 0.0f || (owner[n] == id) == here) continue;
+                                const float far = std::max(0.02f, across(p, label[i], label[n]));
+                                deep = here ? std::min(deep, far) : std::max(deep, far);
+                            }
+                            if (here && deep < 1e8f) d = std::min(d > 0.96f && d < 0.98f ? 1e9f : d, deep); // instead of half way
+                            else if (!here && deep > 0.0f) d = -deep;
+                        }
+            }
+            for (const VividVoxelEdits::Blade &b : blades) b.flatten(own->d.data(), own->sx, own->sy, Vector3((float)own->ox, (float)own->oy, (float)own->oz), 1.0f);
             Built piece;
             piece.solid = own;
             piece.marks = marks;
             piece.unit_mass = t->unit_mass;
             piece.spec = t->spec;
+            piece.clean = std::any_of(t->hits.begin(), t->hits.end(), [](const Hit &h) { return h.shape == VividTerrainManager::BRUSH_BLADE; });
             _finish_piece(t->biome.ptr(), t->sharpness, piece);
             if (piece.vertices.size() > 0) out.parts.push_back(std::move(piece));
         }
@@ -684,6 +693,7 @@ void VividDebris::_search(void *p_userdata) {
                             Column &c = column(n.x + step.x, n.z + step.y);
                             for (size_t j = 0; j < c.runs.size(); j++) {
                                 if (c.runs[j].first > run.second || c.runs[j].second < run.first) continue;
+                                if (!t->linked(n.x, n.z, n.x + step.x, n.z + step.y, std::max(c.runs[j].first, run.first), std::min(c.runs[j].second, run.second))) continue;
                                 // Bedrock, or a run an earlier fill already tied to it.
                                 if (j == 0 || (c.mark[j] != 0 && c.mark[j] != id)) { tied[(size_t)id] = 1; break; }
                                 if (c.mark[j] == id) continue;
@@ -776,6 +786,9 @@ void VividDebris::_search(void *p_userdata) {
                     for (const int k : split->second) if (beams[(size_t)k].y1 == top) top = beams[(size_t)k].y0 - 1; // a pillar is no bedrock
                 if (top >= b.y0) b.far = std::min(b.far, cost(b.span, b.y0, std::min(top, b.y1)));
             }
+            // Only a slit under it: it lies on what is below.
+            const auto &own = column(b.x, b.z).runs;
+            if (own[0].second == b.y0 - 1 && beams_at[key_of(b.x, b.z)].size() < 2) b.far = 0.0f;
             if (b.far < 1e8f) next.push({ b.far, (int)i });
         }
         const auto touching = [&](const Beam &b, const auto &p_do) {
@@ -790,6 +803,10 @@ void VividDebris::_search(void *p_userdata) {
             next.pop();
             const Beam b = beams[(size_t)i];
             if (far > b.far) continue;
+            for (const int k : beams_at[key_of(b.x, b.z)]) {
+                Beam &o = beams[(size_t)k];
+                if (o.y0 == b.y1 + 1 && far < o.far) { o.far = far; next.push({ far, k }); }
+            }
             touching(b, [&](int k) {
                 Beam &o = beams[(size_t)k];
                 const float to = far + cost(std::min(b.span, o.span), std::max(b.y0, o.y0), std::min(b.y1, o.y1));
@@ -823,7 +840,20 @@ void VividDebris::_search(void *p_userdata) {
                 low = std::min(low, (float)r.y0); high = std::max(high, (float)r.y1);
             }
             const Vector2 size = hi - lo + Vector2(1, 1);
-            if (high - low > 2.0f * std::min(size.x, size.y)) piece.topple = size.x < size.y ? Vector3(0, 0, 0.5f) : Vector3(0.5f, 0, 0);
+            if (high - low > 2.0f * std::min(size.x, size.y)) piece.spin = size.x < size.y ? Vector3(0, 0, 0.5f) : Vector3(0.5f, 0, 0);
+            else { // it goes down about the edge it broke from
+                Vector2 middle, root;
+                float least = 1e9f;
+                int at_root = 0;
+                for (const int k : part) {
+                    const Beam &b = beams[(size_t)k];
+                    middle += Vector2((float)b.x, (float)b.z) / (float)part.size();
+                    least = std::min(least, b.far);
+                }
+                for (const int k : part) if (beams[(size_t)k].far < least + 1.5f) { root += Vector2((float)beams[(size_t)k].x, (float)beams[(size_t)k].z); at_root++; }
+                const Vector2 out = (middle - root / (float)at_root);
+                if (out.length() > 1.0f) piece.spin = Vector3(out.x, 0, out.y).normalized().cross(Vector3(0, -1, 0)) * 0.3f;
+            }
             broke += (int)piece.runs.size();
             found.push_back(std::move(piece));
         }
@@ -855,6 +885,15 @@ void VividDebris::_search(void *p_userdata) {
     // Everything found leaves the terrain; only the largest ones get a body.
     std::sort(parts.begin(), parts.end(), [](const Built &a, const Built &b) { return a.samples > b.samples; });
     for (size_t i = 0; i < parts.size() && i < (size_t)MAX_NEW_PIECES && parts[i].samples >= CRUMB_SAMPLES && !mgr->shutting_down.load(); i++) _build_piece(*t, parts[i]);
+    for (Built &part : parts) // whose blow it was
+        for (const Region &r : t->regions) {
+            const Vector3 away = (r.blow.at - part.centre).abs();
+            if (part.vertices.size() == 0 || (r.blow.burst <= 0.0f && r.blow.momentum == Vector3())) continue;
+            const float half = 0.5f * (float)std::max(part.solid->sx, part.solid->sy);
+            if (r.blow.burst > 0.0f ? away.length() < half + r.blow.reach
+                                    : (part.centre.x > (float)r.lo.x && part.centre.x < (float)r.hi.x && part.centre.z > (float)r.lo.y && part.centre.z < (float)r.hi.y))
+                part.blows.push_back(r.blow);
+        }
     // The rest is rubble: it drops onto the ground below and slumps, or a pillar would stand again.
     struct Pile { int x, z; float ground, amount; };
     std::unordered_map<int64_t, Pile> piles;
@@ -911,9 +950,38 @@ void VividDebris::_search(void *p_userdata) {
 
 // ===== MAIN THREAD =====
 
-void VividDebris::request_check(const Vector2i &p_min, const Vector2i &p_max) {
+bool VividDebris::_thrown(const std::vector<VividBlow> &p_blows, const Vector3 &p_at, float p_mass, float p_radius, Vector3 &r_velocity, Vector3 &r_spin) {
+    Vector3 v, spin;
+    for (const VividBlow &b : p_blows) {
+        const Vector3 arm = p_at - b.at;
+        Vector3 give = b.momentum;
+        if (b.burst > 0.0f) give += (arm.length() > 0.01f ? arm.normalized() : Vector3(0, 1, 0)) * b.burst * CLAMP(1.5f - MAX(0.0f, arm.length() - p_radius) / b.reach, 0.0f, 1.0f);
+        v += give / p_mass;
+        // Where it lands on the body: as far out as the body reaches, never past it.
+        const Vector3 lever = (b.at - p_at).limit_length(0.6f * p_radius);
+        spin += lever.cross(b.momentum) / (0.4f * p_mass * p_radius * p_radius);
+    }
+    r_velocity = v.limit_length(MAX_THROW);
+    r_spin = spin.limit_length(MAX_SPIN);
+    return r_velocity.length() > 0.4f;
+}
+
+void VividDebris::_let_go(Piece &p_piece, RigidBody3D *p_body) {
+    p_piece.released = true;
+    p_body->set_freeze_enabled(false);
+    Vector3 v, spin;
+    _thrown(p_piece.blows, p_body->get_global_position(), p_body->get_mass(), p_piece.radius, v, spin);
+    p_piece.blows.clear();
+    p_body->set_linear_velocity(v);
+    p_body->set_angular_velocity(p_piece.spin + spin);
+    p_piece.slick_from = p_body->get_global_position();
+    p_piece.stir = MIN(p_piece.stir, 0.3f); // the ground it stands on is as it will be
+    p_piece.before = p_piece.now = p_body->get_global_transform();
+}
+
+void VividDebris::request_check(const Vector2i &p_min, const Vector2i &p_max, const VividBlow &p_blow) {
     if (manager->is_editor_mode || manager->shutting_down.load()) return;
-    pending.push_back({ p_min, p_max });
+    pending.push_back({ p_min, p_max, p_blow });
     _stir(p_min, p_max);
 }
 
@@ -930,7 +998,8 @@ void VividDebris::_stir(const Vector2i &p_min, const Vector2i &p_max, float p_ab
             at.z + p.radius < (float)p_min.y || at.z - p.radius > (float)p_max.y) continue;
         p.stir = STIR_SECONDS;
         p.still = 0.0f;
-        if (!p.released || p.drop > 0.0f) continue;
+        if (!p.released) continue;
+        if (p.buried && _in_ground(body)) continue;
         if (p.settled) _settle(p, body, false);
         p.no_merge = false;
         body->set_can_sleep(false);
@@ -947,25 +1016,37 @@ void VividDebris::_snapshot(Task &r_task, const Vector2i &p_chunk) const {
     const VividTerrainChunk *chunk = manager->active_chunks.has(p_chunk) ? manager->active_chunks[p_chunk] : nullptr;
     if (chunk && chunk->get_cached_heightmap().size() == full) copy->heights = chunk->get_cached_heightmap();
     copy->edits.copy_from(*edits);
+    copy->blades = copy->edits.blades();
     r_task.chunks[{ p_chunk.x, p_chunk.y }] = std::move(copy);
 }
 
-void VividDebris::strike(int p_shape, const Vector3 &p_centre, const Vector3 &p_extents, const Basis &p_basis, double p_time) {
+void VividDebris::strike(int p_shape, const Vector3 &p_centre, const Vector3 &p_extents, const Basis &p_basis, double p_time, const VividBlow &p_blow) {
     if (p_shape == VividTerrainManager::BRUSH_CONE) return; // slumping is for ground in place
-    const VividEditBounds b = p_shape == VividTerrainManager::BRUSH_BOX ? VividVoxelEdits::box_bounds(p_centre, p_extents, p_basis)
+    const VividEditBounds b = p_shape == VividTerrainManager::BRUSH_BLADE ? VividVoxelEdits::blade_bounds(p_centre, Vector2(p_extents.x, p_extents.z), p_basis) :
+                              p_shape == VividTerrainManager::BRUSH_BOX ? VividVoxelEdits::box_bounds(p_centre, p_extents, p_basis)
                                                                         : VividVoxelEdits::sphere_bounds(p_centre, p_extents.x);
     for (Piece &p : pieces) {
         RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p.body_id));
         if (!body || p.merging) continue;
         const Transform3D xf = body->get_global_transform();
         const Vector3 near = xf.origin.clamp(Vector3(b.min_voxel), Vector3(b.max_voxel));
-        if (near.distance_to(xf.origin) > p.radius) continue;
+        if (near.distance_to(xf.origin) > p.radius) { // out of the brush, not out of the blast
+            Vector3 v, spin;
+            if (!p.released || p.gravity_scale <= 0.0f || p_blow.burst <= 0.0f || near.distance_to(xf.origin) > p.radius + p_blow.reach ||
+                !_thrown({ p_blow }, xf.origin, body->get_mass(), p.radius, v, spin)) continue;
+            if (p.settled) _settle(p, body, false);
+            p.still = 0.0f;
+            body->set_sleeping(false);
+            body->set_linear_velocity(body->get_linear_velocity() + v);
+            continue;
+        }
         Hit h;
         h.shape = p_shape;
         h.centre = p.centre + xf.affine_inverse().xform(p_centre);
         h.extents = p_extents;
         h.basis = xf.basis.inverse() * p_basis;
         h.time = p_time;
+        h.blow = p_blow;
         p.hits.push_back(h);
     }
 }
@@ -977,6 +1058,7 @@ void VividDebris::_dispatch_strike(Piece &p_piece) {
     t->biome = manager->biome_data;
     t->sharpness = manager->surface_nets_sharpness;
     t->unit_mass = p_piece.unit_mass;
+    t->samples = p_piece.samples;
     t->centre = p_piece.centre;
     t->spec = p_piece.spec;
     t->solid = p_piece.solid;
@@ -1038,7 +1120,21 @@ void VividDebris::_apply_struck() {
         RigidBody3D *body = old == pieces.end() ? nullptr : Object::cast_to<RigidBody3D>(ObjectDB::get_instance(r.body_id));
         if (!body) continue;
         old->striking = false;
-        if (!r.changed) continue;
+        old->marks = r.marks;
+        std::vector<VividBlow> blows;
+        for (const Hit &h : r.hits) blows.push_back(h.blow);
+        if (!r.changed) {
+            Vector3 v, spin;
+            if (!old->released) old->blows.insert(old->blows.end(), blows.begin(), blows.end());
+            else if (_thrown(blows, body->get_global_position(), body->get_mass(), old->radius, v, spin)) {
+                if (old->settled) _settle(*old, body, false);
+                old->still = 0.0f;
+                body->set_sleeping(false);
+                body->set_linear_velocity(body->get_linear_velocity() + v);
+                body->set_angular_velocity(body->get_angular_velocity() + spin);
+            }
+            continue;
+        }
         const Piece was = *old;
         const Transform3D xf = body->get_global_transform();
         const Vector3 v = body->get_linear_velocity(), spin = body->get_angular_velocity();
@@ -1054,18 +1150,15 @@ void VividDebris::_apply_struck() {
             p->grounded = was.grounded;
             p->waiting = was.waiting;
             p->wait = was.wait;
-            p->drop = was.drop;
-            p->sink = was.sink;
             p->hits = was.hits;
             p->released = was.released;
-            if (!was.released || was.drop > 0.0f) continue;
+            p->blows = was.blows;
+            p->blows.insert(p->blows.end(), blows.begin(), blows.end());
+            if (!was.released) continue;
             RigidBody3D *b = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p->body_id));
-            b->set_freeze_enabled(false);
-            Vector3 push;
-            for (const Hit &h : r.hits)
-                if (h.shape == VividTerrainManager::BRUSH_SPHERE) push += xf.basis.xform((part.centre - h.centre).normalized()) * MIN(2.5f, 40.0f / std::cbrt((float)part.samples) / 4.0f);
-            b->set_linear_velocity(v + spin.cross(arm) + push);
-            b->set_angular_velocity(spin);
+            _let_go(*p, b);
+            b->set_linear_velocity(b->get_linear_velocity() + v + spin.cross(arm));
+            b->set_angular_velocity(b->get_angular_velocity() + spin);
         }
         const float reach = was.radius;
         _stir(Vector2i((int)(xf.origin.x - reach), (int)(xf.origin.z - reach)), Vector2i((int)(xf.origin.x + reach), (int)(xf.origin.z + reach)), xf.origin.y);
@@ -1107,10 +1200,18 @@ void VividDebris::_apply_stamped() {
     }
 }
 
+// BURIED: a heavier piece has pressed this one through the surface. A triangle mesh has no inside:
+// from there it would fall for ever. It stays where it is, driven into the ground.
+bool VividDebris::_in_ground(const RigidBody3D *p_body) const {
+    const Vector3 at = p_body->get_global_position();
+    return manager->solid_at(at) && manager->solid_at(at + Vector3(0, 1, 0));
+}
+
 // At rest a piece is static ground: it collides by its real surface, hollows included.
 void VividDebris::_settle(Piece &p_piece, RigidBody3D *p_body, bool p_on) {
     const uint64_t t0 = vivid_prof::now_usec();
     p_piece.settled = p_on;
+    p_piece.buried = p_piece.buried && p_on;
     p_piece.restless = 0.0f;
     if (p_on) p_body->set_freeze_enabled(true);
     if (!p_on && p_piece.exact_on > 0) { // a triangle mesh may not move: never both this and unfrozen
@@ -1208,11 +1309,12 @@ VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at)
             material->set_shader_parameter("detached", true);
         }
     }
-    // Over the limit: the smallest piece at rest makes room.
+    // Over the limit: the smallest piece at rest makes room, one nobody looks at if there is any.
     while ((int)pieces.size() >= MAX_PIECES) {
         size_t victim = 0;
-        for (size_t i = 1; i < pieces.size(); i++)
-            if (std::make_pair(!pieces[i].settled, pieces[i].samples) < std::make_pair(!pieces[victim].settled, pieces[victim].samples)) victim = i;
+        const auto worth = [&](const Piece &p) { return std::make_tuple(!p.settled, _seen(p), p.samples); };
+        for (size_t i = 1; i < pieces.size(); i++) if (worth(pieces[i]) < worth(pieces[victim])) victim = i;
+        VIVID_LOG("[DEBRIS] more than ", MAX_PIECES, " pieces: one of ", pieces[victim].samples, " m3 makes room, seen: ", _seen(pieces[victim]));
         if (Node *n = Object::cast_to<Node>(ObjectDB::get_instance(pieces[victim].body_id))) n->queue_free();
         pieces.erase(pieces.begin() + (ptrdiff_t)victim);
     }
@@ -1245,13 +1347,15 @@ VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at)
     body->set_center_of_mass_mode(RigidBody3D::CENTER_OF_MASS_MODE_CUSTOM);
     body->set_center_of_mass(Vector3());
     body->set_gravity_scale(p_piece.spec.gravity_scale);
+    body->set_linear_damp_mode(RigidBody3D::DAMP_MODE_REPLACE); // rock does not notice the air
+    body->set_linear_damp(0.0f);
     if (std::abs(p_piece.spec.gravity_scale) < 0.01f) { // floats: drifts to a stop instead of forever
         body->set_linear_damp(0.6f);
         body->set_angular_damp(0.6f);
     }
     Ref<PhysicsMaterial> surface;
     surface.instantiate();
-    surface->set_friction(p_piece.spec.friction);
+    surface->set_friction(p_piece.spec.friction * (p_piece.clean ? SLICK_FRICTION : 1.0f));
     surface->set_bounce(p_piece.spec.bounce);
     body->set_physics_material_override(surface);
     body->set_freeze_mode(RigidBody3D::FREEZE_MODE_STATIC);
@@ -1294,8 +1398,11 @@ VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at)
     piece.unit_mass = p_piece.unit_mass;
     piece.solid = p_piece.solid;
     piece.marks = p_piece.marks;
-    piece.drop = p_piece.spec.gravity_scale > 0.0f ? p_piece.drop : 0.0f;
-    piece.topple = p_piece.topple;
+    piece.spin = p_piece.spin;
+    piece.blows = p_piece.blows;
+    piece.surface = surface;
+    piece.slick = p_piece.clean;
+    piece.slick_from = p_at.origin;
     pieces.push_back(std::move(piece));
     return &pieces.back();
 }
@@ -1393,7 +1500,7 @@ void VividDebris::_update_ground() {
             }
         }
         if (complete) piece.grounded = true;
-        if (!piece.released || piece.drop > 0.0f) continue;
+        if (!piece.released) continue;
         if (at.y < manager->ground_height(at.x, at.z) - 40.0f) piece.lost = true; // fell into a slit out of collider range
     }
     for (size_t i = 0; i < grounds.size();) {
@@ -1401,6 +1508,14 @@ void VividDebris::_update_ground() {
         _free_ground(grounds[i]);
         grounds.erase(grounds.begin() + (ptrdiff_t)i);
     }
+}
+
+bool VividDebris::_seen(const Piece &p_piece) const {
+    const Camera3D *eye = manager->get_viewport() ? manager->get_viewport()->get_camera_3d() : nullptr;
+    const Node3D *body = Object::cast_to<Node3D>(ObjectDB::get_instance(p_piece.body_id));
+    if (!eye || !body) return false;
+    const Vector3 to = body->get_global_position() - eye->get_global_position();
+    return to.length() < 250.0f && to.dot(-eye->get_global_transform().basis.get_column(2)) > -p_piece.radius;
 }
 
 // The body moves 60 times a second, the screen refreshes more often: draw it in between.
@@ -1448,9 +1563,8 @@ void VividDebris::process(double delta) {
         if (!p.released) {
             p.wait += delta;
             if (_ready_to_fall(p)) {
-                p.released = let_go = true;
-                body->set_freeze_enabled(p.drop > 0.0f);
-                if (p.drop <= 0.0f) body->set_angular_velocity(p.topple);
+                let_go = true;
+                _let_go(p, body);
                 VIVID_LOG("[DEBRIS] let go of ", p.samples, " m3 after ", p.wait * 1000.0, " ms");
             }
         }
@@ -1469,33 +1583,21 @@ void VividDebris::process(double delta) {
             continue;
         }
         if (!p.hits.empty() && p.cut && !p.striking && !p.stamping) _dispatch_strike(p);
-        if (p.released && p.drop > 0.0f) {
-            // CLEAN-CUT: the slit closes under its own weight and the piece is on its bed with no
-            // blow. From there friction decides whether it slides or stays.
-            const Vector3 pull = manager->get_world_3d()->get_space().is_valid() ? body->get_gravity() : Vector3();
-            const bool down = pull.length() < 0.1f || pull.y < -0.9f * pull.length(); // a static body may be told nothing
-            p.sink += 9.8f * p.gravity_scale * (float)delta;
-            const float step = MIN(p.drop, p.sink * (float)delta);
-            p.drop = down ? p.drop - step : 0.0f;
-            if (down) body->set_global_position(body->get_global_position() - Vector3(0, step, 0));
-            if (p.drop < 0.002f) {
-                p.drop = 0.0f;
-                body->set_freeze_enabled(false);
-                body->set_angular_velocity(p.topple);
-                p.before = p.now = body->get_global_transform();
-            }
-            i++;
-            continue;
+        if (p.released && p.slick && ((p.slick_time += (float)delta) > SLICK_SECONDS || p.settled ||
+                                      body->get_global_position().distance_to(p.slick_from) > 0.7f * p.radius + 2.0f)) {
+            p.slick = false;
+            p.surface->set_friction(p.spec.friction);
         }
         if (p.stir > 0.0f && (p.stir -= (float)delta) <= 0.0f) body->set_can_sleep(true);
         if (p.released && !p.settled) {
             _smooth(p, body, new_tick, fraction);
             p.dent_pause -= (float)delta;
+            const bool driven = new_tick && (tick + i) % 6 == 0 && _in_ground(body);
             if (new_tick) {
                 const float speed = body->get_linear_velocity().length();
                 const float depth = MIN(2.5f, 0.02f * p.speed * std::cbrt((float)p.samples));
                 if (p.speed - speed > DENT_SPEED && depth > 0.3f && p.dent_pause <= 0.0f && !p.stamping && !p.striking && p.spec.softness <= 0.0f) {
-                    p.dent_pause = 1.5f;
+                    p.dent_pause = 0.5f;
                     _dispatch_stamp(p, body->get_global_transform(), false, depth);
                 }
                 p.speed = speed;
@@ -1524,7 +1626,9 @@ void VividDebris::process(double delta) {
             const bool slow = body->get_linear_velocity().length() < SETTLE_SPEED * ease && body->get_angular_velocity().length() < SETTLE_SPIN * ease;
             // A piece that floats is free to be pushed; one that only just began to fall is slow too.
             p.still = slow && p.stir <= 0.0f && p.gravity_scale > 0.0f ? p.still + (float)delta : 0.0f;
-            if (body->is_sleeping() || p.still > SETTLE_SECONDS) {
+            if (body->is_sleeping() || p.still > SETTLE_SECONDS || driven) {
+                p.buried = driven;
+                if (driven) VIVID_LOG("[DEBRIS] ", p.samples, " m3 driven into the ground");
                 if (p.gravity_scale > 0.0f) {
                     _settle(p, body, true);
                     _smooth(p, body, true, 1.0f);
@@ -1542,7 +1646,7 @@ void VividDebris::process(double delta) {
                 for (const uint64_t id : p.hulls) Object::cast_to<CollisionShape3D>(ObjectDB::get_instance(id))->set_disabled(true);
         }
         const bool lost = p.lost;
-        if (lost || (p.samples < SMALL_SAMPLES && !p.stamping && p.age > SMALL_LIFETIME && p.settled)) {
+        if (lost || (p.samples < SMALL_SAMPLES && !p.stamping && p.age > SMALL_LIFETIME && p.settled && !_seen(p))) {
             body->queue_free();
             pieces.erase(pieces.begin() + (ptrdiff_t)i);
             continue;

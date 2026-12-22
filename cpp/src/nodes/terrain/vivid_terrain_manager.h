@@ -199,14 +199,20 @@ public:
     void deform_sphere(const Vector3 &p_world_center, float p_radius);
     void deform_box(const Vector3 &p_world_center, const Vector3 &p_half_extents,
                     const Basis &p_basis = Basis());
+    // BLADE: parts the ground along a plane and takes nothing (VividVoxelEdits::Blade). The normal is
+    // column 1 of p_basis, p_half its reach along columns 0 and 2. p_momentum (kg m/s) goes to what it
+    // frees: 3e8 pushes a hilltop, 1e6 a house.
+    void deform_blade(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis, const Vector3 &p_momentum = Vector3());
 
     // Takes broken-off samples out of every chunk that samples them, and remeshes those chunks.
     void remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
-    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_CONE = 2 };
+    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_CONE = 2, BRUSH_BLADE = 3 };
     // Ground put down or pressed in by a piece that landed (EDIT-LAYER).
     void add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers);
     // Top of the ground with the player's edits, as a height field (no tunnels). Main thread.
     float ground_height(float p_x, float p_z) const;
+    // Is there ground at this point, caves and cuts included? Main thread.
+    bool solid_at(const Vector3 &p_at) const;
     // Where a line of sight meets that surface. Reaches past the colliders, which exist only
     // around the player.
     bool aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const;
@@ -240,11 +246,12 @@ public:
 private:
     // Shared fan-out: world AABB -> touched chunks -> carve -> forced remesh.
     void _apply_brush(int p_shape, const Vector3 &p_center, const Vector3 &p_extents,
-                      const Basis &p_basis);
+                      const Basis &p_basis, const VividBlow &p_blow = VividBlow());
     // The one way to change the land: hands p_edit the store of every chunk that samples a point of
     // these columns (inclusive), and has those chunks shown anew. p_floor: how deep it goes.
+    // p_seen false: nothing to look at yet (a slit that parted nothing).
     using Edit = std::function<VividEditBounds(VividVoxelEdits &, const VividEditBounds &)>;
-    int _edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi, float p_floor, const Edit &p_edit);
+    int _edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi, float p_floor, const Edit &p_edit, bool p_seen = true);
 
     // Chunks whose post-deformation remesh has not landed yet, and when the brush fired.
     HashMap<Vector2i, uint64_t> deform_pending_usec;

@@ -86,7 +86,7 @@ func _physics_process(_delta: float) -> bool:
 			_check(_new()[0].freeze, "and rests")
 			_mass = _new()[0].mass
 			_shot("block")
-			_m.call("deform_box", _new()[0].global_position, Vector3(0.6, 12, 12))
+			_m.call("deform_blade", _new()[0].global_position, Vector2(12, 12), Basis(Vector3.UP, Vector3.RIGHT, Vector3.BACK))
 		380:
 			var sum := 0.0
 			for b in _new(): sum += b.mass
@@ -118,6 +118,8 @@ func _physics_process(_delta: float) -> bool:
 			for g in _m.get("ground_materials"): g.softness = 1.0 # the boulder itself stays hard
 			_at += Vector3(14, 0, 0)
 			_before = _ground(_at.x, _at.z)
+
+
 		930:
 			var b: RigidBody3D = _new()[0]
 			b.global_position = Vector3(_at.x, _before + 12.0, _at.z)

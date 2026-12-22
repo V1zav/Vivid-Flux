@@ -180,6 +180,81 @@ VividEditBounds VividVoxelEdits::carve_box(const Vector3 &p_center, const Vector
     return b;
 }
 
+// ===== BLADE =====
+
+VividEditBounds VividVoxelEdits::blade_bounds(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis) {
+    return box_bounds(p_center, Vector3(p_half.x, 1.0f, p_half.y), p_basis);
+}
+
+VividEditBounds VividVoxelEdits::part(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis,
+                                      const VividEditBounds &p_clip, double p_time) {
+    VividEditBounds b = blade_bounds(p_center, p_half, p_basis);
+    if (!clip_to(b, p_clip)) return b;
+    Primitive prim;
+    prim.shape = PRIM_BLADE;
+    prim.center = p_center;
+    prim.half = Vector3(p_half.x, 0.0f, p_half.y);
+    prim.basis = p_basis;
+    prim.inv_basis = p_basis.inverse();
+    prim.bounds = b;
+    prim.time = p_time;
+    std::lock_guard<std::mutex> lock(mutex);
+    add_primitive(prim);
+    return b;
+}
+
+std::vector<VividVoxelEdits::Blade> VividVoxelEdits::blades() const {
+    std::vector<Blade> out;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const Primitive &q : prims) if (q.shape == PRIM_BLADE) out.push_back(q.blade());
+    return out;
+}
+
+void VividVoxelEdits::Blade::flatten(float *p_density, int p_size_xz, int p_size_y, const Vector3 &p_origin, float p_scale) const {
+    const float near = 2.5f * p_scale; // as far as a normal looks
+    const Vector3 e = along.abs() * reach_along + across.abs() * reach_across + Vector3(near, near, near);
+    const auto index = [&](float w, float o) { return (w - o) / p_scale; };
+    const int x0 = std::max(0, (int)std::ceil(index(center.x - e.x, p_origin.x))), x1 = std::min(p_size_xz - 1, (int)std::floor(index(center.x + e.x, p_origin.x)));
+    const int z0 = std::max(0, (int)std::ceil(index(center.z - e.z, p_origin.z))), z1 = std::min(p_size_xz - 1, (int)std::floor(index(center.z + e.z, p_origin.z)));
+    const float low = std::max(p_origin.y, center.y - e.y), high = std::min(p_origin.y + (float)(p_size_y - 1), center.y + e.y);
+    for (int gz = z0; gz <= z1; gz++) {
+        for (int gx = x0; gx <= x1; gx++) {
+            Vector3 p(p_origin.x + (float)gx * p_scale, center.y, p_origin.z + (float)gz * p_scale);
+            const float level = side(p); // at the height of the centre
+            float lo = low, hi = high;
+            if (std::abs(normal.y) > 1e-4f) {
+                const float a = center.y + (-near - level) / normal.y, b = center.y + (near - level) / normal.y;
+                lo = std::max(lo, std::min(a, b));
+                hi = std::min(hi, std::max(a, b));
+            } else if (std::abs(level) > near) continue;
+            for (int gy = (int)std::ceil(lo - p_origin.y); gy <= (int)std::floor(hi - p_origin.y); gy++) {
+                p.y = p_origin.y + (float)gy;
+                const float far = side(p);
+                const Vector3 foot = p - normal * far;
+                if (!covers(foot)) continue;
+                // A step beyond the plane: far enough that rounding cannot bring it back.
+                const Vector3 over = foot - normal * ((far >= 0.0f ? 1.0f : -1.0f) * p_scale);
+                const int ox = (int)std::lround(index(over.x, p_origin.x)), oz = (int)std::lround(index(over.z, p_origin.z)), oy = (int)std::lround(over.y - p_origin.y);
+                if (ox < 0 || oy < 0 || oz < 0 || ox >= p_size_xz || oy >= p_size_y || oz >= p_size_xz) continue;
+                float &d = p_density[(size_t)(gz * p_size_y + gy) * p_size_xz + gx];
+                const auto solid = [&](int x, int y, int z) { return p_density[(size_t)(z * p_size_y + y) * p_size_xz + x] >= 0.0f; };
+                const float deep = std::max(std::abs(far), 0.01f);
+                if (d >= 0.0f) {
+                    if (!solid(ox, oy, oz)) d = std::min(d, deep);
+                } else if (d == GONE) { // anything left across the plane, the rim of the face included
+                    bool other = false;
+                    for (int k = 0; k < 27 && !other; k++) {
+                        const int nx = ox + k % 3 - 1, ny = oy + (k / 3) % 3 - 1, nz = oz + k / 9 - 1;
+                        other = nx >= 0 && ny >= 0 && nz >= 0 && nx < p_size_xz && ny < p_size_y && nz < p_size_xz && solid(nx, ny, nz) &&
+                                (side(p_origin + Vector3((float)nx * p_scale, (float)ny, (float)nz * p_scale)) >= 0.0f) != (far >= 0.0f);
+                    }
+                    if (other) d = -deep;
+                }
+            }
+        }
+    }
+}
+
 VividEditBounds VividVoxelEdits::cone_bounds(const Vector3 &p_apex, float p_slope, float p_height) {
     VividEditBounds b;
     if (p_slope <= 0.0f || p_height <= 0.0f) return b;
@@ -378,7 +453,7 @@ float VividVoxelEdits::with_layers(const std::vector<Span> &p_spans, const std::
         for (size_t k = i + 1; k < p_spans.size(); k++) if (!p_spans[k].solid) v = std::min(v, p_spans[k].density(p_at.y));
         for (const Primitive &q : p_prims) {
             if (v <= d) break;
-            if ((float)q.time <= p_spans[i].time) continue;
+            if (q.shape == PRIM_BLADE || (float)q.time <= p_spans[i].time) continue;
             const VividEditBounds &b = q.bounds;
             if (p_at.x < (float)b.min_voxel.x || p_at.x > (float)b.max_voxel.x || p_at.y < (float)b.min_voxel.y ||
                 p_at.y > (float)b.max_voxel.y || p_at.z < (float)b.min_voxel.z || p_at.z > (float)b.max_voxel.z) continue;
@@ -398,7 +473,7 @@ float VividVoxelEdits::cut_time_at(const Vector3 &p_point) const {
         const VividEditBounds &b = q.bounds;
         if (p_point.x < (float)b.min_voxel.x || p_point.x > (float)b.max_voxel.x || p_point.y < (float)b.min_voxel.y ||
             p_point.y > (float)b.max_voxel.y || p_point.z < (float)b.min_voxel.z || p_point.z > (float)b.max_voxel.z) continue;
-        if (std::abs(q.sdf(p_point)) < SURFACE) t = (float)q.time;
+        if (std::abs(q.sdf(p_point)) < (q.shape == PRIM_BLADE ? 0.35f : SURFACE)) t = (float)q.time;
     }
     if (!layers_->empty()) { // fresh ground carries no old snow either
         const auto it = layers_->find(column_key((int)std::lround(p_point.x), (int)std::lround(p_point.z)));
@@ -470,7 +545,7 @@ float VividVoxelEdits::Primitive::sdf(const Vector3 &p) const {
         const float n = std::sqrt(1.0f + half.x * half.x);
         return std::max((std::sqrt(dx * dx + dz * dz) * half.x - y) / n, y - half.y);
     }
-    if (shape == PRIM_BOX) return sdf_box_local(inv_basis.xform(p - center), half);
+    if (shape == PRIM_BOX || shape == PRIM_BLADE) return sdf_box_local(inv_basis.xform(p - center), half);
     return sdf_sphere(p, center, half.x);
 }
 
@@ -485,7 +560,7 @@ void VividVoxelEdits::add_primitive(Primitive &p_prim) {
     for (const Primitive &q : prims) {
         if (q.same_as(p_prim)) return;
     }
-    if ((float)p_prim.bounds.min_voxel.y < floor_y) floor_y = (float)p_prim.bounds.min_voxel.y;
+    if (p_prim.shape != PRIM_BLADE && (float)p_prim.bounds.min_voxel.y < floor_y) floor_y = (float)p_prim.bounds.min_voxel.y;
     prims.push_back(p_prim);
     if (p_prim.time > latest_time_) latest_time_ = p_prim.time;
     if ((int)prims.size() > MAX_PRIMITIVES) bake_locked(KEEP_PRIMITIVES);
@@ -496,6 +571,7 @@ void VividVoxelEdits::bake_locked(int p_keep) {
     const size_t count = prims.size() - std::min(prims.size(), (size_t)std::max(p_keep, 0));
     for (size_t i = 0; i < count; i++) { // in the order they landed: the newest stay rewindable
         const Primitive &q = prims[i];
+        if (q.shape == PRIM_BLADE) continue;
         const VividEditBounds &b = q.bounds;
         for (int z = b.min_voxel.z; z <= b.max_voxel.z; z++) {
             for (int y = b.min_voxel.y; y <= b.max_voxel.y; y++) {
@@ -515,7 +591,17 @@ void VividVoxelEdits::bake_locked(int p_keep) {
         }
         for (const auto &h : hollows) push_span(h.first, h.second);
     }
-    prims.erase(prims.begin(), prims.begin() + (ptrdiff_t)count);
+    // Samples cannot say what a blade parted: it stays, up to a number no fight reaches.
+    size_t excess = 0;
+    for (const Primitive &q : prims) excess += q.shape == PRIM_BLADE;
+    excess -= std::min(excess, (size_t)KEEP_PRIMITIVES);
+    size_t kept = 0;
+    for (size_t i = 0; i < prims.size(); i++) {
+        const bool blade = prims[i].shape == PRIM_BLADE;
+        if (blade && excess > 0) { excess--; continue; }
+        if (blade || i >= count) prims[kept++] = prims[i];
+    }
+    prims.resize(kept);
 }
 
 void VividVoxelEdits::bake_primitives(int p_keep) {
@@ -698,7 +784,7 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
     for (uint32_t i = 0; i < prim_count; i++) {
         Primitive q;
         q.shape = get<uint32_t>(p);
-        if (q.shape > PRIM_CONE) return false;
+        if (q.shape > PRIM_BLADE) return false;
         for (int k = 0; k < 3; k++) q.center[k] = get<float>(p);
         for (int k = 0; k < 3; k++) q.half[k] = get<float>(p);
         for (int r = 0; r < 3; r++)
@@ -799,6 +885,14 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
     float cut = 1e9f;
     for (const Primitive &q : prims) {
         float lo, hi;
+        if (q.shape == PRIM_BLADE) { // its face, once what stood above it is gone
+            const Blade b = q.blade();
+            if (top == natural || (float)q.time < from || std::abs(b.normal.y) < 0.05f) continue;
+            Vector3 at(p_x, b.center.y, p_z);
+            at.y -= b.side(at) / b.normal.y;
+            if (at.y > (float)top - reach + 0.99f && at.y < (float)top + reach + 0.01f && b.covers(at)) cut = std::min(cut, at.y);
+            continue;
+        }
         if ((float)q.time < from || p_x < (float)q.bounds.min_voxel.x || p_x > (float)q.bounds.max_voxel.x ||
             p_z < (float)q.bounds.min_voxel.z || p_z > (float)q.bounds.max_voxel.z ||
             !column_span(q.center, q.half, q.shape, q.inv_basis, p_x, p_z, lo, hi)) continue;
@@ -827,6 +921,7 @@ void VividVoxelEdits::cut_column(int p_x, int p_z, std::vector<std::pair<int, in
     };
     std::lock_guard<std::mutex> lock(mutex);
     for (const Primitive &q : prims) {
+        if (q.shape == PRIM_BLADE) continue;
         if (p_x < q.bounds.min_voxel.x || p_x > q.bounds.max_voxel.x || p_z < q.bounds.min_voxel.z || p_z > q.bounds.max_voxel.z) continue;
         float lo, hi;
         const Vector3 wide = q.shape == PRIM_CONE ? q.half : q.half + Vector3(1, 1, 1) * (2.0f * Primitive::SKIN);
@@ -904,6 +999,7 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
     // the lattice points that happen to coincide with its samples).
     const float inv_scale = 1.0f / p_scale_xz;
     for (const Primitive &q : my_prims) {
+        if (q.shape == PRIM_BLADE) continue;
         const VividEditBounds &b = q.bounds;
         const int x0 = std::max(0, (int)std::ceil(((float)b.min_voxel.x - p_grid_origin.x) * inv_scale - 1e-4f));
         const int x1 = std::min(p_size_xz - 1, (int)std::floor(((float)b.max_voxel.x - p_grid_origin.x) * inv_scale + 1e-4f));
@@ -934,9 +1030,23 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
             const int y1 = std::min(p_size_y - 1, (int)std::lround((float)r.y1 - p_grid_origin.y));
             for (int gy = y0; gy <= y1; gy++) {
                 float &d = p_density[(size_t)(gz * p_size_y + gy) * p_size_xz + gx];
-                d = std::min(d, -1.0f);
+                d = std::min(d, GONE);
             }
         }
+    }
+    // Where ground broke through solid rock the surface is half way to the sample that is gone,
+    // or the piece would be born inside it.
+    if (!my_removed->empty()) {
+        const ptrdiff_t steps[6] = { 1, -1, p_size_xz, -p_size_xz, (ptrdiff_t)p_size_xz * p_size_y, -(ptrdiff_t)p_size_xz * p_size_y };
+        for (int gz = 1; gz < p_size_xz - 1; gz++)
+            for (int gy = 1; gy < p_size_y - 1; gy++) {
+                float *row = p_density + (size_t)(gz * p_size_y + gy) * p_size_xz;
+                for (int gx = 1; gx < p_size_xz - 1; gx++) {
+                    if (row[gx] != GONE) continue;
+                    for (const ptrdiff_t step : steps) row[gx + step] = std::min(row[gx + step], -GONE);
+                }
+            }
+        for (const Primitive &q : my_prims) if (q.shape == PRIM_BLADE) q.blade().flatten(p_density, p_size_xz, p_size_y, p_grid_origin, p_scale_xz);
     }
 
     // Empty when the lock was let go above.

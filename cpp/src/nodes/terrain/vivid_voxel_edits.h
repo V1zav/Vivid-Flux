@@ -52,6 +52,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <cmath>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -96,6 +97,35 @@ public:
                               const Basis &p_basis = Basis(),
                               const VividEditBounds &p_clip = VividEditBounds(),
                               double p_time = 0.0);
+
+    // BLADE: a cut with no width. It takes no sample away, it parts the samples on its two sides:
+    // what it separates from the bedrock breaks off standing exactly where it stood, and both faces
+    // lie in the plane. Its normal is column 1 of p_basis, p_half its reach along columns 0 and 2.
+    // A slit that parts nothing yet stays recorded: the next one may meet it.
+    struct Blade {
+        Vector3 center, normal, along, across;
+        float reach_along = 0.0f, reach_across = 0.0f;
+        double time = 0.0;
+        // Signed distance from the plane; the sample at exactly 0 belongs to the upper side.
+        float side(const Vector3 &p) const { return normal.dot(p - center); }
+        bool covers(const Vector3 &p) const {
+            const Vector3 d = p - center;
+            return std::abs(along.dot(d)) <= reach_along && std::abs(across.dot(d)) <= reach_across;
+        }
+        // Does it pass between two neighbouring samples?
+        bool parts(const Vector3 &a, const Vector3 &b) const {
+            const float da = side(a), db = side(b);
+            return (da >= 0.0f) != (db >= 0.0f) && covers(a + (b - a) * (da / (da - db)));
+        }
+        // Moves the surface into the plane where only one side of it is still there. Samples of the
+        // value GONE were taken out whole and say nothing about where the surface was.
+        void flatten(float *p_density, int p_size_xz, int p_size_y, const Vector3 &p_origin, float p_scale) const;
+    };
+    static constexpr float GONE = -1.0f;
+    static VividEditBounds blade_bounds(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis);
+    VividEditBounds part(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis,
+                         const VividEditBounds &p_clip = VividEditBounds(), double p_time = 0.0);
+    std::vector<Blade> blades() const;
 
     // Slumped pit in loose ground: everything above a cone of the given slope opening upwards
     // from p_apex, up to p_height above it (ground that cannot stand steeper slides in).
@@ -186,7 +216,7 @@ public:
     // Bakes every primitive into lattice samples (identical result at scale 1). Called
     // automatically past MAX_PRIMITIVES; public for tests.
     void bake_primitives(int p_keep = 0); // all but the newest p_keep
-    static const int MAX_PRIMITIVES = 512, KEEP_PRIMITIVES = 256;
+    static const int MAX_PRIMITIVES = 512, KEEP_PRIMITIVES = 256; // blades are never baked
 
     // ===== GRID FLOOR (cross-chunk invariant) =====
     // The lowest world Y this chunk's density grid must reach, or +FLT_MAX when untouched.
@@ -269,7 +299,7 @@ private:
     // min() is what makes repeated overlapping brushes idempotent and order-independent.
     void carve_at(int x, int y, int z, float v);
 
-    enum PrimShape : uint32_t { PRIM_SPHERE = 0, PRIM_BOX = 1, PRIM_CONE = 2 };
+    enum PrimShape : uint32_t { PRIM_SPHERE = 0, PRIM_BOX = 1, PRIM_CONE = 2, PRIM_BLADE = 3 };
     struct Primitive {
         uint32_t shape = PRIM_SPHERE;
         Vector3 center;
@@ -284,6 +314,7 @@ private:
         // piece that had been cut free.
         static constexpr float SKIN = 0.002f;
         float cut(const Vector3 &p) const { return sdf(p) - SKIN; }
+        Blade blade() const { return { center, basis.get_column(1), basis.get_column(0), basis.get_column(2), half.x, half.z, time }; }
         bool same_as(const Primitive &o) const;
     };
     void add_primitive(Primitive &p_prim); // caller holds the lock

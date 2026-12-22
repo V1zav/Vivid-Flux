@@ -4,6 +4,7 @@
 #include "vivid_voxel_edits.h"
 #include "../../data/resources/vivid_ground_material.h"
 
+#include <godot_cpp/classes/physics_material.hpp>
 #include <godot_cpp/classes/rigid_body3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace godot {
@@ -29,6 +31,14 @@ struct VividGroundSpec {
     float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.5f, softness = 0.0f, shard_size = 0.0f, span = 14.0f;
     bool merges = false;
     bool loose() const { return repose < VividGroundMaterial::LOOSE_BELOW; }
+};
+
+// BLOW: what an edit does to loose ground besides cutting it. Momentum, not speed: the same blow
+// throws a boulder and hardly stirs a hill.
+struct VividBlow {
+    Vector3 at, momentum;  // kg m/s given to whatever the blow frees
+    float burst = 0.0f;    // the same, away from `at`
+    float reach = 0.0f;    // metres, of the burst
 };
 
 // ISLANDS: what a cut leaves hanging in the air falls (2026-12-22).
@@ -67,9 +77,9 @@ class VividDebris {
 public:
     void init(VividTerrainManager *p_manager) { manager = p_manager; }
     // Look for hanging pieces in these columns (world lattice, inclusive).
-    void request_check(const Vector2i &p_min, const Vector2i &p_max);
+    void request_check(const Vector2i &p_min, const Vector2i &p_max, const VividBlow &p_blow = VividBlow());
     // The same brush on the pieces (shape: VividTerrainManager's BRUSH_*).
-    void strike(int p_shape, const Vector3 &p_centre, const Vector3 &p_extents, const Basis &p_basis, double p_time);
+    void strike(int p_shape, const Vector3 &p_centre, const Vector3 &p_extents, const Basis &p_basis, double p_time, const VividBlow &p_blow);
     void process(double delta);
     void clear();
     int count() const { return (int)pieces.size(); }
@@ -77,10 +87,10 @@ public:
     Ref<ShaderMaterial> get_material() const { return material; }
 
 private:
-    static constexpr int MAX_PIECES = 64;        // alive at once
+    static constexpr int MAX_PIECES = 160;       // alive at once
     static constexpr int MAX_NEW_PIECES = 16;    // from one check; the rest just drops as rubble
     static constexpr int CRUMB_SAMPLES = 4;      // m3; smaller than this is dust: no body at all
-    static constexpr int SMALL_SAMPLES = 40;     // m3; smaller pieces are cleaned up once at rest
+    static constexpr int SMALL_SAMPLES = 40;     // m3; smaller pieces are cleaned up once at rest and out of sight
     static constexpr float SMALL_LIFETIME = 45.0f;
     static constexpr uint64_t SPAWN_BUDGET_USEC = 2000; // bodies made per frame, at least one
     // SETTLE: a piece this slow for this long becomes static. Jolt keeps a whole heap awake while
@@ -93,6 +103,9 @@ private:
     static constexpr int COARSE_CELLS = 8;       // per chunk side
     static constexpr int MAX_MARKS = 64;         // newest cuts a piece remembers, for the shader
     static constexpr int MAX_HANGING = 150000;   // columns of one overhang; more is not judged
+    // SLICK: a face a blade left is polished until the piece has slid off it.
+    static constexpr float SLICK_FRICTION = 0.45f, SLICK_SECONDS = 8.0f;
+    static constexpr float MAX_THROW = 9.0f, MAX_SPIN = 1.5f; // m/s and rad/s a blow can give
     static constexpr float DENT_SPEED = 4.0f;    // m/s lost at once that leaves a print
 
     // Density of one piece on the 1 m lattice of the place it broke off from. Square in X/Z.
@@ -106,6 +119,7 @@ private:
         Vector3 centre, extents;
         Basis basis;
         double time = 0.0;
+        VividBlow blow; // in the world
     };
 
     struct Built { // one piece, from the worker
@@ -120,15 +134,16 @@ private:
         std::shared_ptr<const Solid> solid;
         std::shared_ptr<const VividVoxelEdits> marks; // the cuts that shaped it, for the shader
         float unit_mass = 1000.0f;            // kg per sample
-        float drop = 0.0f;                    // metres of air under it at the moment of the cut
-        Vector3 topple;                       // a thin pillar is not left standing: spin it falls with
+        Vector3 spin;                         // what broke by its own weight turns about where it broke
+        std::vector<VividBlow> blows;         // what set it free
+        bool clean = false;                   // a blade parted it: its faces are slick (SLICK)
         std::vector<VividVoxelEdits::Layer> rubble; // no body: its ground, dropped straight down
         Vector3 centre;
         int samples = 0;
         float mass = 1.0f;
         VividGroundSpec spec;
     };
-    struct Region { Vector2i lo, hi; };
+    struct Region { Vector2i lo, hi; VividBlow blow; };
     struct Task;
     static void _search(void *p_userdata);
     static void _build_piece(const Task &p_task, Built &r_piece);
@@ -136,10 +151,10 @@ private:
     static void _keep_part(Solid &r_solid, const std::vector<uint8_t> &p_mine);
     struct StrikeTask;
     struct StampTask;
-    struct Struck { uint64_t body_id = 0; Vector3 centre; bool changed = false; std::vector<Built> parts; std::vector<Hit> hits; };
+    struct Struck { uint64_t body_id = 0; Vector3 centre; bool changed = false; std::vector<Built> parts; std::vector<Hit> hits; std::shared_ptr<const VividVoxelEdits> marks; };
     struct Stamped { uint64_t body_id = 0; bool merge = false; std::vector<VividVoxelEdits::Layer> layers; };
     static void _strike(void *p_userdata);
-    static void _crack(const Solid &p_solid, const StrikeTask &p_task, const std::vector<Hit> &p_hits, bool p_changed, std::vector<int32_t> &r_label);
+    static void _crack(const Solid &p_solid, const StrikeTask &p_task, const std::vector<Hit> &p_hits, bool p_changed, std::vector<int32_t> &r_label, std::unordered_map<int32_t, Vector3> &r_seeds);
     static void _stamp(void *p_userdata);
 
     struct Piece {
@@ -157,12 +172,17 @@ private:
         bool cut = false;      // the ground has been told to lose it
         bool released = false;
         bool settled = false;  // static until the ground under it is touched
+        bool buried = false;   // settled inside the ground
         bool striking = false; // a worker is cutting it
         bool stamping = false; // a worker is working out its heap or its print
         bool merging = false;  // the land has it; the body goes once the land shows it
         bool no_merge = false;
-        Vector3 topple;
-        float drop = 0.0f, sink = 0.0f; // air left to close under it, speed of doing so
+        Vector3 spin;
+        std::vector<VividBlow> blows; // to be felt when it is let go
+        Ref<PhysicsMaterial> surface;
+        bool slick = false;
+        Vector3 slick_from;    // where it was let go
+        float slick_time = 0.0f;
         float speed = 0.0f, dent_pause = 0.0f, wake_pause = 0.0f;
         Vector3 centre;        // in the frame of the solid
         VividGroundSpec spec;
@@ -194,6 +214,11 @@ private:
     void _apply_struck();
     void _apply_stamped();
     void _settle(Piece &p_piece, RigidBody3D *p_body, bool p_on);
+    // What the blows do to a body here: velocity and spin. False if it is not worth waking it.
+    static bool _thrown(const std::vector<VividBlow> &p_blows, const Vector3 &p_at, float p_mass, float p_radius, Vector3 &r_velocity, Vector3 &r_spin);
+    bool _seen(const Piece &p_piece) const; // could the player see it go?
+    bool _in_ground(const RigidBody3D *p_body) const;
+    void _let_go(Piece &p_piece, RigidBody3D *p_body);
     void _wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &p_columns) const;
     void _finish_apply();
     void _stir(const Vector2i &p_min, const Vector2i &p_max, float p_above = -1e9f);

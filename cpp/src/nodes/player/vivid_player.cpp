@@ -40,7 +40,8 @@ static const float DEBUG_SPHERE_RADIUS = 4.0f;
 // Cut planes must be at least ~1.6 m thick: the world is sampled every metre, and a thinner slab
 // slips between the samples in places, which is what made the old blade cut ragged.
 static const Vector3 DEBUG_BLADE_HALF_EXTENTS = Vector3(0.9f, 7.0f, 8.0f);
-static const Vector3 DEBUG_FELL_HALF_EXTENTS = Vector3(75.0f, 1.1f, 75.0f);
+static const Vector2 DEBUG_FELL_HALF = Vector2(75.0f, 75.0f);
+static const float DEBUG_FELL_MOMENTUM = 3.0e8f; // kg m/s: 2 m/s to a hilltop of 150 000 t
 static const float DEBUG_FELL_SLANT_DEG = 24.0f;
 static const float DEBUG_FELL_REACH = 300.0f;
 static const float DEBUG_DEFORM_REACH = 80.0f;
@@ -611,24 +612,21 @@ void VividPlayer::_debug_deform(DebugCut p_cut) {
     if (p_cut != CUT_SPHERE) {
         const Basis view = camera ? camera->get_global_transform().basis : get_global_transform().basis;
         Vector3 forward = -view.get_column(2);
-        Basis plane = view; // CUT_BLADE: a slit along the line of sight
-        Vector3 half = DEBUG_BLADE_HALF_EXTENTS;
-        float lead = 2.0f; // how far the near edge sits in front of the point aimed at
-        if (p_cut != CUT_BLADE) {
+        if (p_cut == CUT_BLADE) { // a slit along the line of sight
+            terrain_manager->deform_box(point + forward * (DEBUG_BLADE_HALF_EXTENTS.z - 2.0f), DEBUG_BLADE_HALF_EXTENTS, view);
+        } else {
             // A wide sheet through the hill, level or tilted to one side like a sword stroke, so
-            // that what is above it drops or slides off.
+            // that what is above it slides off.
             const Vector3 up = get_up_direction();
             forward = forward - up * forward.dot(up);
             forward = forward.length_squared() > 1e-4f ? forward.normalized() : -get_global_transform().basis.get_column(2);
             Vector3 right = forward.cross(up).normalized();
             if (p_cut == CUT_SLANT) right = right.rotated(forward, Math::deg_to_rad(DEBUG_FELL_SLANT_DEG));
-            plane = Basis(right, right.cross(forward), -forward);
-            half = DEBUG_FELL_HALF_EXTENTS;
-            // A hill bulges towards the player on both sides of that point: start before it, or
-            // the flanks stay attached.
-            lead = 25.0f;
+            // A hill bulges towards the player on both sides of the point aimed at: start before
+            // it, or the flanks stay attached.
+            terrain_manager->deform_blade(point + forward * (DEBUG_FELL_HALF.y - 25.0f), DEBUG_FELL_HALF,
+                                          Basis(right, right.cross(forward), -forward), forward * DEBUG_FELL_MOMENTUM);
         }
-        terrain_manager->deform_box(point + forward * (half.z - lead), half, plane);
         VIVID_LOG("[DEFORM] cut ", (int)p_cut, " at ", point);
     } else {
         terrain_manager->deform_sphere(point, DEBUG_SPHERE_RADIUS);

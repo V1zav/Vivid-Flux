@@ -33,6 +33,7 @@ var _next_shot := 0.0
 var _last := 0
 var _quiet := 0.0
 var _limit := 12.0
+var _dist := 23.0 # of the cameras
 var _high := 7.0 # of camera A over the scene
 var _running := false
 var _strike_end := 0.0
@@ -76,6 +77,7 @@ func _run() -> void:
 	if _args.has("at"):
 		var at: PackedStringArray = String(_args["at"]).split(",")
 		_hill = Vector3(float(at[0]), 0, float(at[1]))
+	elif _args.get("scene", "") == "peak": _hill = Vector3(1176, 0, -1068) # steep on all sides
 	else: _find_hill()
 	_materials()
 	_hill.y = _ground(_hill.x, _hill.z)
@@ -153,12 +155,12 @@ func _add_cameras() -> void:
 		c.make_current()
 		_cams.append(c)
 
-func _aim(dist := 23.0) -> void:
+func _aim() -> void:
 	var side := _toward.cross(Vector3.UP)
 	# A: across the scene from above. B: near and low, from the other hand of the slope.
 	var dirs := [_toward * 0.92 + side * 0.4, _toward * 0.75 - side * 0.66]
 	for i in 2:
-		var at: Vector3 = _focus + dirs[i].normalized() * dist * (1.0 if i == 0 else 0.72)
+		var at: Vector3 = _focus + dirs[i].normalized() * _dist * (1.0 if i == 0 else 0.72)
 		at.y = maxf(_focus.y + (_high if i == 0 else 2.0), _ground(at.x, at.z) + 2.0)
 		_cams[i].global_position = at
 		_cams[i].look_at(_focus)
@@ -174,6 +176,9 @@ func _ball(at: float, where: Vector3, r: float) -> void:
 
 func _box(at: float, where: Vector3, half: Vector3, basis := Basis()) -> void:
 	_do(at, func(): _m.call("deform_box", where, half, basis), "box")
+
+func _blade(at: float, where: Vector3, half: Vector2, basis: Basis, momentum := Vector3.ZERO) -> void:
+	_do(at, func(): _m.call("deform_blade", where, half, basis, momentum), "blade")
 
 func _on(d: float, across := 0.0, up := 0.0) -> Vector3: # a point of the surface, d metres down the side
 	var p := _hill + _toward * d + _toward.cross(Vector3.UP) * across
@@ -203,13 +208,16 @@ func _plan(what: String) -> void:
 			_ball(4.0, _hill + Vector3(0, 0.5, 0), 2.5)
 			_ball(4.6, _hill + side * 3.0 + Vector3(0, -0.5, 0), 2.5)
 			_limit = 14.0
-		"top": # the wide slanted cut (M)
-			_focus = _hill - Vector3(0, 3, 0)
-			_box(0.3, _hill - Vector3(0, 6, 0), Vector3(75, 1.1, 75), Basis(side, deg_to_rad(-24.0)))
-			_limit = 15.0
+		"peak": # the top of a mountain, along a slanted cut that comes out on every side
+			_toward = Vector3.RIGHT
+			_focus = _hill - Vector3(0, 14, 0) + _toward * 20.0
+			_dist = 110.0
+			_high = 30.0
+			_blade(0.3, _hill - Vector3(0, 15, 0), Vector2(75, 75), Basis(Vector3(0, 0, 1), deg_to_rad(-24.0)), _toward * 3e8)
+			_limit = 20.0
 		"topflat": # the wide level cut (N)
 			_focus = _hill - Vector3(0, 3, 0)
-			_box(0.3, _hill - Vector3(0, 6, 0), Vector3(75, 1.1, 75))
+			_blade(0.3, _hill - Vector3(0, 6, 0), Vector2(75, 75), Basis(), side * 3e8)
 		"rapid": # what a player with a beam does: rows of three, twice a second
 			for i in 8:
 				var d := 13.0 - 1.4 * i
@@ -219,9 +227,9 @@ func _plan(what: String) -> void:
 			var c := _on(10.0)
 			_focus = c + Vector3(0, 1.5, 0)
 			var low := c.y - 1.0
-			for s in [-1.0, 1.0]: _box(0.3, c + side * s * 6.0 - _toward * 3.0, Vector3(1.0, 12, 8), face)
-			_box(0.3, c - _toward * 8.0, Vector3(7, 14, 1.0), face)
-			_box(0.3, Vector3(c.x, low, c.z) - _toward * 3.0, Vector3(8, 1.1, 9), Basis(side, deg_to_rad(-14.0)) * face)
+			for s in [-1.0, 1.0]: _blade(0.3, c + side * s * 6.0 - _toward * 3.0, Vector2(12, 8), Basis(Vector3.UP, side, _toward))
+			_blade(0.3, c - _toward * 8.0, Vector2(7, 14), Basis(side, _toward, Vector3.UP))
+			_blade(0.3, Vector3(c.x, low, c.z) - _toward * 3.0, Vector2(8, 9), Basis(side, deg_to_rad(-20.0)) * face)
 			_do(5.0, func(): _hit_biggest(3.0), "hit the piece")
 			_do(7.0, func(): _hit_biggest(3.0), "hit the piece")
 			_do(9.0, func(): _hit_biggest(3.0), "hit the piece")
@@ -232,7 +240,7 @@ func _plan(what: String) -> void:
 			for i in 10: _ball(0.3 + i * 0.35, _on(4.0) - Vector3(0, 1.7 * i, 0), 4.0)
 		"hitbig": # a hilltop is cut off, then the beam works on what fell: rows of three
 			_focus = _hill - Vector3(0, 3, 0)
-			_box(0.3, _hill - Vector3(0, 6, 0), Vector3(75, 1.1, 75), Basis(side, deg_to_rad(-12.0)))
+			_blade(0.3, _hill - Vector3(0, 6, 0), Vector2(75, 75), Basis())
 			for i in 6:
 				for k in 3: _ball(4.0 + i * 0.7, _on(6.0 - 2.5 * i, (float(k) - 1.0) * 2.8, -1.0), 3.0)
 			_limit = 16.0
