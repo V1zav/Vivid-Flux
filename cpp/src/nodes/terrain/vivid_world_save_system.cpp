@@ -151,6 +151,8 @@ String VividWorldSaveSystem::compute_biome_hash(const Ref<VividBiomeData> &biome
     
     // PROFESSIONAL NOTE: Скалярные параметры (порядок фиксирован!)
     String hash_str;
+    // GEN-VERSION: a changed height function must not load heights cached by the old one.
+    hash_str += String("gen=") + String::num_int64(vivid_landform::GENERATOR_VERSION) + "|";
     hash_str += String("seed=") + String::num_int64(biome->get_seed()) + "|";
     hash_str += String("hm=") + _fmt_float(biome->get_height_multiplier()) + "|";
     hash_str += String("pr=") + _fmt_float(biome->get_plains_ratio()) + "|";
@@ -170,7 +172,6 @@ String VividWorldSaveSystem::compute_biome_hash(const Ref<VividBiomeData> &biome
     hash_str += String("ts=") + _fmt_float(biome->get_terrace_strength()) + "|";
     hash_str += String("th=") + _fmt_float(biome->get_terrace_height()) + "|";
     hash_str += String("pa=") + _fmt_float(biome->get_plateau_amount()) + "|";
-    hash_str += String("pt=") + _fmt_float(biome->get_plateau_threshold()) + "|";
     hash_str += String("ph=") + _fmt_float(biome->get_plateau_height()) + "|";
     hash_str += String("cd=") + _fmt_float(biome->get_canyon_depth()) + "|";
     hash_str += String("cw=") + _fmt_float(biome->get_canyon_width()) + "|";
@@ -178,6 +179,12 @@ String VividWorldSaveSystem::compute_biome_hash(const Ref<VividBiomeData> &biome
     hash_str += String("bd=") + _fmt_float(biome->get_basin_depth()) + "|";
     hash_str += String("blr=") + _fmt_float(biome->get_badlands_ratio()) + "|";
     hash_str += String("bls=") + _fmt_float(biome->get_badlands_strength()) + "|";
+    hash_str += String("bar=") + _fmt_float(biome->get_basalt_ratio()) + "|";
+    hash_str += String("bah=") + _fmt_float(biome->get_basalt_height()) + "|";
+    hash_str += String("glr=") + _fmt_float(biome->get_glacier_ratio()) + "|";
+    hash_str += String("gld=") + _fmt_float(biome->get_glacier_depth()) + "|";
+    hash_str += String("far=") + _fmt_float(biome->get_facets_ratio()) + "|";
+    hash_str += String("fah=") + _fmt_float(biome->get_facets_height()) + "|";
 
     // PROFESSIONAL NOTE: Параметры шумов (порядок фиксирован!)
     hash_str = hash_str + _noise_to_hash_string("base", biome->get_base_noise());

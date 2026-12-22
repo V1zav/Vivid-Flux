@@ -5,25 +5,10 @@
 #include <algorithm>
 #include <cmath>
 
-// Ratio between the biome-mask sample rate and the landform sample rate: the mask reads
-// base_noise at BIOME_SCALE x the landform coordinates, so its features are 1/BIOME_SCALE
-// times larger. One `frequency` therefore drives BOTH bands, and 0.05 tied them 20:1 —
-// a landform period small enough to look natural (~170 units) pushed the biome mask past
-// 3000 units, larger than the whole pregenerated world, so every chunk landed in one biome.
-// 5:1 keeps landform and biome regions in usable ranges from a single frequency.
-const float BIOME_SCALE = 0.2f;
-
 // Depth (world units below the surface) over which the cave carve fades in from zero.
 // Single owner for get_density(), get_density_from_heightmap() and fill_density_column() —
 // they must agree or the voxel surface drifts off the heightmap mesh.
 static constexpr float CAVE_SURFACE_FADE = 3.0f;
-
-// Share of detail_weight that survives in lowlands. Detail amplitude scales from this floor up
-// to the full weight on rock, so the cel ramp stays clean where the player runs while peaks keep
-// their grain.
-static constexpr float DETAIL_LOWLAND_FLOOR = 0.2f;
-// Fraction of a plateau step spent climbing its edge. Small = mesa-like; 0 = a vertical wall.
-static constexpr float PLATEAU_RISER = 0.22f;
 
 // World units of margin required before the cave-noise skip may fire. Must exceed the largest
 // |Δbase| across one grid edge anywhere in the world — the Y step (1) plus the steepest
@@ -32,14 +17,6 @@ static constexpr float PLATEAU_RISER = 0.22f;
 // terrain-dependent is what made neighbouring chunks disagree.
 static constexpr float CARVE_SKIP_SLACK = 6.0f;
 
-// Hermite smoothstep clamped to [0,1]. Used wherever a landform boundary must be C1 — a bare
-// clamp() there leaves a crease and a branch leaves a cliff.
-static inline float _smoothstep01(float edge0, float edge1, float x) {
-    if (edge1 <= edge0) return x >= edge1 ? 1.0f : 0.0f;
-    float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-
 using namespace godot;
 
 VividBiomeData::VividBiomeData() {
@@ -47,28 +24,10 @@ VividBiomeData::VividBiomeData() {
     attribute_noise->set_frequency(0.01f);
     attribute_noise->set_noise_type(FastNoiseLite::TYPE_VALUE);
     
-    // mountain_mask gates vertical_boost — the x25 cubic that turns a hill into a peak — so it
-    // decides WHERE dramatic massifs appear. TYPE_VALUE is grid-aligned and C0, which put
-    // square edges on that gate; smooth simplex keeps the boundary organic.
-    // Frequency: sampled at raw world coords below (see the double-scaling note there), so
-    // 0.0015 gives ~660-unit massif regions — about ten chunks at chunk_size 64.
-    mountain_mask.instantiate();
-    mountain_mask->set_frequency(0.0015f);
-    mountain_mask->set_noise_type(FastNoiseLite::TYPE_SIMPLEX_SMOOTH);
-
     // overhang_noise is deliberately NOT instantiated here. It is an exported resource
     // property, and Godot warns ("Instantiated FastNoiseLite used as default value") when such
     // a property defaults to a live resource — the instance would be shared by every
     // VividBiomeData. Same reasoning as cave_noise above: the scene assigns it.
-
-    // FANTASY SHAPING NOISES (2026-08-12). Instantiated with sensible frequencies; effects stay
-    // OFF until their strength params are raised in the Inspector.
-    plateau_noise.instantiate();
-    plateau_noise->set_frequency(0.004f);              // large plateaus/mesas
-    plateau_noise->set_noise_type(FastNoiseLite::TYPE_VALUE);
-    canyon_noise.instantiate();
-    canyon_noise->set_frequency(0.003f);               // canyon spacing
-    canyon_noise->set_noise_type(FastNoiseLite::TYPE_PERLIN);
 
     // PROFESSIONAL NOTE: Cave noise is nullable — user must assign via Inspector or set_cave_noise()
     // No default instantiation to avoid Godot WARNING about instantiated default values
@@ -79,235 +38,31 @@ VividBiomeData::VividBiomeData() {
 VividBiomeData::~VividBiomeData() {}
 
 // FIX #6: emit_changed() в сеттерах для уведомления Inspector и системы сохранения
-void VividBiomeData::set_plains_ratio(float ratio) { plains_ratio = ratio; _update_thresholds(); emit_changed(); }
-void VividBiomeData::set_hills_ratio(float ratio) { hills_ratio = ratio; _update_thresholds(); emit_changed(); }
-void VividBiomeData::set_mountains_ratio(float ratio) { mountains_ratio = ratio; _update_thresholds(); emit_changed(); }
 void VividBiomeData::set_water_level(float level) { water_level = level; emit_changed(); }
 void VividBiomeData::set_refraction_mode(RefractionMode mode) { refraction_mode = mode; apply_refraction_mode(); emit_changed(); }
 
 float VividBiomeData::calculate_height(float x, float z) const {
     if (base_noise.is_null()) return 0.0f;
-    
-    // Функция принимает мировые координаты и возвращает корректный float
-    // Никаких дополнительных преобразований координат не требуется
-    float world_x = x;
-    float world_z = z;
-    
-    // 1. Определение биома (маска) - Early Exit для равнин
-    float biome_noise_val = base_noise->get_noise_2d(world_x * BIOME_SCALE, world_z * BIOME_SCALE);
-    float mask = (biome_noise_val + 1.0f) * 0.5f;
-    
-    // 2. Базовая форма (Domain Warp) - кэшируем значения
-    float base_noise_val_05 = base_noise->get_noise_2d(world_x * 0.5f, world_z * 0.5f);
-    float base_noise_val_zx = base_noise->get_noise_2d(world_z * 0.5f, world_x * 0.5f);
-    float warp_x = base_noise_val_05 * 0.1f;
-    float warp_z = base_noise_val_zx * 0.1f;
-    
-    float d = base_noise->get_noise_2d(world_x + warp_x, world_z + warp_z);
-    float base_shape = (d + 1.0f) * 0.5f;
-    
-    // 3. Высоты для разных биомов
-    float hills_h = base_shape * 15.0f;
-    
-    // --- ГОРНЫЙ БЛОК ---
-    // Базовая "зубчатость"
-    float sine_val = std::sin(d * 1.5f);
-    float smooth_sine_mountains = hills_h + ((sine_val * 0.5f) + 0.5f) * height_multiplier;
-    float ridged_noise = 1.0f - std::abs(d);
-    float mountains_base = smooth_sine_mountains + (ridged_noise * 0.3f * height_multiplier);
 
-    // Расчет маски площади гор (Mountain Factor)
-    // DOUBLE-SCALING FIX (2026-09-08): the call multiplied world coords by 0.005 AND the
-    // resource applied its own frequency 0.005, giving an effective 0.000025 — a period of
-    // 40 000 units against a world 1 536 units across. mountain_factor was therefore very
-    // nearly constant everywhere, so every region got the same vertical_boost and the map had
-    // no massif geography at all. Sample raw; the resource's frequency is the only scale.
-    float mountain_mask_val = mountain_mask->get_noise_2d(world_x, world_z); 
-    float mountain_factor = std::clamp((mountain_mask_val + 1.0f) * 0.5f, 0.0f, 1.0f);
-
-    // ЭКСПОНЕНЦИАЛЬНЫЙ РОСТ (Бонус для больших массивов) - Замена std::pow
-    float vertical_boost = 0.0f;
-    if (mountain_factor > 0.5f) {
-        float area_strength = (mountain_factor - 0.5f) * 2.0f; 
-        // Заменяем std::pow на умножение для performance
-        float base_shape_doubled = base_shape * 2.0f;
-        float base_shape_squared = base_shape_doubled * base_shape_doubled;
-        float base_shape_cubed = base_shape_squared * base_shape_doubled;
-        // Приближение степени 2.8: base_shape^2.8 ≈ base_shape^2 * base_shape^0.8
-        // Используем base_shape^3 как более простую альтернативу
-        vertical_boost = base_shape_cubed * area_strength * 25.0f; 
-    }
-
-    float mountains_h = mountains_base + (d * d * d * height_multiplier) + vertical_boost;
-
-    // Плато (только в горах)
-    float plateau_warp_x = base_noise->get_noise_2d(world_x * 0.3f, world_z * 0.3f) * 0.05f;
-    float plateau_warp_z = base_noise->get_noise_2d(world_z * 0.3f, world_x * 0.3f) * 0.05f;
-    float warped_d = base_noise->get_noise_2d(world_x + plateau_warp_x, world_z + plateau_warp_z);
-
-    float plateau_t = std::clamp((warped_d - 0.7f) / 0.3f, 0.0f, 1.0f);
-    float smooth_plateau = plateau_t * plateau_t * (3.0f - 2.0f * plateau_t);
-    mountains_h += smooth_plateau * 12.0f * mountain_factor;
-    // -------------------
-
-    // 4. Biome blend: plains -> hills -> mountains.
-    //
-    // KNIFE-WALL FIX (2026-09-08): the lerp ran to transition_end = hills_edge + 0.05, but the
-    // branch switched to pure mountains_h at mask == hills_edge. The blend therefore only ever
-    // reached smooth_t ~= 0.94 before the branch flipped it to 1.0, leaving a hard step of
-    // (1 - smooth_t) * (mountains_h - plains_h) — about 3 world units at the current ratios, and
-    // growing as mountains_ratio rises. That step follows the mask iso-contour: a smooth curve
-    // at an arbitrary angle to the chunk grid. It is the "endless straight cliff".
-    // One smoothstep that saturates exactly AT hills_edge is continuous by construction, and
-    // above hills_edge it is already 1.0, so the mountain side is unchanged.
-    const float rock = _smoothstep01(plains_edge - 0.05f, hills_edge, mask);
-    const float plains_h = base_shape * 2.0f;
-    float final_y = plains_h * (1.0f - rock) + mountains_h * rock;
-
-    // 5. Detail and erosion.
-    // Detail amplitude follows terrain character — the full weight on rock, DETAIL_LOWLAND_FLOOR
-    // of it in lowlands — so the cel ramp stays clean where the player runs while peaks keep
-    // their grain. Erosion is one large swell applied everywhere; it is what gives mountains a
-    // massive base rather than a cone.
-    // Both used to be added TWICE on the plains branch (into plains_h, then again below), which
-    // made lowlands rougher than peaks — the exact opposite of the intent.
-    if (detail_noise.is_valid()) {
-        const float detail_amp = detail_weight * (DETAIL_LOWLAND_FLOOR + (1.0f - DETAIL_LOWLAND_FLOOR) * rock);
-        final_y += detail_noise->get_noise_2d(world_x * 0.15f, world_z * 0.15f) * detail_amp;
-    }
-    if (erosion_noise.is_valid()) final_y += erosion_noise->get_noise_2d(world_x * 0.005f, world_z * 0.005f) * erosion_weight;
-
-    // Base terrain floor (unchanged): base plains/hills/mountains never go below 0.
-    final_y = std::max(0.0f, final_y);
-
-    // 6. FANTASY SHAPING — REGION-BASED (2026-08-13 v2).
-    //    Terraces / plateaus / canyons live in large, connected, variable-size REGIONS (domain-warped
-    //    low-freq masks in _region_weights), not per-point speckle. `*_ratio` = share of the world
-    //    each region type covers; intensity params = magnitude inside a region. Features may overlap;
-    //    apply plateau → terrace → canyon so canyons carve last. Pure function of (x,z,seed).
-    {
-        RegionWeights rw = _region_weights(world_x, world_z);
-
-        // BASIN: open lowland bowl. Pulls the surface toward a floor derived from the same macro
-        // field the canyon floor uses, so adjacent basins settle at consistent heights instead of
-        // each finding its own level. Applied first, so terraces and badlands can still shape it.
-        // The world had no flat, runnable ground at all — every square metre was a slope.
-        if (rw.basin > 0.001f && basin_depth > 0.01f) {
-            float macro = ((base_noise->get_noise_2d(world_x * 0.008f, world_z * 0.008f)) + 1.0f) * 0.5f * 18.0f;
-            final_y += ((macro - basin_depth) - final_y) * rw.basin;
-        }
-
-        // PLATEAU: flatten toward a lifted table (steep mesa edges from the region border).
-        //
-        // KNIFE-WALL FIX (2026-09-08): std::round() is a step function OF final_y, so the table
-        // jumped a whole plateau_height the moment the surface crossed a half-step. Multiplied by
-        // w that is a vertical wall of plateau_height * plateau_amount — over 11 world units at
-        // the current settings — running along a height iso-contour. Same defect class as the
-        // biome-branch cliff, different cause. Replaced with floor + a smoothstep riser: the mesa
-        // edge stays steep (PLATEAU_RISER of a step) but is finite and C1.
-        if (rw.plateau > 0.001f && plateau_amount > 0.001f && plateau_height > 0.01f) {
-            float w = rw.plateau * plateau_amount;
-            float th = final_y / plateau_height;
-            float step_base = std::floor(th);
-            float riser_t = _smoothstep01(1.0f - PLATEAU_RISER, 1.0f, th - step_base);
-            float table = (step_base + riser_t + 1.0f) * plateau_height;
-            final_y += (table - final_y) * w;
-        }
-        // TERRACE: stepped profile (flat tread + steep riser).
-        if (rw.terrace > 0.001f && terrace_strength > 0.001f && terrace_height > 0.01f) {
-            float w = rw.terrace * terrace_strength;
-            float th = final_y / terrace_height;
-            float base = std::floor(th);
-            float frac = th - base;
-            const float riser = 0.35f;
-            float riser_t = std::clamp((frac - (1.0f - riser)) / riser, 0.0f, 1.0f);
-            float stepped = (base + riser_t) * terrace_height;
-            final_y += (stepped - final_y) * w;
-        }
-        // CANYON: connected ridge corridors WITHIN canyon-land regions; varied width/depth, flat
-        // floor along a run, digs below the surrounding surface.
-        // BADLANDS: eroded ridge field. 1 - |n| puts a crest along every zero line of the noise;
-        // squaring sharpens the crest and flattens the troughs, which reads as wind-cut rock
-        // rather than dunes. Additive, so it rides on whatever landform is underneath.
-        if (rw.badlands > 0.001f && badlands_strength > 0.01f && canyon_noise.is_valid()) {
-            float n = canyon_noise->get_noise_2d(world_x * 4.0f, world_z * 4.0f);
-            float ridge = 1.0f - std::abs(n);
-            final_y += (ridge * ridge - 0.4f) * badlands_strength * rw.badlands;
-        }
-
-        if (rw.canyon > 0.001f && canyon_depth > 0.01f && canyon_noise.is_valid()) {
-            float wvar = (canyon_noise->get_noise_2d(world_x * 0.05f + 811.0f, world_z * 0.05f + 811.0f) + 1.0f) * 0.5f;
-            float dvar = (canyon_noise->get_noise_2d(world_z * 0.05f - 517.0f, world_x * 0.05f - 517.0f) + 1.0f) * 0.5f;
-            float eff_width = std::clamp(canyon_width * (0.6f + 0.9f * wvar), 0.02f, 0.6f);
-            float eff_depth = canyon_depth * (0.4f + 1.4f * dvar);
-            // Ridge corridor: 1 at the canyon centre-line, 0 at its walls (connected by construction).
-            float cn = canyon_noise->get_noise_2d(world_x, world_z);
-            float ridge = 1.0f - std::abs(cn);
-            float rt = std::clamp((ridge - (1.0f - eff_width)) / eff_width, 0.0f, 1.0f);
-            float carve = (rt * rt * (3.0f - 2.0f * rt)) * rw.canyon; // gated by canyon-land coverage
-            // Flat floor along the run + below surroundings: low-freq macro height minus depth.
-            float macro = ((base_noise->get_noise_2d(world_x * 0.008f, world_z * 0.008f)) + 1.0f) * 0.5f * 18.0f;
-            float floor_target = macro - eff_depth;
-            final_y += (floor_target - final_y) * carve;
-        }
-    }
-
-    // Allow canyons to dig BELOW zero (base terrain never goes negative on its own). Bounded floor
-    // keeps the voxel grid / collision sane.
-    return std::max(-128.0f, final_y);
+    // Shape lives in vivid_landform (relief x regions). The Inspector noises add what they are
+    // named for: base = rolling ground, erosion = one long swell, detail = grain.
+    float h = vivid_landform::height_at(landform, x, z, base_noise->get_noise_2d(x, z));
+    if (erosion_noise.is_valid()) h += erosion_noise->get_noise_2d(x * 0.005f, z * 0.005f) * erosion_weight;
+    if (detail_noise.is_valid()) h += detail_noise->get_noise_2d(x * 0.15f, z * 0.15f) * detail_weight;
+    return std::max(-128.0f, h); // bounded floor keeps the voxel grid / collision sane
 }
 
-// ===== REGION-BASED SHAPING masks (2026-08-13) =====
-// Large, connected, variable-size regions via a domain-warped low-frequency field sampled at three
-// decorrelated offsets (one per feature). `ratio` sets coverage by thresholding the field (higher
-// ratio → lower threshold → more of the world). Deterministic in (x,z,seed) → edge-sync safe.
-VividBiomeData::RegionWeights VividBiomeData::_region_weights(float world_x, float world_z) const {
-    RegionWeights w;
-    if (plateau_noise.is_null()) return w;
-    // All landforms disabled → the two domain-warp samples below would be pure waste.
-    if (terrace_ratio <= 0.001f && plateau_ratio <= 0.001f && canyon_ratio <= 0.001f &&
-        basin_ratio <= 0.001f && badlands_ratio <= 0.001f) {
-        return w;
+PackedColorArray VividBiomeData::cover_colors(const PackedVector3Array &p_local, float p_origin_x, float p_origin_z) const {
+    PackedColorArray out;
+    const int n = p_local.size();
+    out.resize(n);
+    const Vector3 *v = p_local.ptr();
+    Color *c = out.ptrw();
+    for (int i = 0; i < n; i++) {
+        const vivid_landform::Cover k = vivid_landform::cover_at(landform, p_origin_x + v[i].x, p_origin_z + v[i].z);
+        c[i] = Color(k.basalt, k.ice, k.crystal, k.dust);
     }
-
-    auto sstep = [](float a, float b, float x) -> float {
-        if (b <= a) return x >= b ? 1.0f : 0.0f;
-        float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
-        return t * t * (3.0f - 2.0f * t);
-    };
-
-    // Domain warp → organic, variable-size region borders (breaks uniform blobs).
-    const float warp_amt = 130.0f;
-    float warpx = plateau_noise->get_noise_2d(world_x * 0.5f + 400.0f, world_z * 0.5f + 400.0f);
-    float warpz = plateau_noise->get_noise_2d(world_z * 0.5f - 400.0f, world_x * 0.5f - 400.0f);
-    float rx = world_x + warpx * warp_amt;
-    float rz = world_z + warpz * warp_amt;
-
-    // Low-freq region field (plateau_noise freq 0.004 * 0.25 → ~1000-unit / ~30-chunk regions),
-    // sampled at 3 large offsets so the feature masks are independent.
-    auto field = [&](float ox, float oz) -> float {
-        return (plateau_noise->get_noise_2d((rx + ox) * 0.25f, (rz + oz) * 0.25f) + 1.0f) * 0.5f; // [0,1]
-    };
-    // Coverage from ratio: active where field > (1 - ratio); soft band → connected regions.
-    // The field sample is taken LAZILY, inside the ratio check. Each one is a GDExtension
-    // boundary ptrcall and _region_weights runs once per calculate_height(), i.e. once per
-    // heightmap sample — 4225 times per chunk at chunk_size 64. Evaluating all five and then
-    // discarding the disabled ones cost the same as using them; now a landform switched off in
-    // the Inspector costs literally nothing.
-    auto cover = [&](float ox, float oz, float ratio) -> float {
-        float r = std::clamp(ratio, 0.0f, 1.0f);
-        if (r <= 0.001f) return 0.0f;
-        const float thr = 1.0f - r;
-        const float band = 0.10f;
-        return sstep(thr - band, thr + band, field(ox, oz));
-    };
-
-    w.terrace  = cover(0.0f, 0.0f, terrace_ratio);
-    w.plateau  = cover(1731.0f, 1731.0f, plateau_ratio);
-    w.canyon   = cover(-2417.0f, -2417.0f, canyon_ratio);
-    w.basin    = cover(5303.0f, -1289.0f, basin_ratio);
-    w.badlands = cover(-4111.0f, 3677.0f, badlands_ratio);
-    return w;
+    return out;
 }
 
 // ===== DEBUG: terrain classification at a world XZ (for the player HUD) =====
@@ -315,38 +70,18 @@ Dictionary VividBiomeData::get_terrain_info(float x, float z) const {
     Dictionary info;
     info["height"] = calculate_height(x, z);
 
-    int biome = 0;
-    String biome_name = "Plains";
-    if (base_noise.is_valid()) {
-        float bn = base_noise->get_noise_2d(x * BIOME_SCALE, z * BIOME_SCALE);
-        float mask = (bn + 1.0f) * 0.5f;
-        if (mask >= hills_edge) { biome = 2; biome_name = "Mountains"; }
-        else if (mask >= plains_edge) { biome = 1; biome_name = "Hills"; }
-        else { biome = 0; biome_name = "Plains"; }
-    }
+    static const char *const BIOMES[] = { "Plains", "Hills", "Mountains" };
+    const int biome = vivid_landform::relief_at(landform, x, z).biome;
     info["biome"] = biome;
-    info["biome_name"] = biome_name;
+    info["biome_name"] = String(BIOMES[biome]);
 
-    // Region label from the SAME masks calculate_height uses (never drift). Report the strongest
-    // region with meaningful coverage; canyon means "in a canyon-land region" (carve is on ridges).
-    // Report the strongest region with meaningful coverage. Ordered by how strongly each one
-    // reshapes the surface, so the label names what the player is actually standing on when
-    // regions overlap. Canyon means "in canyon country" — the carve itself follows ridge lines.
-    RegionWeights rw = _region_weights(x, z);
-    const float thr = 0.5f;
-    struct { const char *name; float w; } ranked[] = {
-        { "Canyon",   rw.canyon },
-        { "Badlands", rw.badlands },
-        { "Plateau",  rw.plateau },
-        { "Basin",    rw.basin },
-        { "Terrace",  rw.terrace },
-    };
-    String region = "Base";
-    float best = thr;
-    for (const auto &r : ranked) {
-        if (r.w > best) { best = r.w; region = String(r.name); }
+    // Strongest region, from the same weights calculate_height blends with.
+    const vivid_landform::Regions g = vivid_landform::regions_at(landform, x, z);
+    int kind = 0;
+    for (int k = 1; k < vivid_landform::KIND_COUNT; k++) {
+        if (g.w[k] > g.w[kind]) kind = k;
     }
-    info["region"] = region;
+    info["region"] = String(vivid_landform::kind_name(kind));
     return info;
 }
 
@@ -386,15 +121,14 @@ void VividBiomeData::set_seed(int p_seed) {
 }
 
 void VividBiomeData::_update_thresholds() {
-    float total = plains_ratio + hills_ratio + mountains_ratio;
-    if (total <= 0.0f) {
-        plains_edge = 0.33f;
-        hills_edge = 0.66f;
-    } else {
-        // Ensure cumulative sum to prevent overlapping zones
-        plains_edge = plains_ratio / total;
-        hills_edge = (plains_ratio + hills_ratio) / total; // Cumulative sum
-    }
+    landform.seed = seed;
+    vivid_landform::prepare_relief(landform);
+    emit_changed();
+}
+
+void VividBiomeData::_set_share(int p_kind, float p_share) {
+    landform.share[p_kind] = std::clamp(p_share, 0.0f, 1.0f);
+    vivid_landform::prepare_regions(landform);
     emit_changed();
 }
 
@@ -449,20 +183,11 @@ void VividBiomeData::set_master_seed(int p_master_seed) {
     if (overhang_noise.is_valid()) {
         overhang_noise->set_seed(p_master_seed + 3);
     }
-    if (mountain_mask.is_valid()) {
-        mountain_mask->set_seed(p_master_seed + 4);
-    }
     if (attribute_noise.is_valid()) {
         attribute_noise->set_seed(p_master_seed + 5);
     }
     if (cave_noise.is_valid()) {
         cave_noise->set_seed(p_master_seed + 6);
-    }
-    if (plateau_noise.is_valid()) {
-        plateau_noise->set_seed(p_master_seed + 7);
-    }
-    if (canyon_noise.is_valid()) {
-        canyon_noise->set_seed(p_master_seed + 8);
     }
     _on_noise_changed();
 }
@@ -821,10 +546,6 @@ void VividBiomeData::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_plateau_amount", "v"), &VividBiomeData::set_plateau_amount);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "plateau_amount", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_plateau_amount", "get_plateau_amount");
 
-    ClassDB::bind_method(D_METHOD("get_plateau_threshold"), &VividBiomeData::get_plateau_threshold);
-    ClassDB::bind_method(D_METHOD("set_plateau_threshold", "v"), &VividBiomeData::set_plateau_threshold);
-    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "plateau_threshold", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_plateau_threshold", "get_plateau_threshold");
-
     ClassDB::bind_method(D_METHOD("get_plateau_height"), &VividBiomeData::get_plateau_height);
     ClassDB::bind_method(D_METHOD("set_plateau_height", "v"), &VividBiomeData::set_plateau_height);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "plateau_height", PROPERTY_HINT_RANGE, "0.5,64.0,0.5"), "set_plateau_height", "get_plateau_height");
@@ -845,6 +566,30 @@ void VividBiomeData::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_basin_depth", "v"), &VividBiomeData::set_basin_depth);
     ClassDB::bind_method(D_METHOD("get_basin_depth"), &VividBiomeData::get_basin_depth);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "basin_depth", PROPERTY_HINT_RANGE, "0.0,60.0,0.5"), "set_basin_depth", "get_basin_depth");
+
+    ADD_SUBGROUP("Basalt", "basalt_");
+    ClassDB::bind_method(D_METHOD("set_basalt_ratio", "v"), &VividBiomeData::set_basalt_ratio);
+    ClassDB::bind_method(D_METHOD("get_basalt_ratio"), &VividBiomeData::get_basalt_ratio);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "basalt_ratio", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_basalt_ratio", "get_basalt_ratio");
+    ClassDB::bind_method(D_METHOD("set_basalt_height", "v"), &VividBiomeData::set_basalt_height);
+    ClassDB::bind_method(D_METHOD("get_basalt_height"), &VividBiomeData::get_basalt_height);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "basalt_height", PROPERTY_HINT_RANGE, "0.0,40.0,0.5"), "set_basalt_height", "get_basalt_height");
+
+    ADD_SUBGROUP("Glacier", "glacier_");
+    ClassDB::bind_method(D_METHOD("set_glacier_ratio", "v"), &VividBiomeData::set_glacier_ratio);
+    ClassDB::bind_method(D_METHOD("get_glacier_ratio"), &VividBiomeData::get_glacier_ratio);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "glacier_ratio", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_glacier_ratio", "get_glacier_ratio");
+    ClassDB::bind_method(D_METHOD("set_glacier_depth", "v"), &VividBiomeData::set_glacier_depth);
+    ClassDB::bind_method(D_METHOD("get_glacier_depth"), &VividBiomeData::get_glacier_depth);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "glacier_depth", PROPERTY_HINT_RANGE, "0.0,30.0,0.5"), "set_glacier_depth", "get_glacier_depth");
+
+    ADD_SUBGROUP("Facets", "facets_");
+    ClassDB::bind_method(D_METHOD("set_facets_ratio", "v"), &VividBiomeData::set_facets_ratio);
+    ClassDB::bind_method(D_METHOD("get_facets_ratio"), &VividBiomeData::get_facets_ratio);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "facets_ratio", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_facets_ratio", "get_facets_ratio");
+    ClassDB::bind_method(D_METHOD("set_facets_height", "v"), &VividBiomeData::set_facets_height);
+    ClassDB::bind_method(D_METHOD("get_facets_height"), &VividBiomeData::get_facets_height);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "facets_height", PROPERTY_HINT_RANGE, "0.0,40.0,0.5"), "set_facets_height", "get_facets_height");
 
     ADD_SUBGROUP("Badlands", "badlands_");
     ClassDB::bind_method(D_METHOD("set_badlands_ratio", "v"), &VividBiomeData::set_badlands_ratio);

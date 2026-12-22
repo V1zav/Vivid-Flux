@@ -2,6 +2,7 @@
 
 [ext_resource type="Material" uid="uid://bxrbytb3e2m43" path="res://resources/shaders/terrain_material.tres" id="2_noarx"]
 [ext_resource type="Script" uid="uid://b5l674m0drbih" path="res://vfx/magic_beam_vfx.gd" id="3_a0tk4"]
+[ext_resource type="Environment" path="res://resources/environment/arca_environment.tres" id="4_arcaenv"]
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_a202f"]
 seed = 3716
@@ -36,30 +37,33 @@ fractal_octaves = 2
 
 [sub_resource type="VividBiomeData" id="VividBiomeData_noarx"]
 base_noise = SubResource("FastNoiseLite_a202f")
-height_multiplier = 34.0
+height_multiplier = 52.0
 detail_noise = SubResource("FastNoiseLite_detail")
-detail_weight = 1.2
+detail_weight = 0.5
 erosion_noise = SubResource("FastNoiseLite_erosion")
-erosion_weight = 8.0
+erosion_weight = 3.0
 overhang_noise = SubResource("FastNoiseLite_overhang")
 overhang_intensity = 0.09
 seed = 3716
-plains_ratio = 5.0
-hills_ratio = 2.0
-mountains_ratio = 3.0
-terrace_ratio = 0.14
-plateau_ratio = 0.11
-canyon_ratio = 0.13
-terrace_strength = 0.45
-terrace_height = 7.0
-plateau_amount = 0.8
+plains_ratio = 66.0
+hills_ratio = 24.0
+mountains_ratio = 10.0
+terrace_ratio = 0.07
+plateau_ratio = 0.08
+canyon_ratio = 0.09
+terrace_strength = 0.75
+terrace_height = 5.0
+plateau_amount = 0.9
 plateau_height = 14.0
-canyon_depth = 14.0
-canyon_width = 0.24
-basin_ratio = 0.16
-basin_depth = 16.0
-badlands_ratio = 0.16
-badlands_strength = 16.0
+canyon_depth = 17.0
+canyon_width = 0.17
+basin_ratio = 0.07
+basin_depth = 9.0
+basalt_ratio = 0.09
+glacier_ratio = 0.07
+facets_ratio = 0.06
+badlands_ratio = 0.08
+badlands_strength = 15.0
 cave_noise = SubResource("FastNoiseLite_noarx")
 voxel_max_depth = 8
 use_sparse_voxel_mode = true
@@ -86,9 +90,12 @@ voxel_mesh_algorithm = 1
 verbose_logging = true
 surface_nets_sharpness = 0.75
 
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = ExtResource("4_arcaenv")
+
 [node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=2122762368]
 transform = Transform3D(0.97317886, 0.12630257, 0.19227725, 0, -0.8358073, 0.5490229, 0.23004973, -0.53429747, -0.81339, 0, 42.865097, 0)
-light_color = Color(0.9843137, 0.9647059, 0.49803922, 1)
+light_color = Color(1, 0.94, 0.83, 1)
 light_indirect_energy = 2.0
 shadow_enabled = true
 

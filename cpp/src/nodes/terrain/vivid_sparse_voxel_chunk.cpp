@@ -393,7 +393,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     float sharpness,
     PackedVector3Array &out_vertices,
     PackedVector3Array &out_normals,
-    PackedVector2Array &out_uvs,
+    PackedColorArray &out_colors,
     PackedInt32Array &out_indices,
     bool &out_has_mesh,
     uint32_t &out_edit_revision
@@ -404,7 +404,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     out_edit_revision = edits.revision();
     out_vertices.clear();
     out_normals.clear();
-    out_uvs.clear();
+    out_colors.clear();
     out_indices.clear();
 
     if (!biome_data.is_valid() || height_data_cache.size() != full_res * full_res) {
@@ -550,7 +550,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
 
         out_vertices = sn.vertices;
         out_normals = sn.normals;
-        out_uvs = sn.uvs;
+        out_colors = biome_data->cover_colors(out_vertices, world_offset.x, world_offset.z);
         out_indices = sn.indices;
         out_has_mesh = true;
         return;
@@ -613,7 +613,6 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     if (target_lod > MAX_VOXEL_LOD) {
         // ===== FAST PATH: Low LOD — correct normals, skip welding for speed =====
         out_vertices = mesh_data.vertices;
-        out_uvs = mesh_data.uvs;
         out_indices = mesh_data.indices;
         out_normals.resize(mc_vcount);
         std::memcpy(out_normals.ptrw(), smooth_normals.data(), sizeof(Vector3) * mc_vcount);
@@ -622,6 +621,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
         // ===== FULL PATH: LOD 0 — smooth normals + welding =====
         std::vector<Vector3> w_verts, w_norms;
         std::vector<Vector2> w_uvs;
+        PackedVector2Array welded_uvs; // weld key only, never rendered
         std::vector<int32_t> w_indices;
         weld_vertices(
             mc_verts, smooth_normals.data(), mc_uvs, mc_vcount,
@@ -629,9 +629,10 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
             w_verts, w_norms, w_uvs, w_indices
         );
         publish_mesh(w_verts, w_norms, w_uvs, w_indices,
-                     out_vertices, out_normals, out_uvs, out_indices);
+                     out_vertices, out_normals, welded_uvs, out_indices);
         out_has_mesh = true;
     }
+    out_colors = biome_data->cover_colors(out_vertices, world_offset.x, world_offset.z);
 }
 
 // ========================================================================
@@ -643,7 +644,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
 
 void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertices,
                                                  const PackedVector3Array &normals,
-                                                 const PackedVector2Array &uvs,
+                                                 const PackedColorArray &colors,
                                                  const PackedInt32Array &indices,
                                                  uint32_t p_edit_revision) {
     if (vertices.size() == 0 || !mesh_instance) {
@@ -664,7 +665,7 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
     arrays.resize(Mesh::ARRAY_MAX);
     arrays[Mesh::ARRAY_VERTEX] = vertices;
     arrays[Mesh::ARRAY_NORMAL] = normals;
-    arrays[Mesh::ARRAY_TEX_UV] = uvs;
+    arrays[Mesh::ARRAY_COLOR] = colors;
     arrays[Mesh::ARRAY_INDEX] = indices;
     
     Ref<ArrayMesh> mesh;

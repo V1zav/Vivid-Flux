@@ -11,6 +11,7 @@
 
 #include "../core/vivid_log.h"
 #include "../nodes/magic/vivid_beam_optics.h"
+#include "../data/resources/vivid_landform.h"
 #include "../data/elements/vivid_spell_filter.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
@@ -358,12 +359,21 @@ void test_surface_nets_skirts() {
     char buf[128];
     // Border edges of an n x n quad grid: 4n.
     std::snprintf(buf, sizeof(buf), "quads %d, verts %d->%d, tris %d->%d", quads, v0, (int)m.vertices.size(), i0 / 3, (int)m.indices.size() / 3);
-    check(quads > 0 && quads % 4 == 0 && (int)m.indices.size() == i0 + quads * 6, "sn.skirt_border_edges", buf);
+    check(quads > 0 && quads % 4 == 0 && (int)m.indices.size() > i0 + quads * 6, "sn.skirt_border_edges", buf);
     bool low_ok = true;
     for (int i = v0; i < (int)m.vertices.size(); i++) {
-        if (std::abs(m.vertices[i].y - (5.3f - depth)) > 0.05f) low_ok = false;
+        const float y = m.vertices[i].y; // the lip row stays at the surface, the skirt row hangs
+        if (std::abs(y - (5.3f - depth)) > 0.06f && std::abs(y - 5.3f) > 0.06f) low_ok = false;
     }
     check(low_ok && mesh_indices_valid(m), "sn.skirt_vertices_lowered");
+    // LOD-LIP: seen from above the mesh must reach the +X/+Z border, or the neighbour leaves a gap.
+    float reach_x = 0.0f, reach_z = 0.0f;
+    for (int i = v0; i < m.vertices.size(); i++) {
+        if (m.vertices[i].y < 5.3f - 0.5f) continue; // lowered row
+        reach_x = std::max(reach_x, (float)m.vertices[i].x);
+        reach_z = std::max(reach_z, (float)m.vertices[i].z);
+    }
+    check(reach_x >= (float)chunk && reach_z >= (float)chunk, "sn.lip_reaches_border");
 }
 
 void test_surface_nets_bricks_match_full() {
@@ -468,6 +478,49 @@ void test_filter_scheme() {
           "scheme.parts_combine");
 }
 
+void test_landform_shares() {
+    // REGION-SHARE: a configured share is the share of the world, for any seed.
+    using namespace vivid_landform;
+    for (int seed : { 3716, 77 }) {
+        Params p;
+        p.seed = seed;
+        for (int k = 1; k < KIND_COUNT; k++) p.share[k] = 0.04f + 0.01f * (float)k;
+        prepare_relief(p);
+        prepare_regions(p);
+        constexpr int N = 200;
+        double region[KIND_COUNT] = {}, relief[3] = {};
+        bool sums = true;
+        for (int j = 0; j < N; j++) {
+            for (int i = 0; i < N; i++) {
+                const float x = ((float)i - N * 0.5f) * 97.0f, z = ((float)j - N * 0.5f) * 97.0f;
+                const Regions g = regions_at(p, x, z);
+                float sum = 0.0f;
+                for (int k = 0; k < KIND_COUNT; k++) { region[k] += g.w[k]; sum += g.w[k]; }
+                sums = sums && std::abs(sum - 1.0f) < 1e-3f;
+                relief[relief_at(p, x, z).biome] += 1.0;
+            }
+        }
+        double worst = 0.0;
+        for (int k = 1; k < KIND_COUNT; k++) worst = std::max(worst, std::abs(region[k] / (N * N) - p.share[k]));
+        const double want[3] = { 0.66, 0.24, 0.10 };
+        double worst_relief = 0.0;
+        for (int k = 0; k < 3; k++) worst_relief = std::max(worst_relief, std::abs(relief[k] / (N * N) - want[k]));
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "seed %d region err %.4f relief err %.4f", seed, worst, worst_relief);
+        check(worst < 0.015 && worst_relief < 0.03, "landform.shares_match_config", buf);
+        check(sums, "landform.weights_sum_to_one");
+        // The gate area is calm ground: scene POIs and the spawn stand there at fixed heights.
+        float lo = 1e9f, hi = -1e9f;
+        for (int a = -50; a <= 50; a += 5) {
+            for (float h : { height_at(p, (float)a, 0.0f, 0.0f), height_at(p, 0.0f, (float)a, 0.0f) }) {
+                lo = std::min(lo, h);
+                hi = std::max(hi, h);
+            }
+        }
+        check(lo > 1.0f && hi < 4.0f, "landform.arrival_is_flat");
+    }
+}
+
 } // namespace
 
 int VividSelfTest::run() {
@@ -484,6 +537,7 @@ int VividSelfTest::run() {
     test_beam_optics();
     test_filter_scheme();
     test_marching_cubes_plane();
+    test_landform_shares();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);
     return g_failures;

@@ -212,7 +212,6 @@ void VividTerrainChunk::build_mesh_from_cache(bool p_requeue_voxelize) {
 
     PackedVector3Array vertices;
     PackedVector3Array normals;
-    PackedVector2Array uvs;
     PackedInt32Array indices;
 
     for (int z_idx = 0; z_idx <= num_steps; z_idx++) {
@@ -229,7 +228,6 @@ void VividTerrainChunk::build_mesh_from_cache(bool p_requeue_voxelize) {
             float h = src[h_idx];
 
             vertices.append(Vector3(x_local, h, z_local));
-            uvs.append(Vector2(x_local / chunk_size, z_local / chunk_size));
 
             int hx_next = (x_idx + 1) * stride;
             int hz_next = (z_idx + 1) * stride;
@@ -262,7 +260,10 @@ void VividTerrainChunk::build_mesh_from_cache(bool p_requeue_voxelize) {
     arrays.resize(Mesh::ARRAY_MAX);
     arrays[Mesh::ARRAY_VERTEX] = vertices;
     arrays[Mesh::ARRAY_NORMAL] = normals;
-    arrays[Mesh::ARRAY_TEX_UV] = uvs;
+    if (terrain_manager && terrain_manager->get_biome_data().is_valid()) {
+        arrays[Mesh::ARRAY_COLOR] = terrain_manager->get_biome_data()->cover_colors(
+            vertices, (float)chunk_coords.x * (float)chunk_size, (float)chunk_coords.y * (float)chunk_size);
+    }
     arrays[Mesh::ARRAY_INDEX] = indices;
 
     Ref<ArrayMesh> mesh;

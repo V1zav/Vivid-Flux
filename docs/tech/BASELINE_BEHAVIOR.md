@@ -53,7 +53,7 @@
 
 ### 0.2. Height pipeline: cache, edge sync, clamp-to-0
 
-1. **`VividBiomeData::calculate_height()`** — вычисляет высоту из 8+ шумов.
+1. **`VividBiomeData::calculate_height()`** — вычисляет высоту: форма из `vivid_landform::height_at` (рельеф × регионы) + три шума инспектора (base, erosion, detail).
    - Ключевая деталь: **`return std::max(0.0f, final_y)`** — clamp к нулю.
    - Плоские прибрежные регионы: `min_height == max_height == 0` на больших площадях.
 2. **`precompute_heightmap_for_chunk()`** — заполняет `heightmap_cache` (2D array [33×33]).

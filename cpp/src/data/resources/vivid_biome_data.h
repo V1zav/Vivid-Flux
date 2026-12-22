@@ -1,11 +1,16 @@
 #ifndef VIVID_BIOME_DATA_H
 #define VIVID_BIOME_DATA_H
 
+#include "vivid_landform.h"
+
+#include <algorithm>
 #include <godot_cpp/classes/resource.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
+#include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
 
@@ -34,7 +39,9 @@ class VividBiomeData : public Resource {
 
 private:
     int seed = 0;
-    float height_multiplier = 20.0f;
+    // Relief + region shares and sizes, with the thresholds derived from them. The setters
+    // below re-derive; workers only read.
+    vivid_landform::Params landform;
     float overhang_intensity = 0.0f;
     
     Ref<FastNoiseLite> base_noise;
@@ -45,47 +52,12 @@ private:
     float erosion_weight = 0.2f;
     
     Ref<FastNoiseLite> overhang_noise;
-    Ref<FastNoiseLite> mountain_mask; // Low-frequency mask for mountain ranges
     
     // PROFESSIONAL NOTE: 3D cave noise for voxel density field
     Ref<FastNoiseLite> cave_noise;
 
-    // FANTASY SHAPING NOISES (2026-08-12): masks for plateaus and canyons.
-    Ref<FastNoiseLite> plateau_noise;   // low-freq mask → where plateaus/mesas form
-    Ref<FastNoiseLite> canyon_noise;    // ridged mask → carves canyons along its zero lines
-
-    float plains_ratio = 60.0f;
-    float hills_ratio = 30.0f;
-    float mountains_ratio = 10.0f;
-
-    float plains_edge = 0.0f;
-    float hills_edge = 0.0f;
-
     float water_level = 0.0f;
 
-    // FANTASY SHAPING PARAMS (2026-08-12). All default OFF (strength/amount/depth = 0) so existing
-    // worlds are UNCHANGED until tuned in the Inspector. Applied inside calculate_height() as pure
-    // functions of (world_x, world_z, seed) → edge-sync / streaming determinism stay valid.
-    // Coverage RATIOS (2026-08-13): share of the world each feature occupies — same spirit as
-    // plains/hills/mountains ratios. A low-freq selector partitions the world into terrace /
-    // plateau / canyon / (plain remainder) regions. All default 0 → no features → base terrain.
-    float terrace_ratio = 0.0f;       // 0..1 : share of the world that gets terraces
-    float plateau_ratio = 0.0f;       // 0..1 : share that gets plateaus/mesas
-    float canyon_ratio = 0.0f;        // 0..1 : share that gets canyons
-
-    // Intensity params (magnitude of each feature within its region).
-    float terrace_strength = 0.0f;    // 0..1 : blend toward stepped height (terraces)
-    float terrace_height = 6.0f;      // world units per terrace step
-    float plateau_amount = 0.0f;      // 0..1 : flatten strength inside plateau regions
-    float plateau_threshold = 0.65f;  // LEGACY (unused by the ratio model; kept for scene compat)
-    float plateau_height = 10.0f;     // table step + lift for plateaus
-    float canyon_depth = 0.0f;        // world units carved at canyon centre-line (mean; varies)
-    float canyon_width = 0.12f;       // 0.02..0.5 : mean width of the carved band (varies)
-    float basin_ratio = 0.0f;         // 0..1 : share of the world that becomes open lowland
-    float basin_depth = 0.0f;         // world units the basin floor sits below its surroundings
-    float badlands_ratio = 0.0f;      // 0..1 : share that becomes eroded ridge field
-    float badlands_strength = 0.0f;   // world units of ridge relief inside badlands
-    
     Ref<FastNoiseLite> attribute_noise;
     RefractionMode refraction_mode = REFRACTION_ORIGIN;
 
@@ -105,25 +77,12 @@ public:
     virtual Vector3 calculate_vertex_offset(float x, float y, float z) const;
 
     // Debug: classify terrain at a world XZ. Returns { biome:int, biome_name:String,
-    // region:String (Terrace/Plateau/Canyon/Base), height:float }. Used by the player HUD.
+    // region:String (vivid_landform::kind_name), height:float }. Used by the player HUD.
     Dictionary get_terrain_info(float x, float z) const;
 
-    // REGION-BASED SHAPING (2026-08-13): coverage weights [0,1] for terrace / plateau / canyon
-    // regions at a world XZ. Regions are large, connected, variable-size (domain-warped low-freq
-    // masks); ratio sets each type's share of the world. Deterministic → edge-sync safe. Shared by
-    // calculate_height() and get_terrain_info() so they never drift.
-    // LANDFORM REGIONS. Each entry is coverage in [0,1] at a world XZ, produced by the same
-    // domain-warped low-frequency field so region borders stay organic. Returned as a struct
-    // rather than out-params: adding a landform used to mean widening the signature at every
-    // call site, which is why the set had been frozen at three since 2026-08-13.
-    struct RegionWeights {
-        float terrace = 0.0f;
-        float plateau = 0.0f;
-        float canyon = 0.0f;
-        float basin = 0.0f;      // open lowland bowls - calm, runnable, good arena ground
-        float badlands = 0.0f;   // eroded ridge fields - sharp, hostile, high relief
-    };
-    RegionWeights _region_weights(float world_x, float world_z) const;
+    // Ground-cover weights per vertex for terrain.gdshader (vivid_landform::Cover as RGBA).
+    // Worker-safe: math only.
+    PackedColorArray cover_colors(const PackedVector3Array &p_local, float p_origin_x, float p_origin_z) const;
 
     void set_base_noise(const Ref<FastNoiseLite> p_noise) { base_noise = p_noise; }
     Ref<FastNoiseLite> get_base_noise() const { return base_noise; }
@@ -139,8 +98,8 @@ public:
     void set_overhang_intensity(float p_val) { overhang_intensity = p_val; emit_changed(); }
     float get_overhang_intensity() const { return overhang_intensity; }
 
-    void set_height_multiplier(float p_val) { height_multiplier = p_val; emit_changed(); }
-    float get_height_multiplier() const { return height_multiplier; }
+    void set_height_multiplier(float p_val) { landform.massif_height = p_val; emit_changed(); }
+    float get_height_multiplier() const { return landform.massif_height; }
 
     void set_detail_noise(const Ref<FastNoiseLite> p_noise) { detail_noise = p_noise; emit_changed(); }
     Ref<FastNoiseLite> get_detail_noise() const { return detail_noise; }
@@ -159,54 +118,60 @@ public:
     // PROFESSIONAL NOTE: Master seed устанавливает сиды всех шумов детерминировано
     void set_master_seed(int p_master_seed);
     
-    void set_plains_ratio(float ratio);
-    float get_plains_ratio() const { return plains_ratio; }
-    
-    void set_hills_ratio(float ratio);
-    float get_hills_ratio() const { return hills_ratio; }
-    
-    void set_mountains_ratio(float ratio);
-    float get_mountains_ratio() const { return mountains_ratio; }
-    
+    // Relief shares (any scale): real shares of the world, see vivid_landform::prepare_relief().
+    void set_plains_ratio(float v) { landform.plains = v; _update_thresholds(); }
+    float get_plains_ratio() const { return landform.plains; }
+    void set_hills_ratio(float v) { landform.hills = v; _update_thresholds(); }
+    float get_hills_ratio() const { return landform.hills; }
+    void set_mountains_ratio(float v) { landform.mountains = v; _update_thresholds(); }
+    float get_mountains_ratio() const { return landform.mountains; }
+
     void set_water_level(float level);
     float get_water_level() const { return water_level; }
 
-    // Fantasy shaping (terraces / plateaus / canyons). Simple pass-through setters that
-    // emit_changed() so the Inspector + save-invalidation react.
-    void set_terrace_ratio(float v) { terrace_ratio = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); emit_changed(); }
-    float get_terrace_ratio() const { return terrace_ratio; }
-    void set_plateau_ratio(float v) { plateau_ratio = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); emit_changed(); }
-    float get_plateau_ratio() const { return plateau_ratio; }
-    void set_canyon_ratio(float v) { canyon_ratio = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); emit_changed(); }
-    float get_canyon_ratio() const { return canyon_ratio; }
-    void set_terrace_strength(float v) { terrace_strength = v; emit_changed(); }
-    float get_terrace_strength() const { return terrace_strength; }
-    void set_terrace_height(float v) { terrace_height = v < 0.5f ? 0.5f : v; emit_changed(); }
-    float get_terrace_height() const { return terrace_height; }
-    void set_plateau_amount(float v) { plateau_amount = v; emit_changed(); }
-    float get_plateau_amount() const { return plateau_amount; }
-    void set_plateau_threshold(float v) { plateau_threshold = v; emit_changed(); }
-    float get_plateau_threshold() const { return plateau_threshold; }
-    void set_plateau_height(float v) { plateau_height = v < 0.5f ? 0.5f : v; emit_changed(); }
-    float get_plateau_height() const { return plateau_height; }
-    void set_canyon_depth(float v) { canyon_depth = v; emit_changed(); }
-    float get_canyon_depth() const { return canyon_depth; }
-    void set_canyon_width(float v) { canyon_width = v < 0.02f ? 0.02f : (v > 0.5f ? 0.5f : v); emit_changed(); }
-    float get_canyon_width() const { return canyon_width; }
-    void set_basin_ratio(float v) { basin_ratio = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); emit_changed(); }
-    float get_basin_ratio() const { return basin_ratio; }
-    void set_basin_depth(float v) { basin_depth = v; emit_changed(); }
-    float get_basin_depth() const { return basin_depth; }
-    void set_badlands_ratio(float v) { badlands_ratio = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); emit_changed(); }
-    float get_badlands_ratio() const { return badlands_ratio; }
-    void set_badlands_strength(float v) { badlands_strength = v; emit_changed(); }
-    float get_badlands_strength() const { return badlands_strength; }
+    // Region shares (0..1 of the world, the meadow takes the rest) and sizes.
+    void set_terrace_ratio(float v) { _set_share(vivid_landform::TERRACE, v); }
+    float get_terrace_ratio() const { return landform.share[vivid_landform::TERRACE]; }
+    void set_plateau_ratio(float v) { _set_share(vivid_landform::PLATEAU, v); }
+    float get_plateau_ratio() const { return landform.share[vivid_landform::PLATEAU]; }
+    void set_canyon_ratio(float v) { _set_share(vivid_landform::CANYON, v); }
+    float get_canyon_ratio() const { return landform.share[vivid_landform::CANYON]; }
+    void set_basin_ratio(float v) { _set_share(vivid_landform::BASIN, v); }
+    float get_basin_ratio() const { return landform.share[vivid_landform::BASIN]; }
+    void set_badlands_ratio(float v) { _set_share(vivid_landform::BADLANDS, v); }
+    float get_badlands_ratio() const { return landform.share[vivid_landform::BADLANDS]; }
+    void set_basalt_ratio(float v) { _set_share(vivid_landform::BASALT, v); }
+    float get_basalt_ratio() const { return landform.share[vivid_landform::BASALT]; }
+    void set_glacier_ratio(float v) { _set_share(vivid_landform::GLACIER, v); }
+    float get_glacier_ratio() const { return landform.share[vivid_landform::GLACIER]; }
+    void set_facets_ratio(float v) { _set_share(vivid_landform::FACETS, v); }
+    float get_facets_ratio() const { return landform.share[vivid_landform::FACETS]; }
+    void set_terrace_strength(float v) { landform.terrace_strength = v; emit_changed(); }
+    float get_terrace_strength() const { return landform.terrace_strength; }
+    void set_terrace_height(float v) { landform.terrace_height = std::max(0.5f, v); emit_changed(); }
+    float get_terrace_height() const { return landform.terrace_height; }
+    void set_plateau_amount(float v) { landform.plateau_amount = v; emit_changed(); }
+    float get_plateau_amount() const { return landform.plateau_amount; }
+    void set_plateau_height(float v) { landform.plateau_height = std::max(0.5f, v); emit_changed(); }
+    float get_plateau_height() const { return landform.plateau_height; }
+    void set_canyon_depth(float v) { landform.canyon_depth = v; emit_changed(); }
+    float get_canyon_depth() const { return landform.canyon_depth; }
+    void set_canyon_width(float v) { landform.canyon_width = std::clamp(v, 0.02f, 0.5f); emit_changed(); }
+    float get_canyon_width() const { return landform.canyon_width; }
+    void set_basin_depth(float v) { landform.basin_depth = v; emit_changed(); }
+    float get_basin_depth() const { return landform.basin_depth; }
+    void set_badlands_strength(float v) { landform.badlands_strength = v; emit_changed(); }
+    float get_badlands_strength() const { return landform.badlands_strength; }
+    void set_basalt_height(float v) { landform.basalt_height = v; emit_changed(); }
+    float get_basalt_height() const { return landform.basalt_height; }
+    void set_glacier_depth(float v) { landform.glacier_depth = v; emit_changed(); }
+    float get_glacier_depth() const { return landform.glacier_depth; }
+    void set_facets_height(float v) { landform.facets_height = v; emit_changed(); }
+    float get_facets_height() const { return landform.facets_height; }
 
-    float get_plains_edge() const { return plains_edge; }
-    float get_hills_edge() const { return hills_edge; }
-    
     void _on_noise_changed();
     void _update_thresholds();
+    void _set_share(int p_kind, float p_share);
     
     float calculate_steepness(float x, float z) const;
     

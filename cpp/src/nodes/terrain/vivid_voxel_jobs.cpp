@@ -376,7 +376,7 @@ void VividVoxelJobs::_voxelize_chunk_task(void *p_userdata) {
         task_data->sharpness,
         result.vertices,
         result.normals,
-        result.uvs,
+        result.colors,
         result.indices,
         result.has_mesh,
         result.edit_revision
@@ -438,7 +438,7 @@ void VividVoxelJobs::process_voxelization_results() {
             voxel_chunk->finalize_voxel_mesh(
                 result.vertices,
                 result.normals,
-                result.uvs,
+                result.colors,
                 result.indices,
                 result.edit_revision
             );
@@ -454,7 +454,7 @@ void VividVoxelJobs::process_voxelization_results() {
             voxel_chunk->finalize_voxel_mesh(
                 PackedVector3Array(),
                 PackedVector3Array(),
-                PackedVector2Array(),
+                PackedColorArray(),
                 PackedInt32Array(),
                 result.edit_revision
             );
@@ -615,7 +615,7 @@ void VividVoxelJobs::_lod_upgrade_task(void *p_userdata) {
     // generate_voxel_mesh_data is strictly CPU-only (no Godot API).
     PackedVector3Array vertices;
     PackedVector3Array normals;
-    PackedVector2Array uvs;
+    PackedColorArray colors;
     PackedInt32Array indices;
     bool has_mesh = false;
     uint32_t edit_revision = 0;
@@ -623,7 +623,7 @@ void VividVoxelJobs::_lod_upgrade_task(void *p_userdata) {
     voxel_chunk->generate_voxel_mesh_data(
         task_data->target_lod, task_data->render_mode,
         task_data->mesh_algorithm, task_data->sharpness,
-        vertices, normals, uvs, indices,
+        vertices, normals, colors, indices,
         has_mesh, edit_revision
     );
 
@@ -635,7 +635,7 @@ void VividVoxelJobs::_lod_upgrade_task(void *p_userdata) {
     result.render_mode = task_data->render_mode;
     result.vertices = vertices;
     result.normals = normals;
-    result.uvs = uvs;
+    result.colors = colors;
     result.indices = indices;
     result.has_mesh = has_mesh;
     result.edit_revision = edit_revision;
@@ -687,11 +687,11 @@ void VividVoxelJobs::process_lod_upgrade_results() {
         // (handled centrally by finalize_voxel_mesh). We do NOT build a duplicate heightmap
         // mesh on the sparse layer here — that produced two overlapping surfaces (z-fighting).
         if (result.has_mesh) {
-            voxel_chunk->finalize_voxel_mesh(result.vertices, result.normals, result.uvs, result.indices,
+            voxel_chunk->finalize_voxel_mesh(result.vertices, result.normals, result.colors, result.indices,
                                              result.edit_revision);
         } else {
             voxel_chunk->finalize_voxel_mesh(
-                PackedVector3Array(), PackedVector3Array(), PackedVector2Array(), PackedInt32Array(),
+                PackedVector3Array(), PackedVector3Array(), PackedColorArray(), PackedInt32Array(),
                 result.edit_revision);
         }
 

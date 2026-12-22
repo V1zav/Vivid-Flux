@@ -4,6 +4,10 @@
 [ext_resource type="Texture2D" uid="uid://b18c4iaq6guvd" path="res://resources/textures/grass-1.jpg" id="2_0pq76"]
 [ext_resource type="Texture2D" uid="uid://bxjyoyrt4lmx7" path="res://resources/textures/stone.jpg" id="3_mkth4"]
 [ext_resource type="Texture2D" uid="uid://b7iaks0cwxyt3" path="res://resources/textures/snow.jpg" id="4_mkth4"]
+[ext_resource type="Texture2D" path="res://resources/textures/basalt.png" id="5_basalt"]
+[ext_resource type="Texture2D" path="res://resources/textures/ice.png" id="6_ice"]
+[ext_resource type="Texture2D" path="res://resources/textures/crystal.png" id="7_crystal"]
+[ext_resource type="Texture2D" path="res://resources/textures/dust.png" id="8_dust"]
 
 [resource]
 render_priority = 2
@@ -11,5 +15,8 @@ shader = ExtResource("1_uvwbd")
 shader_parameter/grass_texture = ExtResource("2_0pq76")
 shader_parameter/rock_texture = ExtResource("3_mkth4")
 shader_parameter/snow_texture = ExtResource("4_mkth4")
+shader_parameter/basalt_texture = ExtResource("5_basalt")
+shader_parameter/ice_texture = ExtResource("6_ice")
+shader_parameter/crystal_texture = ExtResource("7_crystal")
+shader_parameter/dust_texture = ExtResource("8_dust")
 shader_parameter/uv_scale = 0.20000000880148
-shader_parameter/vivid_chunk_offset = Vector2(0, 0)

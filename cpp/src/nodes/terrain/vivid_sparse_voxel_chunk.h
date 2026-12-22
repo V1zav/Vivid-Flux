@@ -276,7 +276,7 @@ public:
     // p_edit_revision: the stamp generate_voxel_mesh_data returned for this mesh.
     void finalize_voxel_mesh(const PackedVector3Array &vertices,
                             const PackedVector3Array &normals,
-                            const PackedVector2Array &uvs,
+                            const PackedColorArray &colors,
                             const PackedInt32Array &indices,
                             uint32_t p_edit_revision);
     
@@ -292,7 +292,7 @@ public:
     //   render_mode — VoxelRenderMode (computed in main thread, passed in)
     //   mesh_algorithm — VoxelMeshAlgorithm (snapshotted in main thread, passed in)
     //   sharpness — Surface Nets feature snap, 0..1. Ignored by the Marching-Cubes path.
-    //   out_vertices, out_normals, out_uvs, out_indices — output mesh data
+    //   out_vertices, out_normals, out_colors, out_indices — output mesh data
     //   out_has_mesh — true if mesh was generated, false if empty
     //   out_edit_revision — edits.revision() read BEFORE any edit was sampled (EDIT-REV)
     void generate_voxel_mesh_data(
@@ -302,7 +302,7 @@ public:
         float sharpness,
         PackedVector3Array &out_vertices,
         PackedVector3Array &out_normals,
-        PackedVector2Array &out_uvs,
+        PackedColorArray &out_colors,
         PackedInt32Array &out_indices,
         bool &out_has_mesh,
         uint32_t &out_edit_revision

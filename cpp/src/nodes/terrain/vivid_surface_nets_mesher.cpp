@@ -435,21 +435,46 @@ int VividSurfaceNetsMesher::add_border_skirts(MeshData &p_mesh, int p_chunk_size
     const Vector2 *u = p_mesh.uvs.ptr();
     const bool has_n = (int)p_mesh.normals.size() == vcount;
     const bool has_u = (int)p_mesh.uvs.size() == vcount;
-    auto low = [&](int32_t a) {
-        auto it = lowered.find(a);
-        if (it != lowered.end()) return it->second;
+    auto add = [&](std::unordered_map<int32_t, int32_t> &p_made, int32_t a, const Vector3 &p_pos) {
+        auto it = p_made.find(a);
+        if (it != p_made.end()) return it->second;
         const int32_t id = vcount + (int32_t)nv.size();
-        nv.push_back(v[a] - Vector3(0.0f, p_depth, 0.0f));
+        nv.push_back(p_pos);
         nn.push_back(has_n ? n[a] : Vector3(0, 1, 0));
         nu.push_back(has_u ? u[a] : Vector2());
-        lowered.emplace(a, id);
+        p_made.emplace(a, id);
         return id;
+    };
+    // LOD-LIP: a dual mesh stops inside its last cell, up to p_step short of the chunk's +X/+Z
+    // border, and a finer or heightmap neighbour starts right at that border. That is a gap in
+    // plan view — no vertical skirt can cover it. So on those two sides the surface is first
+    // continued along its own slope to just past the border, a hair below the neighbour.
+    std::unordered_map<int32_t, int32_t> extended;
+    const float last_cell = cs - (float)p_step - 1e-3f;
+    auto lip_pos = [&](int32_t a) {
+        Vector3 p = v[a];
+        const float dx = p.x >= last_cell ? std::max(0.0f, (float)(cs + 0.25f - p.x)) : 0.0f;
+        const float dz = p.z >= last_cell ? std::max(0.0f, (float)(cs + 0.25f - p.z)) : 0.0f;
+        if (dx == 0.0f && dz == 0.0f) return p;
+        const Vector3 m = has_n ? n[a] : Vector3(0, 1, 0);
+        const float rise = -(float)(m.x * dx + m.z * dz) / std::max(0.35f, (float)m.y);
+        return p + Vector3(dx, rise - 0.04f, dz);
     };
     std::vector<int32_t> ni;
     ni.reserve(open.size() * 6);
     for (const auto &e : open) {
         // The surface triangle runs a->b; the face across that edge runs b->a.
-        const int32_t a = e.first, b = e.second, al = low(a), bl = low(b);
+        int32_t a = e.first, b = e.second;
+        const Vector3 ap = lip_pos(a), bp = lip_pos(b);
+        const Vector3 drop(0.0f, p_depth, 0.0f);
+        const int32_t al = add(lowered, a, ap - drop), bl = add(lowered, b, bp - drop);
+        if (ap != v[a] || bp != v[b]) {
+            const int32_t ax = add(extended, a, ap), bx = add(extended, b, bp);
+            ni.push_back(b); ni.push_back(a); ni.push_back(ax);
+            ni.push_back(b); ni.push_back(ax); ni.push_back(bx);
+            a = ax;
+            b = bx;
+        }
         ni.push_back(b); ni.push_back(a); ni.push_back(al);
         ni.push_back(b); ni.push_back(al); ni.push_back(bl);
     }

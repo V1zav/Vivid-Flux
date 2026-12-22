@@ -1,100 +1,124 @@
 shader_type spatial;
 render_mode cull_back;
 
-// Отдельные текстуры для биомов (Texture2DArray пока не реализован в C++)
-uniform sampler2D grass_texture : source_color;
-uniform sampler2D rock_texture : source_color;
-uniform sampler2D snow_texture : source_color;
+// Материалы земли. COLOR вершины — веса покрова из генератора (vivid_landform::Cover):
+// R базальт, G лёд, B кристалл, A пыль; остаток — трава. Уклон и высота решаются здесь.
+uniform sampler2D grass_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform sampler2D rock_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform sampler2D snow_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform sampler2D basalt_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform sampler2D ice_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform sampler2D crystal_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform sampler2D dust_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
 uniform float uv_scale : hint_range(0.01, 1.0) = 0.2;
 
-// Переменные, рассчитываемые в vertex функции
-varying float world_height;
-varying vec3 world_normal;
-varying vec3 world_pos;
-varying vec3 tri_pos;
+// Тон мира: «природные цвета суровые» (LORE_CANON §10), яркость остаётся за магией.
+uniform float grass_saturation : hint_range(0.0, 1.0) = 0.5;
+uniform vec3 grass_tint : source_color = vec3(0.80, 0.82, 0.74);
+uniform vec3 rock_tint : source_color = vec3(0.66, 0.65, 0.66);
+uniform vec3 dust_rock_tint : source_color = vec3(0.90, 0.80, 0.70);
 
-// Ширина полосы смешивания между полным и упрощённым трипланаром.
-// Раньше здесь стоял жёсткий порог, см. комментарий в fragment().
-const float TRIPLANAR_BLEND_LO = 0.60;
-const float TRIPLANAR_BLEND_HI = 0.82;
+uniform float snow_level = 34.0;
+uniform float snow_band = 16.0;
+uniform float crystal_glow : hint_range(0.0, 1.0) = 0.12;
+
+varying vec3 world_pos;
+varying vec3 world_normal;
+varying vec4 cover;
 
 void vertex() {
-    // Рассчитываем мировые координаты и нормали в vertex функции
     world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-    world_height = world_pos.y;
     world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
-
-    // Трипланарная позиция — в МИРОВЫХ координатах, поэтому текстура непрерывна через
-    // границы чанков независимо от того, где у чанка локальный ноль.
-    tri_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz * uv_scale;
+    cover = COLOR;
 }
 
-vec3 triplanar_texture(sampler2D p_sampler, vec3 p_weights, vec3 p_triplanar_pos) {
-    vec3 samp = vec3(0.0);
-    samp += texture(p_sampler, p_triplanar_pos.xy).rgb * p_weights.z;
-    samp += texture(p_sampler, p_triplanar_pos.xz).rgb * p_weights.y;
-    samp += texture(p_sampler, p_triplanar_pos.zy).rgb * p_weights.x;
-    return samp;
+// Трипланар в мировых координатах (непрерывен через чанки). Градиенты передаются явно: выборка
+// стоит внутри ветвлений, где неявные производные не определены и дают швы из мипов.
+vec3 tri(sampler2D p_tex, vec3 p_pos, vec3 p_dx, vec3 p_dy, vec3 p_w, float p_scale) {
+    vec3 p = p_pos * p_scale;
+    vec3 dx = p_dx * p_scale;
+    vec3 dy = p_dy * p_scale;
+    vec3 c = vec3(0.0);
+    if (p_w.y > 0.01) c += textureGrad(p_tex, p.xz, dx.xz, dy.xz).rgb * p_w.y;
+    if (p_w.x > 0.01) c += textureGrad(p_tex, p.zy, dx.zy, dy.zy).rgb * p_w.x;
+    if (p_w.z > 0.01) c += textureGrad(p_tex, p.xy, dx.xy, dy.xy).rgb * p_w.z;
+    return c;
 }
 
-vec3 cheap_triplanar_texture(sampler2D p_sampler, vec3 p_triplanar_pos) {
-    // Для плоских участков используем только верхнюю проекцию (Y)
-    return texture(p_sampler, p_triplanar_pos.xz).rgb;
+// Два масштаба: крупный гасит видимую плитку на дальних склонах.
+vec3 tri2(sampler2D p_tex, vec3 p_pos, vec3 p_dx, vec3 p_dy, vec3 p_w, float p_scale) {
+    return mix(tri(p_tex, p_pos, p_dx, p_dy, p_w, p_scale),
+               tri(p_tex, p_pos, p_dx, p_dy, p_w, p_scale * 0.17), 0.45);
 }
 
 void fragment() {
-    // ШВЫ (2026-09-08). Здесь стоял `if (slope_factor < 0.7)` — ветвление по
-    // ИНТЕРПОЛИРОВАННОЙ varying. Две ветки сэмплят текстуры разными проекциями и в разных
-    // масштабах, поэтому ALBEDO прыгал скачком через изолинию slope_factor = 0.7. На
-    // треугольной сетке изолиния линейно интерполированной величины — это ломаная,
-    // идущая по рёбрам треугольников. Именно она рисовала зубчатые тёмные линии по склонам
-    // и вдоль стыков чанков: геометрия и нормали тут ни при чём, ломался цвет.
-    //
-    // Нормаль и крутизна берутся из интерполированной нормали и перенормируются ЗДЕСЬ.
-    // Раньше веса и slope_factor считались в vertex и интерполировались по отдельности,
-    // из-за чего внутри треугольника они переставали соответствовать друг другу.
     vec3 n = normalize(world_normal);
-    float slope_factor = clamp(n.y, 0.0, 1.0);
+    float up = clamp(n.y, 0.0, 1.0);
+    vec3 w = pow(abs(n), vec3(6.0));
+    w = max(w - 0.01, 0.0);
+    w /= (w.x + w.y + w.z);
+    vec3 dx = dFdx(world_pos);
+    vec3 dy = dFdy(world_pos);
 
-    vec3 weights = pow(abs(n), vec3(4.0));
-    weights /= (weights.x + weights.y + weights.z);
+    vec3 rock = tri2(rock_texture, world_pos, dx, dy, w, uv_scale * 0.6) * rock_tint;
+    float grain = rock.r - 0.25;
 
-    // Плавный переход вместо порога. На плоскости pow(weights,4) и так вырождает трипланар
-    // почти в одну XZ-проекцию, так что полоса смешивания дешёвая и незаметная.
-    float tri_blend = 1.0 - smoothstep(TRIPLANAR_BLEND_LO, TRIPLANAR_BLEND_HI, slope_factor);
+    // Граница покрова рвётся зерном камня, а не идёт ровным градиентом.
+    vec4 k = smoothstep(vec4(0.25), vec4(0.70), clamp(cover, 0.0, 1.0) + grain * 0.5);
+    k *= step(vec4(0.02), cover);
 
-    vec3 grass = mix(
-        cheap_triplanar_texture(grass_texture, tri_pos),
-        mix(triplanar_texture(grass_texture, weights, tri_pos),
-            triplanar_texture(grass_texture, weights, tri_pos * 0.1), 0.5),
-        tri_blend
-    );
-    vec3 rock = mix(
-        cheap_triplanar_texture(rock_texture, tri_pos * 0.8),
-        mix(triplanar_texture(rock_texture, weights, tri_pos * 0.8),
-            triplanar_texture(rock_texture, weights, tri_pos * 0.15), 0.4),
-        tri_blend
-    );
-    vec3 snow = mix(
-        cheap_triplanar_texture(snow_texture, tri_pos * 0.5),
-        triplanar_texture(snow_texture, weights, tri_pos * 0.5),
-        tri_blend
-    );
+    float soil = smoothstep(0.66 + grain * 0.3, 0.82 + grain * 0.3, up);
+    rock = mix(rock, rock * dust_rock_tint, k.a);
 
-    float noise_edge = (rock.r - 0.5) * 0.15;
-    float grass_mask = smoothstep(0.65 + noise_edge, 0.8 + noise_edge, slope_factor);
-    vec3 final_color = mix(rock, grass, grass_mask);
-
-    float snow_level = 20.0;
-    if (world_height > snow_level) {
-        float snow_h_mask = smoothstep(snow_level, snow_level + 15.0, world_height);
-        float snow_slope_mask = smoothstep(0.3, 0.7, slope_factor);
-        
-        float final_snow_mask = snow_h_mask * snow_slope_mask;
-        final_color = mix(final_color, snow, final_snow_mask);
+    vec3 ground = rock;
+    if (soil > 0.0) {
+        vec3 grass = tri2(grass_texture, world_pos, dx, dy, w, uv_scale);
+        grass = mix(vec3(dot(grass, vec3(0.30, 0.59, 0.11))), grass, grass_saturation) * grass_tint;
+        ground = mix(rock, grass, soil * (1.0 - k.a));
+    }
+    if (k.a > 0.0) {
+        vec3 dust = tri2(dust_texture, world_pos, dx, dy, w, uv_scale * 0.7);
+        ground = mix(ground, dust, k.a * smoothstep(0.55, 0.8, up));
     }
 
-    ALBEDO = final_color;
-    ROUGHNESS = 0.85;
-    SPECULAR = 0.05;
+    float rough = 0.9;
+    float spec = 0.05;
+    float glow = 0.0;
+    // Базальт, лёд и кристалл — порода целиком: и верх, и стены.
+    if (k.r > 0.0) {
+        ground = mix(ground, tri2(basalt_texture, world_pos, dx, dy, w, uv_scale * 0.8), k.r);
+        rough = mix(rough, 0.7, k.r);
+        spec = mix(spec, 0.25, k.r);
+    }
+    if (k.b > 0.0) {
+        // Кристалл выходит плитами: ровное между ними остаётся землёй.
+        float slab = k.b * (1.0 - 0.75 * smoothstep(0.97, 0.995, up));
+        ground = mix(ground, tri2(crystal_texture, world_pos, dx, dy, w, uv_scale * 0.5), slab);
+        rough = mix(rough, 0.25, slab);
+        spec = mix(spec, 0.5, slab);
+        glow = slab;
+    }
+    if (k.g > 0.0) {
+        ground = mix(ground, tri2(ice_texture, world_pos, dx, dy, w, uv_scale * 0.45), k.g);
+        rough = mix(rough, 0.3, k.g);
+        spec = mix(spec, 0.5, k.g);
+    }
+
+    float snow = smoothstep(snow_level, snow_level + snow_band, world_pos.y + grain * 14.0)
+               * smoothstep(0.55, 0.80, up);
+    if (snow > 0.0) {
+        ground = mix(ground, tri(snow_texture, world_pos, dx, dy, w, uv_scale * 0.5) * 0.85, snow);
+        rough = mix(rough, 0.8, snow);
+        glow *= 1.0 - snow;
+    }
+
+    ALBEDO = ground;
+    ROUGHNESS = rough;
+    SPECULAR = spec;
+    if (glow > 0.0) {
+        // Грань Линзы ловит Поток: слабый спектральный отлив под скользящим углом.
+        float rim = pow(1.0 - clamp(dot(NORMAL, VIEW), 0.0, 1.0), 3.0);
+        vec3 hue = 0.5 + 0.5 * cos(6.28318 * (rim * 0.8 + world_pos.y * 0.03 + vec3(0.0, 0.33, 0.67)));
+        EMISSION = hue * rim * glow * crystal_glow;
+    }
 }
