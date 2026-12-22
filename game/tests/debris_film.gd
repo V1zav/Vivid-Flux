@@ -1,0 +1,377 @@
+extends SceneTree
+## Eyes for the ground physics: one event from the blow to rest, in real time, seen from two sides.
+##   Godot_console.exe --path . -s res://tests/debris_film.gd -- scene=undermine mat=soil [perf] [world=3716 at=192,174]
+## Writes logs/film/<name>/: a_0000.jpg + b_0000.jpg every 0.1 s, frames.csv (every frame), report.json.
+## tools/film_sheet.py makes contact sheets of it. "perf": nothing is filmed, frame times are clean.
+## mat: natural (what the place is made of), or every kind of ground replaced by soil / rock.
+## world=: a copy of a real world with its edits (never run it against the player's own save folder).
+
+const SEED := 21 # not a world anybody plays: its edits are wiped
+const HILL := Vector2(750, 75) # a green hill that stands on its own
+const STEP := 0.1
+const VIEW := Vector2i(640, 360)
+const SETTLE_WAIT := 1.5
+const KINDS := {"soil": 0, "rock": 1, "basalt": 2, "ice": 3, "dust": 5}
+
+var _args := {}
+var _m: Node
+var _p: CharacterBody3D
+var _cams: Array[Camera3D] = []
+var _view_b: SubViewport
+var _dir := ""
+var _perf := false
+var _focus := Vector3.ZERO
+var _hill := Vector3.ZERO
+var _toward := Vector3.RIGHT # from the hill to its steepest side
+var _script: Array = []      # [time, Callable, label]
+var _shots: Array = []       # [name, Image]
+var _csv: PackedStringArray = ["t,ms,bodies,awake,vmax,mass_t,event"]
+var _events: Array = []
+var _known := {}
+var _t := 0.0
+var _next_shot := 0.0
+var _last := 0
+var _quiet := 0.0
+var _limit := 12.0
+var _high := 7.0 # of camera A over the scene
+var _running := false
+var _strike_end := 0.0
+var _report := {}
+
+func _initialize() -> void:
+	for a in OS.get_cmdline_user_args():
+		var kv := a.split("=", true, 1)
+		_args[kv[0]] = kv[1] if kv.size() > 1 else true
+	_perf = _args.has("perf")
+	_run()
+
+func _run() -> void:
+	var name: String = "%s_%s" % [_args.get("scene", "undermine"), _args.get("mat", "natural")]
+	if _args.has("world"): name = "w%s_%s" % [_args["world"], name]
+	if _perf: name += "_perf"
+	_dir = ProjectSettings.globalize_path("res://logs/film/%s/" % name)
+	DirAccess.make_dir_recursive_absolute(_dir)
+	for f in DirAccess.get_files_at(_dir): DirAccess.remove_absolute(_dir + f)
+	if _args.has("world") and OS.get_user_data_dir().ends_with("/Vivid Flux"):
+		printerr("FILM refused: this is the player's own save folder")
+		quit(2)
+		return
+	var world := int(_args.get("world", SEED))
+	if not _args.has("world"): _wipe()
+	var scene: Node = load("res://node_3d.tscn").instantiate()
+	_m = scene.get_node("VividTerrainManager")
+	_p = scene.get_node("VividPlayer")
+	_m.set("seed", world)
+	_m.set("verbose_logging", false)
+	scene.get_node("VividWeather").set("forced", 0)
+	root.add_child(scene)
+	current_scene = scene
+	root.size = Vector2i(1600, 900) if _perf else VIEW * 2
+	root.unfocusable = true
+	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+	Engine.max_fps = 0 if _perf else 60
+	for i in 3: await process_frame
+	_p.call("set_observer", true)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	if _args.has("at"):
+		var at: PackedStringArray = String(_args["at"]).split(",")
+		_hill = Vector3(float(at[0]), 0, float(at[1]))
+	else: _find_hill()
+	_materials()
+	_hill.y = _ground(_hill.x, _hill.z)
+	_find_side()
+	_p.global_position = _hill + Vector3(0, 30, 0)
+	_p.set_process_input(false)
+	for n in _all(scene):
+		if n is CanvasLayer: n.visible = false
+	_add_cameras()
+	_plan(String(_args.get("scene", "undermine")))
+	_aim()
+	var wait := Time.get_ticks_msec() + 9000 # colliders of 5 x 5 chunks
+	while Time.get_ticks_msec() < wait:
+		_p.global_position = _hill + Vector3(0, 30, 0)
+		_p.velocity = Vector3.ZERO
+		await process_frame
+		Engine.max_fps = 0 if _perf else 60 # the settings menu has its own opinion
+	_report["hang_before"] = _hanging()
+	for b in _bodies(): _known[b.get_instance_id()] = [b.mass, b.global_position]
+	_last = Time.get_ticks_usec()
+	_running = true
+
+func _all(n: Node) -> Array:
+	var out := [n]
+	for c in n.get_children(): out.append_array(_all(c))
+	return out
+
+func _wipe() -> void:
+	var dir := "user://saves/worlds/world_%d/voxel_deltas/" % SEED
+	if not DirAccess.dir_exists_absolute(dir): return
+	for f in DirAccess.get_files_at(dir): DirAccess.remove_absolute(dir + f)
+
+func _materials() -> void:
+	var mat: String = _args.get("mat", "natural")
+	if not KINDS.has(mat): return
+	var all: Array = _m.get("ground_materials")
+	var one = all[KINDS[mat]]
+	for i in all.size(): all[i] = one
+	_m.set("ground_materials", all)
+
+func _ground(x: float, z: float) -> float:
+	return _m.call("ground_height", x, z)
+
+func _bodies() -> Array:
+	return _m.get_children().filter(func(n): return n is RigidBody3D and not n.is_queued_for_deletion())
+
+## The highest point near HILL.
+func _find_hill() -> void:
+	_hill = Vector3(HILL.x, -1e9, HILL.y)
+	for x in range(-14, 15):
+		for z in range(-14, 15):
+			var y := _ground(HILL.x + x, HILL.y + z)
+			if y > _hill.y: _hill = Vector3(HILL.x + x, y, HILL.y + z)
+
+func _find_side() -> void:
+	var low := 1e9
+	for a in 16:
+		var d := Vector3(cos(a * TAU / 16.0), 0, sin(a * TAU / 16.0))
+		var y := _ground(_hill.x + d.x * 16.0, _hill.z + d.z * 16.0)
+		if y < low:
+			low = y
+			_toward = d
+
+func _add_cameras() -> void:
+	_view_b = SubViewport.new()
+	_view_b.size = VIEW
+	_view_b.render_target_update_mode = SubViewport.UPDATE_DISABLED if _perf else SubViewport.UPDATE_ALWAYS
+	root.add_child(_view_b)
+	_view_b.world_3d = root.world_3d
+	for i in 2:
+		var c := Camera3D.new()
+		c.fov = 60.0
+		c.far = 900.0
+		(root if i == 0 else _view_b).add_child(c)
+		c.make_current()
+		_cams.append(c)
+
+func _aim(dist := 23.0) -> void:
+	var side := _toward.cross(Vector3.UP)
+	# A: across the scene from above. B: near and low, from the other hand of the slope.
+	var dirs := [_toward * 0.92 + side * 0.4, _toward * 0.75 - side * 0.66]
+	for i in 2:
+		var at: Vector3 = _focus + dirs[i].normalized() * dist * (1.0 if i == 0 else 0.72)
+		at.y = maxf(_focus.y + (_high if i == 0 else 2.0), _ground(at.x, at.z) + 2.0)
+		_cams[i].global_position = at
+		_cams[i].look_at(_focus)
+
+# ===== WHAT THE PLAYER DOES =====
+
+func _do(at: float, what: Callable, label: String) -> void:
+	_script.append([at, what, label])
+	_strike_end = maxf(_strike_end, at)
+
+func _ball(at: float, where: Vector3, r: float) -> void:
+	_do(at, func(): _m.call("deform_sphere", where, r), "ball r=%.1f" % r)
+
+func _box(at: float, where: Vector3, half: Vector3, basis := Basis()) -> void:
+	_do(at, func(): _m.call("deform_box", where, half, basis), "box")
+
+func _on(d: float, across := 0.0, up := 0.0) -> Vector3: # a point of the surface, d metres down the side
+	var p := _hill + _toward * d + _toward.cross(Vector3.UP) * across
+	p.y = _ground(p.x, p.z) + up
+	return p
+
+func _plan(what: String) -> void:
+	var side := _toward.cross(Vector3.UP)
+	var face := Basis(side, Vector3.UP, side.cross(Vector3.UP)) # x across, z along the slope
+	_focus = _on(8.0)
+	match what:
+		"undermine": # digs into the foot of the hill, wider and deeper
+			_focus = _on(7.0)
+			var foot := _on(14.0, 0, 1.0)
+			for i in 10: _ball(0.3 + i * 0.45, foot - _toward * (2.0 + 2.2 * floorf(i / 3.0)) + side * (float(i % 3) - 1.0) * 5.0, 4.0)
+		"shelf": # the ground is taken from under the edge; a plate 2 m thick, 9 m long is left
+			var edge := _on(9.0)
+			_focus = edge + Vector3(0, 1, 0)
+			_box(0.3, _on(13.5, 0, 0) + Vector3(0, 4, 0), Vector3(9, 12, 3), face)
+			_box(0.9, edge - _toward * 4.0 + Vector3(0, -4.5, 0), Vector3(8, 2.5, 6), face)
+			_ball(3.5, _on(7.0, 0, 0.5), 2.0)
+			_limit = 14.0
+		"arch": # a tunnel across the top, then blows on its back
+			var y := _hill.y - 6.5
+			_focus = Vector3(_hill.x, y + 2.0, _hill.z)
+			for i in 9: _ball(0.3 + i * 0.25, Vector3(_hill.x, y, _hill.z) + _toward * (float(i) - 4.0) * 3.5, 4.2)
+			_ball(4.0, _hill + Vector3(0, 0.5, 0), 2.5)
+			_ball(4.6, _hill + side * 3.0 + Vector3(0, -0.5, 0), 2.5)
+			_limit = 14.0
+		"top": # the wide slanted cut (M)
+			_focus = _hill - Vector3(0, 3, 0)
+			_box(0.3, _hill - Vector3(0, 6, 0), Vector3(75, 1.1, 75), Basis(side, deg_to_rad(-24.0)))
+			_limit = 15.0
+		"topflat": # the wide level cut (N)
+			_focus = _hill - Vector3(0, 3, 0)
+			_box(0.3, _hill - Vector3(0, 6, 0), Vector3(75, 1.1, 75))
+		"rapid": # what a player with a beam does: rows of three, twice a second
+			for i in 8:
+				var d := 13.0 - 1.4 * i
+				for k in 3: _ball(0.3 + i * 0.35, _on(d, (float(k) - 1.0) * 2.4 + 5.0 * sin(i * 1.7), 0.0), 3.0)
+			_limit = 14.0
+		"piece": # a block is cut free, comes to rest, then is hit three times
+			var c := _on(10.0)
+			_focus = c + Vector3(0, 1.5, 0)
+			var low := c.y - 1.0
+			for s in [-1.0, 1.0]: _box(0.3, c + side * s * 6.0 - _toward * 3.0, Vector3(1.0, 12, 8), face)
+			_box(0.3, c - _toward * 8.0, Vector3(7, 14, 1.0), face)
+			_box(0.3, Vector3(c.x, low, c.z) - _toward * 3.0, Vector3(8, 1.1, 9), Basis(side, deg_to_rad(-14.0)) * face)
+			_do(5.0, func(): _hit_biggest(3.0), "hit the piece")
+			_do(7.0, func(): _hit_biggest(3.0), "hit the piece")
+			_do(9.0, func(): _hit_biggest(3.0), "hit the piece")
+			_limit = 17.0
+		"digdown": # straight down between the feet, ten times: walls of a pit
+			_focus = _on(4.0)
+			_high = 17.0
+			for i in 10: _ball(0.3 + i * 0.35, _on(4.0) - Vector3(0, 1.7 * i, 0), 4.0)
+		"hitbig": # a hilltop is cut off, then the beam works on what fell: rows of three
+			_focus = _hill - Vector3(0, 3, 0)
+			_box(0.3, _hill - Vector3(0, 6, 0), Vector3(75, 1.1, 75), Basis(side, deg_to_rad(-12.0)))
+			for i in 6:
+				for k in 3: _ball(4.0 + i * 0.7, _on(6.0 - 2.5 * i, (float(k) - 1.0) * 2.8, -1.0), 3.0)
+			_limit = 16.0
+		"look": # nothing happens: what the place looks like
+			_focus = _hill
+			_limit = float(_args.get("seconds", 2.0))
+			_strike_end = _limit
+		_: printerr("FILM unknown scene ", what)
+	_script.sort_custom(func(a, b): return a[0] < b[0])
+
+func _hit_biggest(r: float) -> void:
+	var best: RigidBody3D = null
+	for b in _bodies(): if best == null or b.mass > best.mass: best = b
+	if best == null:
+		_events.append([_t, "no piece to hit"])
+		return
+	# where a ray from the camera meets it
+	var q := PhysicsRayQueryParameters3D.create(_cams[0].global_position, best.global_position, 32)
+	var hit := root.world_3d.direct_space_state.intersect_ray(q)
+	_m.call("deform_sphere", hit["position"] if hit else best.global_position, r)
+
+# ===== WHAT IS SEEN AND MEASURED =====
+
+## Solid spans of the columns around the focus, by rays on the real colliders; what of them hangs.
+func _hanging() -> Dictionary:
+	var space := root.world_3d.direct_space_state
+	var n := 27
+	var cols := {}
+	var ox := floori(_focus.x)
+	var oz := floori(_focus.z)
+	for x in range(-n, n + 1):
+		for z in range(-n, n + 1):
+			var spans := []
+			var y := _focus.y + 60.0
+			var top := INF
+			while y > _focus.y - 60.0 and spans.size() < 12:
+				var q := PhysicsRayQueryParameters3D.create(Vector3(ox + x + 0.5, y, oz + z + 0.5), Vector3(ox + x + 0.5, _focus.y - 60.0, oz + z + 0.5), 2)
+				q.hit_back_faces = true
+				var hit := space.intersect_ray(q)
+				if hit.is_empty(): break
+				if top == INF: top = hit["position"].y
+				else:
+					spans.append([hit["position"].y, top])
+					top = INF
+				y = hit["position"].y - 0.02
+			if top != INF: spans.append([-INF, top])
+			cols[Vector2i(x, z)] = spans
+	# distance from ground that stands on bedrock, through touching spans
+	var reach := {}
+	var open := []
+	for c in cols:
+		for k in cols[c].size():
+			if cols[c][k][0] == -INF:
+				reach[[c, k]] = 0
+				open.append([c, k])
+	var i := 0
+	while i < open.size():
+		var cur = open[i]
+		i += 1
+		var a = cols[cur[0]][cur[1]]
+		for d in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
+			var c: Vector2i = cur[0] + d
+			if not cols.has(c): continue
+			for k in cols[c].size():
+				if reach.has([c, k]) or cols[c][k][0] > a[1] or cols[c][k][1] < a[0]: continue
+				reach[[c, k]] = reach[cur] + 1
+				open.append([c, k])
+	var out := {"floating_m3": 0.0, "hanging_m3": 0.0, "reach_m": 0, "thin_reach_m": 0, "thin_m3": 0.0, "volume_m3": 0.0}
+	for c in cols:
+		for k in cols[c].size():
+			var s = cols[c][k]
+			out["volume_m3"] += s[1] - maxf(s[0], _focus.y - 40.0)
+			if s[0] == -INF: continue
+			var thick: float = s[1] - s[0]
+			if not reach.has([c, k]):
+				if absi(c.x) < n and absi(c.y) < n: out["floating_m3"] += thick
+				continue
+			out["hanging_m3"] += thick
+			var far: int = reach[[c, k]]
+			out["reach_m"] = maxi(out["reach_m"], far)
+			if thick < 3.0 and far >= 3:
+				out["thin_reach_m"] = maxi(out["thin_reach_m"], far)
+				out["thin_m3"] += thick
+	for k in out: if out[k] is float: out[k] = snappedf(out[k], 0.1)
+	return out
+
+func _process(_delta: float) -> bool:
+	if not _running: return false
+	var now := Time.get_ticks_usec()
+	var ms := (now - _last) / 1000.0
+	_last = now
+	_t += ms / 1000.0
+	var label := ""
+	while not _script.is_empty() and _script[0][0] <= _t:
+		var step: Array = _script.pop_front()
+		step[1].call()
+		label = step[2]
+		_events.append([snappedf(_t, 0.001), step[2]])
+	var awake := 0
+	var fastest := 0.0
+	var mass := 0.0
+	var here := {}
+	for b in _bodies():
+		here[b.get_instance_id()] = [b.mass, b.global_position]
+		mass += b.mass / 1000.0
+		if not b.freeze and not b.sleeping: awake += 1
+		if not b.freeze: fastest = maxf(fastest, b.linear_velocity.length())
+	for id in here: if not _known.has(id): _events.append([snappedf(_t, 0.001), "born %.0f t" % (here[id][0] / 1000.0)])
+	for id in _known: if not here.has(id): _events.append([snappedf(_t, 0.001), "gone %.0f t at %s" % [_known[id][0] / 1000.0, _known[id][1].round()]])
+	_known = here
+	_csv.append("%.4f,%.2f,%d,%d,%.2f,%.1f,%s" % [_t, ms, here.size(), awake, fastest, mass, label])
+	if not _perf and _t >= _next_shot:
+		_next_shot += STEP
+		_shots.append([_t, root.get_texture().get_image(), _view_b.get_texture().get_image()])
+	_quiet = _quiet + ms / 1000.0 if awake == 0 and _t > _strike_end + 1.0 else 0.0
+	if _t > _limit or _quiet > SETTLE_WAIT:
+		_running = false
+		_finish(mass)
+	return false
+
+func _finish(mass: float) -> void:
+	_report["hang_after"] = _hanging()
+	_report["seconds"] = _t
+	_report["mass_left_t"] = mass
+	_report["events"] = _events
+	var ms := []
+	for i in range(1, _csv.size()): ms.append(float(_csv[i].split(",")[1]))
+	ms.remove_at(0)
+	ms.sort()
+	_report["frame"] = {"avg": snappedf(ms.reduce(func(a, b): return a + b) / ms.size(), 0.01), "p99": ms[int(ms.size() * 0.99)], "max": ms[-1],
+		"over10": ms.filter(func(v): return v > 10.0).size(), "over33": ms.filter(func(v): return v > 33.0).size(), "n": ms.size()}
+	FileAccess.open(_dir + "frames.csv", FileAccess.WRITE).store_string("\n".join(_csv))
+	FileAccess.open(_dir + "report.json", FileAccess.WRITE).store_string(JSON.stringify(_report, "  "))
+	for i in _shots.size():
+		for k in 2:
+			var img: Image = _shots[i][k + 1]
+			if img.get_width() > VIEW.x: img.resize(VIEW.x, VIEW.y, Image.INTERPOLATE_BILINEAR)
+			img.convert(Image.FORMAT_RGB8)
+			img.save_jpg(_dir + "%s_%06d.jpg" % ["ab"[k], int(_shots[i][0] * 1000.0)], 0.88)
+	print("FILM %s hang %s -> %s frame %s" % [_dir.get_base_dir().get_file(), _report["hang_before"], _report["hang_after"], _report["frame"]])
+	if not _args.has("world"): _wipe()
+	quit()
