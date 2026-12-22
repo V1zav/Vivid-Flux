@@ -71,7 +71,6 @@ ui_down={
 3d_physics/layer_5="barrier"
 3d_physics/layer_6="debris"
 3d_physics/layer_7="far_ground"
-3d_physics/layer_8="coarse_ground"
 
 [physics]
 
