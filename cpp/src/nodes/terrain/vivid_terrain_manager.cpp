@@ -232,7 +232,7 @@ void VividTerrainManager::_process(double delta) {
     const bool pregen_active = !generator.pregen_queue.is_empty();
     {
         VIVID_PROF_SCOPE(PERSIST);
-        persistence.process_deferred_jobs(seed, pregen_active);
+        persistence.process_deferred_jobs(pregen_active);
     }
 
     // PROFESSIONAL NOTE: enable_voxelization controls ONLY the voxel pipeline.
@@ -615,6 +615,7 @@ void VividTerrainManager::_do_deferred_update() {
 
         VIVID_LOG("[BIOME] Biome hash CHANGED → deleting world folder (seed ", seed, ")");
         save_system->delete_world_folder(seed);
+        persistence.drop_save_jobs(seed); // heights of the old shape
     }
     {
         std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
@@ -1179,6 +1180,7 @@ VividGroundSpec VividTerrainManager::ground_spec(int p_kind) const {
     s.softness = m->get_softness();
     s.merges = m->get_merges();
     s.shard_size = m->get_shard_size();
+    s.span = m->get_span();
     return s;
 }
 
@@ -1204,7 +1206,7 @@ void VividTerrainManager::queue_lod_upgrade(const Vector2i &coords) {
 }
 
 void VividTerrainManager::wait_for_workers(uint32_t p_timeout_ms) {
-    jobs.wait_for_workers(p_timeout_ms);
+    jobs.wait_for_workers(p_timeout_ms, true);
 }
 
 void VividTerrainManager::process_pending_sparse_free() {
@@ -1247,7 +1249,7 @@ void VividTerrainManager::report_collision_rebuild(const Vector2i &p_coords, uin
 // ========================================================================
 
 void VividTerrainManager::enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data) {
-    persistence.enqueue_save_job(coords, data);
+    persistence.enqueue_save_job(seed, coords, data);
 }
 
 void VividTerrainManager::enqueue_cleanup_job(const Vector2i &coords) {
@@ -1255,7 +1257,7 @@ void VividTerrainManager::enqueue_cleanup_job(const Vector2i &coords) {
 }
 
 void VividTerrainManager::process_deferred_jobs() {
-    persistence.process_deferred_jobs(seed);
+    persistence.process_deferred_jobs();
 }
 
 // ========================================================================

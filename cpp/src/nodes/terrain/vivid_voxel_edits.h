@@ -149,6 +149,9 @@ public:
     // cut_time_at has to know them.
     void add_brushes_from(const VividVoxelEdits &p_other, const VividEditBounds &p_box);
 
+    // Drops all but the newest brushes. For a store that only answers cut_time_at.
+    void keep_newest(int p_count);
+
     // ===== FOOTPRINT =====
     // The lattice AABB a brush WOULD write, without writing it. The manager needs a brush's
     // reach before it carves anything, in order to decide which chunks are coupled to it.
@@ -209,14 +212,10 @@ public:
     void clear();
 
     // ===== SECOND REPRESENTATION: HEIGHTMAP (EDIT-HM, 2026-12-20) =====
-    // The surface height at world (x, z) after the stored primitives are subtracted from a
-    // heightfield whose surface was p_height: wherever a primitive's vertical span at (x, z)
-    // contains the surface, the surface drops to the bottom of that span (repeated until no
-    // primitive applies). A primitive entirely below the surface is a cave and does not change
-    // the height. Used by far chunks that render a heightmap mesh instead of voxels, so a
-    // spell landing far away is still visible. Baked lattice samples are not consulted (they
-    // only exist past MAX_PRIMITIVES or from old saves) — such chunks show their cuts once
-    // they become voxel chunks.
+    // The surface height at world (x, z) of a heightfield whose surface was p_height, after all
+    // edits: the topmost sample cut_column leaves, and how far above it the brushes let the ground
+    // reach. A brush entirely below the surface is a cave and does not change the height. Used by
+    // chunks that render a heightmap instead of voxels, so a spell landing far away is visible.
     float carve_height(float p_x, float p_z, float p_height) const;
 
     // ===== REVISION (EDIT-REV) =====

@@ -118,7 +118,7 @@ void VividTerrainGenerator::_pregen_store_chunk(
     manager->_evict_old_cache_entries();
 
     if (manager->save_system) {
-        manager->persistence.enqueue_save_job(coords, data);
+        manager->persistence.enqueue_save_job(manager->get_seed(), coords, data);
     }
 }
 

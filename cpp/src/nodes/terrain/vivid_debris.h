@@ -26,7 +26,7 @@ class VividBiomeData;
 
 // Physical numbers of one ground kind, copied out of the resources for a worker.
 struct VividGroundSpec {
-    float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.5f, softness = 0.0f, shard_size = 0.0f;
+    float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.5f, softness = 0.0f, shard_size = 0.0f, span = 14.0f;
     bool merges = false;
     bool loose() const { return repose < VividGroundMaterial::LOOSE_BELOW; }
 };
@@ -40,6 +40,9 @@ struct VividGroundSpec {
 // same mesh, a convex hull per part and the mass of what it is made of. Loose ground comes down
 // in clumps.
 //
+// Ground that still holds on by one side falls too when it reaches out further than its material
+// can carry (SUPPORT, VividGroundMaterial::span); so does a pillar too thin for its height.
+//
 // Order matters: the body is shown frozen where the piece was and let go only when every chunk
 // it was cut from has its new mesh and collider, or it would be born inside the old one.
 //
@@ -49,7 +52,7 @@ struct VividGroundSpec {
 // A piece stays made of voxels (PIECE-VOXELS): it keeps its density grid in the frame of the place
 // it broke off from, so a brush reaches it like it reaches the ground (`strike`): moved into that
 // frame, subtracted, and whatever is no longer in one piece becomes several bodies. A blow
-// (sphere) also cracks brittle ground into shards, a blade does not.
+// (sphere) also cracks brittle ground into shards; a blade only parts it, nothing is lost (PART).
 //
 // At rest a piece of ground that `merges` (soil, dust) is poured back into the land as a heap and
 // its body goes; rock stays a body. A boulder that comes down hard presses soft ground in.
@@ -74,8 +77,8 @@ public:
     Ref<ShaderMaterial> get_material() const { return material; }
 
 private:
-    static constexpr int MAX_PIECES = 48;        // alive at once
-    static constexpr int MAX_NEW_PIECES = 12;    // from one check; smaller ones just vanish
+    static constexpr int MAX_PIECES = 64;        // alive at once
+    static constexpr int MAX_NEW_PIECES = 16;    // from one check; the rest just drops as rubble
     static constexpr int CRUMB_SAMPLES = 4;      // m3; smaller than this is dust: no body at all
     static constexpr int SMALL_SAMPLES = 40;     // m3; smaller pieces are cleaned up once at rest
     static constexpr float SMALL_LIFETIME = 45.0f;
@@ -88,6 +91,8 @@ private:
 
     static constexpr float BIG_RADIUS = 8.0f;    // m; from here on a piece uses the coarse ground
     static constexpr int COARSE_CELLS = 8;       // per chunk side
+    static constexpr int MAX_MARKS = 64;         // newest cuts a piece remembers, for the shader
+    static constexpr int MAX_HANGING = 150000;   // columns of one overhang; more is not judged
     static constexpr float DENT_SPEED = 4.0f;    // m/s lost at once that leaves a print
 
     // Density of one piece on the 1 m lattice of the place it broke off from. Square in X/Z.
@@ -116,6 +121,8 @@ private:
         std::shared_ptr<const VividVoxelEdits> marks; // the cuts that shaped it, for the shader
         float unit_mass = 1000.0f;            // kg per sample
         float drop = 0.0f;                    // metres of air under it at the moment of the cut
+        Vector3 topple;                       // a thin pillar is not left standing: spin it falls with
+        std::vector<VividVoxelEdits::Layer> rubble; // no body: its ground, dropped straight down
         Vector3 centre;
         int samples = 0;
         float mass = 1.0f;
@@ -132,6 +139,7 @@ private:
     struct Struck { uint64_t body_id = 0; Vector3 centre; bool changed = false; std::vector<Built> parts; std::vector<Hit> hits; };
     struct Stamped { uint64_t body_id = 0; bool merge = false; std::vector<VividVoxelEdits::Layer> layers; };
     static void _strike(void *p_userdata);
+    static void _crack(const Solid &p_solid, const StrikeTask &p_task, const std::vector<Hit> &p_hits, bool p_changed, std::vector<int32_t> &r_label);
     static void _stamp(void *p_userdata);
 
     struct Piece {
@@ -142,6 +150,7 @@ private:
         float age = 0.0f;
         float stir = 0.0f; // seconds left during which it may not fall asleep
         float still = 0.0f;
+        float restless = 0.0f; // seconds awake
         double wait = 0.0;
         bool grounded = false; // the land it will fall on has colliders
         bool lost = false;
@@ -153,6 +162,7 @@ private:
         bool stamping = false; // a worker is working out its heap or its print
         bool merging = false;  // the land has it; the body goes once the land shows it
         bool no_merge = false;
+        Vector3 topple;
         float drop = 0.0f, sink = 0.0f; // air left to close under it, speed of doing so
         float speed = 0.0f, dent_pause = 0.0f, wake_pause = 0.0f;
         Vector3 centre;        // in the frame of the solid

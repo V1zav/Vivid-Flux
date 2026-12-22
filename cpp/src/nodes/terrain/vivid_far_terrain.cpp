@@ -121,7 +121,7 @@ void VividFarTerrain::_build(void *p_userdata) {
         mgr->far_terrain.result_ready = true;
     }
     memdelete(t); // drops the biome reference before the barrier opens
-    mgr->jobs.workers_in_flight.fetch_sub(1);
+    mgr->jobs.background_in_flight.fetch_sub(1);
 }
 
 void VividFarTerrain::_request(const Vector2i &p_center) {
@@ -134,7 +134,7 @@ void VividFarTerrain::_request(const Vector2i &p_center) {
     t->biome = manager->biome_data;
     t->center = p_center;
     t->chunk_size = manager->chunk_size;
-    manager->jobs.workers_in_flight.fetch_add(1); // released by the worker on every exit
+    manager->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
     WorkerThreadPool::get_singleton()->add_native_task(&VividFarTerrain::_build, t);
 }
 

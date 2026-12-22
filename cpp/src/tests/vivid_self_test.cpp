@@ -262,6 +262,21 @@ void test_edits_primitives() {
     check(runs.size() == 1 && runs[0].second == 3, "edits.remove_runs_column");
     check(std::abs(slab.carve_height(1, 1, 10.3f) - 4.0f) < 1e-3f && slab.carve_height(2, 1, 10.3f) == 10.3f,
           "edits.remove_runs_height");
+    // HM-SPIKES: a hill taken down in twenty slices, every one of them removed.
+    VividVoxelEdits slices;
+    for (int k = 0; k < 20; k++) {
+        const float y = 95.0f - 4.0f * (float)k;
+        slices.carve_box(Vector3(0, y, 0), Vector3(4, 1, 4), Basis(), VividEditBounds(), (double)k);
+        slices.remove_runs({ { 1, 1, (int)y + 2, (int)y + 5 } });
+    }
+    check(std::abs(slices.carve_height(1, 1, 99.4f) - 18.0f) < 1e-3f, "edits.many_slices_height");
+    slices.bake_primitives();
+    check(slices.carve_height(1, 1, 99.4f) < 19.0f, "edits.many_slices_height_baked");
+    // The top sample (99) was cave air: never recorded as gone, and a cut lies between it and the rest.
+    VividVoxelEdits cave;
+    cave.carve_box(Vector3(0, 97, 0), Vector3(4, 1, 4));
+    cave.remove_runs({ { 1, 1, 60, 95 } });
+    check(cave.carve_height(1, 1, 99.4f) < 61.0f, "edits.cave_air_is_no_needle");
     const std::vector<uint8_t> slab_file = slab.serialize();
     VividVoxelEdits back;
     runs = { { INT_MIN, 10 } };
@@ -468,6 +483,17 @@ void test_surface_nets_skirts() {
         reach_z = std::max(reach_z, (float)m.vertices[i].z);
     }
     check(reach_x >= (float)chunk && reach_z >= (float)chunk, "sn.lip_reaches_border");
+    // SKIRT-SLIT: a slit 3 high across the whole chunk stays open at the borders.
+    Grid cut = plane_grid(sx, sy, 13.3f);
+    VividVoxelEdits slit;
+    slit.carve_box(Vector3(8, 6.5f, 8), Vector3(40, 1.5f, 40));
+    slit.apply_to_grid(cut.d.data(), sx, sy, Vector3((float)-halo, 0, (float)-halo), 1.0f);
+    VividSurfaceNetsMesher::MeshData c =
+        VividSurfaceNetsMesher::generate_mesh(cut.d.data(), sx, sx - 1, step, 0.0f, sy, 0.0f, halo, halo);
+    VividSurfaceNetsMesher::add_border_skirts(c, chunk, step, depth);
+    int inside = 0;
+    for (int i = 0; i < c.vertices.size(); i++) inside += c.vertices[i].y > 5.4f && c.vertices[i].y < 7.6f;
+    check(c.vertices.size() > 0 && inside == 0, "sn.skirt_keeps_slit_open");
 }
 
 void test_surface_nets_bricks_match_full() {

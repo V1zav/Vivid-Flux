@@ -440,7 +440,7 @@ void VividTerrainChunk::cleanup_resources() {
     // being evicted never blocks.
     if (worker_task_count.load() > 0 && terrain_manager) {
         abort_generation.store(true);
-        terrain_manager->wait_for_workers();
+        terrain_manager->jobs.wait_for_workers();
     }
 
     // Удаляем коллизию

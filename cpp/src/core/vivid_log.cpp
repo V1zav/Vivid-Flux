@@ -1,6 +1,7 @@
 #include "vivid_log.h"
 #include "vivid_crash.h"
 
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 
@@ -153,8 +154,10 @@ std::string resolve_path_main_thread() {
         if (!fs::exists(ignore, ec)) std::ofstream(ignore).close();
     }
 
-    const fs::path log_path = dir_path / "vividflux.log";
-    const fs::path prev_path = dir_path / "vividflux.prev.log";
+    // The editor and the game it starts are two processes: in one file they overwrite each other.
+    const bool editor = Engine::get_singleton()->is_editor_hint();
+    const fs::path log_path = dir_path / (editor ? "vividflux.editor.log" : "vividflux.log");
+    const fs::path prev_path = dir_path / (editor ? "vividflux.editor.prev.log" : "vividflux.prev.log");
     if (fs::exists(log_path, ec)) {
         fs::remove(prev_path, ec);
         fs::rename(log_path, prev_path, ec);

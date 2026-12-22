@@ -8,3 +8,4 @@ friction = 0.8
 bounce = 0.0
 softness = 0.5
 merges = true
+span = 3.0

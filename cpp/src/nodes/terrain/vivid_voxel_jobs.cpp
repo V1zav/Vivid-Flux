@@ -294,13 +294,14 @@ void VividVoxelJobs::process_voxelization_queue() {
     }
 }
 
-void VividVoxelJobs::wait_for_workers(uint32_t p_timeout_ms) {
-    if (workers_in_flight.load() == 0) return;
+void VividVoxelJobs::wait_for_workers(uint32_t p_timeout_ms, bool p_background) {
+    const auto busy = [&] { return workers_in_flight.load() + (p_background ? background_in_flight.load() : 0); };
+    if (busy() == 0) return;
 
     const uint64_t deadline = Time::get_singleton()->get_ticks_msec() + (uint64_t)p_timeout_ms;
-    while (workers_in_flight.load() > 0) {
+    while (busy() > 0) {
         if (Time::get_singleton()->get_ticks_msec() > deadline) {
-            VIVID_ERR("[SHUTDOWN] Timed out waiting for ", workers_in_flight.load(),
+            VIVID_ERR("[SHUTDOWN] Timed out waiting for ", busy(),
                 " terrain worker(s); proceeding — a use-after-free is possible.");
             return;
         }

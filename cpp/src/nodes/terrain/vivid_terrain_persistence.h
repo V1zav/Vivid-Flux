@@ -29,16 +29,18 @@ public:
     struct DeferredJob {
         enum Type { SAVE_CHUNK, CLEANUP_CHUNK };
         Type type;
+        int seed = 0; // SAVE-SEED: the world the data belongs to; the queue outlives a seed switch
         Vector2i coords;
         PackedFloat32Array height_data;
     };
 
-    void enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data);
+    void enqueue_save_job(int seed, const Vector2i &coords, const PackedFloat32Array &data);
+    void drop_save_jobs(int seed); // the world's folder is gone, and so is what waited for it
     void enqueue_cleanup_job(const Vector2i &coords);
     // p_burst: drain the whole queue instead of the per-frame cap. Used while the world is
     // pregenerating, where there is no gameplay frame budget to protect and the cap was the
     // dominant cost (625 chunk writes at 4 per frame = 157 frames of pure throttle).
-    void process_deferred_jobs(int seed, bool p_burst = false);
+    void process_deferred_jobs(bool p_burst = false);
 
     // === Direct disk I/O (main thread) ===
     bool save_chunk_to_disk(VividWorldSaveSystem *save_system, int seed,

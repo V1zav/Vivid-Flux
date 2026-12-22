@@ -1,7 +1,7 @@
 extends SceneTree
 ## What becomes of a piece that broke off (VividDebris, PIECE-VOXELS), throwaway seed:
 ##   Godot_console.exe --headless --fixed-fps 60 --path . -s res://tests/pieces_smoke.gd -- settings=user://smoke_settings.cfg
-## A blade halves it, a blow shatters it, soil merges with the land, a boulder presses soft ground
+## A blade parts it without loss, a blow shatters it, an overhang its ground cannot carry breaks off, soil merges with the land, a boulder presses soft ground
 ## in, a clean slanted cut holds or slides by friction. Rendered with "shot": logs/pieces_*.png.
 ## Exit code = failed checks.
 
@@ -46,7 +46,7 @@ func _new() -> Array:
 func _next(offset: Vector3, values: Dictionary) -> void:
 	_seen = _m.get_children().filter(func(n): return n is RigidBody3D).map(func(n): return n.get_instance_id())
 	_at = _home + offset
-	var all := {"merges": false, "softness": 0.0, "shard_size": 0.0, "friction": 0.65}
+	var all := {"merges": false, "softness": 0.0, "shard_size": 0.0, "friction": 0.65, "span": 14.0}
 	all.merge(values, true)
 	for m in _m.get("ground_materials"):
 		for k in all: m.set(k, all[k])
@@ -60,6 +60,13 @@ func _cut_block(at: Vector3, half: float, depth: float, tilt := 0.0) -> void:
 		_m.call("deform_box", Vector3(at.x + s * (half + 2.0), mid, at.z), Vector3(2.0, tall, half + 4.0))
 		_m.call("deform_box", Vector3(at.x, mid, at.z + s * (half + 1.0)), Vector3(half + 4.0, tall, 1.0))
 	_m.call("deform_box", Vector3(at.x, low, at.z), Vector3(half + 2.0, 1.1, half + 2.0), Basis(Vector3(0, 0, 1), deg_to_rad(tilt)))
+
+## A shelf 12 m long and 4 m thick that holds on by one end only.
+func _undercut(at: Vector3) -> void:
+	var top := _ground(at.x, at.z)
+	_m.call("deform_box", Vector3(at.x + 6, top - 6.0, at.z), Vector3(7, 2, 6))
+	_m.call("deform_box", Vector3(at.x + 14, top, at.z), Vector3(1.2, 9, 7))
+	for s in [-1.0, 1.0]: _m.call("deform_box", Vector3(at.x + 6, top, at.z + s * 6.0), Vector3(7, 9, 1.2))
 
 func _shot(name: String) -> void:
 	if OS.get_cmdline_user_args().has("shot"): root.get_texture().get_image().save_png("res://logs/pieces_%s.png" % name)
@@ -83,7 +90,7 @@ func _physics_process(_delta: float) -> bool:
 		380:
 			var sum := 0.0
 			for b in _new(): sum += b.mass
-			_check(_new().size() == 2 and sum > 0.6 * _mass and sum < _mass, "a blade halves it: %d, %.0f%% of the mass" % [_new().size(), 100.0 * sum / _mass])
+			_check(_new().size() == 2 and sum > 0.97 * _mass and sum < 1.03 * _mass, "a blade halves it and takes nothing: %d, %.0f%% of the mass" % [_new().size(), 100.0 * sum / _mass])
 			_shot("halved")
 			_next(Vector3(22, 0, 0), {"shard_size": 2.0})
 			_cut_block(_at, 4.0, 6.0)
@@ -131,8 +138,17 @@ func _physics_process(_delta: float) -> bool:
 			var off: Vector3 = _new()[0].global_position - _at
 			_check(Vector2(off.x, off.z).length() > 1.6, "it slides off: %.2f" % Vector2(off.x, off.z).length())
 			_shot("slid")
+			_next(Vector3(0, 0, 30), {"span": 30.0})
+			_undercut(_at)
+		1360:
+			_check(_new().is_empty(), "strong ground hangs out 12 m: %d" % _new().size())
+			for m in _m.get("ground_materials"): m.span = 4.0
+			_m.call("deform_box", Vector3(_at.x + 11, _ground(_at.x, _at.z), _at.z), Vector3(0.6, 0.6, 0.6))
+		1480:
+			_check(_new().size() >= 1 and _new()[0].mass > 100000.0, "weak ground breaks off: %d" % _new().size())
+			_shot("overhang")
 			_m.set("seed", TEST_SEED + 1)
-		1290:
+		1490:
 			_check(_new().is_empty(), "pieces go with their world")
 			_wipe()
 			quit(_failed)

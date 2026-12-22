@@ -7,3 +7,4 @@ repose_angle = 90.0
 friction = 0.08
 bounce = 0.05
 shard_size = 3.0
+span = 8.0

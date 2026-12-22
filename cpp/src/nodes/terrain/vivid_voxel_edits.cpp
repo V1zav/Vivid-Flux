@@ -1,6 +1,7 @@
 #include "vivid_voxel_edits.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 
@@ -345,8 +346,23 @@ void VividVoxelEdits::add_brushes_from(const VividVoxelEdits &p_other, const Viv
     std::scoped_lock lock(mutex, p_other.mutex);
     for (const Primitive &q : p_other.prims) {
         VividEditBounds b = q.bounds;
-        if (clip_to(b, p_box)) prims.push_back(q);
+        if (!clip_to(b, p_box)) continue;
+        // Every chunk under a brush has its own clipped copy of it: one is enough here.
+        const auto same = std::find_if(prims.begin(), prims.end(), [&](const Primitive &o) {
+            return o.shape == q.shape && o.center == q.center && o.half == q.half && o.basis == q.basis && o.time == q.time;
+        });
+        if (same == prims.end()) { prims.push_back(q); continue; }
+        VividEditBounds &all = same->bounds;
+        all.min_voxel = Vector3i(std::min(all.min_voxel.x, q.bounds.min_voxel.x), std::min(all.min_voxel.y, q.bounds.min_voxel.y), std::min(all.min_voxel.z, q.bounds.min_voxel.z));
+        all.max_voxel = Vector3i(std::max(all.max_voxel.x, q.bounds.max_voxel.x), std::max(all.max_voxel.y, q.bounds.max_voxel.y), std::max(all.max_voxel.z, q.bounds.max_voxel.z));
     }
+}
+
+void VividVoxelEdits::keep_newest(int p_count) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if ((int)prims.size() <= p_count) return;
+    std::stable_sort(prims.begin(), prims.end(), [](const Primitive &a, const Primitive &b) { return a.time < b.time; });
+    prims.erase(prims.begin(), prims.end() - p_count);
 }
 
 void VividVoxelEdits::copy_from(const VividVoxelEdits &p_other) {
@@ -661,62 +677,45 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size) {
 
 
 float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const {
+    // HM-SPIKES: which samples are left is cut_column's answer and nobody else's. This used to walk
+    // the brushes on its own, eight steps down at most: a hill cut into more slices than that
+    // stayed standing as needles, and samples baked out of the brushes were not seen at all.
+    const int cx = (int)std::lround(p_x), cz = (int)std::lround(p_z);
+    const int natural = (int)std::floor(p_height);
+    std::vector<std::pair<int, int>> runs(1, { INT_MIN, natural });
+    cut_column(cx, cz, runs);
+
     std::lock_guard<std::mutex> lock(mutex);
-    float h = p_height;
-    const auto put_down = layers_->empty() ? layers_->end() : layers_->find(column_key((int)std::lround(p_x), (int)std::lround(p_z)));
-    for (int pass = 0; pass < 8; pass++) {
-        bool changed = false;
-        for (const Primitive &q : prims) {
-            // Only where this chunk's copy of the brush was allowed to write (clipped AABB).
-            if (p_x < (float)q.bounds.min_voxel.x || p_x > (float)q.bounds.max_voxel.x ||
-                p_z < (float)q.bounds.min_voxel.z || p_z > (float)q.bounds.max_voxel.z) {
-                continue;
-            }
-            float lo, hi;
-            if (!column_span(q.center, q.half, q.shape, q.inv_basis, p_x, p_z, lo, hi)) continue;
-            if (lo < h - 1e-4f && h <= hi + 1e-4f) {
-                h = lo;
-                changed = true;
-            }
-        }
-        if (!removed().empty()) {
-            const auto it = removed().find(column_key((int)std::lround(p_x), (int)std::lround(p_z)));
-            if (it != removed().end()) {
-                // The sample under a run is air (that is what cut it off), so the next pass
-                // finds the brush that contains it and drops to the real ground.
-                for (const auto &r : it->second) {
-                    // Cave noise can leave the topmost samples of a column empty: allow for that.
-                    if (h >= (float)r.first && h < (float)r.second + 4.0f) { h = (float)(r.first - 1); changed = true; }
-                }
-            }
-        }
-        if (put_down != layers_->end()) {
-            for (const Span &s : put_down->second)
-                if (!s.solid && s.y0 < h - 1e-4f && h <= s.y1 + 1e-4f) { h = s.y0; changed = true; }
-        }
-        if (!changed) break;
+    const auto gone = removed().find(column_key(cx, cz));
+    while (runs.size() > 1 && gone != removed().end()) {
+        // Only solid samples are written down as gone. What cave noise had emptied is not known
+        // here and looks like a thin crust left hanging above the collapse: it is air. A blade may
+        // have passed between the two, so they need not touch.
+        const std::pair<int, int> r = runs.back();
+        if (r.second - r.first > 3 ||
+            std::none_of(gone->second.begin(), gone->second.end(), [&](const auto &g) { return g.second < r.first; })) break;
+        runs.pop_back();
     }
-    if (put_down == layers_->end()) return h;
-    const std::vector<Span> &spans = put_down->second;
-    for (size_t i = 0; i < spans.size(); i++) {
-        if (!spans[i].solid) continue;
-        float top = spans[i].y1;
-        for (int pass = 0; pass < 8; pass++) { // what later edits left of it
-            const float was = top;
-            for (size_t k = i + 1; k < spans.size(); k++)
-                if (!spans[k].solid && spans[k].y0 < top - 1e-4f && top <= spans[k].y1 + 1e-4f) top = spans[k].y0;
-            for (const Primitive &q : prims) {
-                float lo, hi;
-                if ((float)q.time <= spans[i].time || p_x < (float)q.bounds.min_voxel.x || p_x > (float)q.bounds.max_voxel.x ||
-                    p_z < (float)q.bounds.min_voxel.z || p_z > (float)q.bounds.max_voxel.z ||
-                    !column_span(q.center, q.half, q.shape, q.inv_basis, p_x, p_z, lo, hi)) continue;
-                if (lo < top - 1e-4f && top <= hi + 1e-4f) top = lo;
-            }
-            if (top == was) break;
-        }
-        if (top > spans[i].y0) h = std::max(h, top);
+    const int top = runs.back().second;
+    float h = top == natural ? p_height : (float)top + 0.5f, from = -1.0f;
+    const auto put_down = layers_->find(column_key(cx, cz));
+    if (put_down != layers_->end())
+        for (const Span &s : put_down->second)
+            if (s.solid && std::floor(s.y1) == (float)top) { h = s.y1; from = s.time; }
+    // Where between this sample and the next one the surface lies.
+    const float reach = p_x == (float)cx && p_z == (float)cz ? 1.0f : 2.0f; // between columns
+    float cut = 1e9f;
+    for (const Primitive &q : prims) {
+        float lo, hi;
+        if ((float)q.time < from || p_x < (float)q.bounds.min_voxel.x || p_x > (float)q.bounds.max_voxel.x ||
+            p_z < (float)q.bounds.min_voxel.z || p_z > (float)q.bounds.max_voxel.z ||
+            !column_span(q.center, q.half, q.shape, q.inv_basis, p_x, p_z, lo, hi)) continue;
+        if (lo > (float)top - reach + 0.99f && lo < (float)top + reach + 0.01f && hi >= std::min(h, (float)top + 1.0f) - 1e-4f) cut = std::min(cut, lo);
     }
-    return h;
+    if (put_down != layers_->end())
+        for (const Span &s : put_down->second)
+            if (!s.solid && s.time >= from && s.y0 > (float)top - 0.01f && s.y0 < (float)top + 1.01f && s.y1 >= h - 1e-4f) cut = std::min(cut, s.y0);
+    return cut < 1e8f ? (top == natural ? std::min(h, cut) : cut) : h;
 }
 
 void VividVoxelEdits::cut_column(int p_x, int p_z, std::vector<std::pair<int, int>> &r_runs) const {

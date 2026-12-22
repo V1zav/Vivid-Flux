@@ -76,7 +76,7 @@ void VividSparseVoxelChunk::_notification(int p_what) {
         if (VividTerrainChunk *owner = Object::cast_to<VividTerrainChunk>(get_parent())) {
             if (owner->worker_task_count.load() > 0 && terrain_manager) {
                 abort_generation.store(true);
-                terrain_manager->wait_for_workers();
+                terrain_manager->jobs.wait_for_workers();
             }
         }
         // EDIT-PERSIST: before cleanup_voxel_data() clears the store. This node exits the tree

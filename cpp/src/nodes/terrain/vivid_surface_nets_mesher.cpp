@@ -457,17 +457,34 @@ int VividSurfaceNetsMesher::add_border_skirts(MeshData &p_mesh, int p_chunk_size
         const float dz = p.z >= last_cell ? std::max(0.0f, (float)(cs + 0.25f - p.z)) : 0.0f;
         if (dx == 0.0f && dz == 0.0f) return p;
         const Vector3 m = has_n ? n[a] : Vector3(0, 1, 0);
-        const float rise = -(float)(m.x * dx + m.z * dz) / std::max(0.35f, (float)m.y);
-        return p + Vector3(dx, rise - 0.04f, dz);
+        const float up = m.y < 0.0f ? -1.0f : 1.0f;
+        const float rise = -(float)(m.x * dx + m.z * dz) / (up * std::max(0.35f, std::abs((float)m.y)));
+        return p + Vector3(dx, rise - 0.04f * up, dz);
     };
+    // SKIRT-SLIT: a skirt goes into the ground, never into the air. Under a slit's roof that is up,
+    // and in a thin shelf it stops short of the other face: hung straight down by a fixed depth it
+    // closed every slit with a wall one chunk wide.
+    std::unordered_map<int32_t, float> depth_of;
+    for (const auto &e : open) { depth_of.emplace(e.first, p_depth); depth_of.emplace(e.second, p_depth); }
+    std::vector<int32_t> rim;
+    for (const auto &d : depth_of) rim.push_back(d.first);
+    for (auto &d : depth_of) {
+        const float up = has_n && n[d.first].y < 0.0f ? -1.0f : 1.0f;
+        for (const int32_t o : rim) {
+            const float gap = ((float)v[d.first].y - (float)v[o].y) * up;
+            if (gap <= 0.05f || gap >= d.second * 1.1f || !has_n || (float)n[o].y * up > -0.2f) continue;
+            if (std::abs(v[o].x - v[d.first].x) > 1.1f * (float)p_step || std::abs(v[o].z - v[d.first].z) > 1.1f * (float)p_step) continue;
+            d.second = 0.9f * gap;
+        }
+        d.second *= up;
+    }
     std::vector<int32_t> ni;
     ni.reserve(open.size() * 6);
     for (const auto &e : open) {
         // The surface triangle runs a->b; the face across that edge runs b->a.
         int32_t a = e.first, b = e.second;
         const Vector3 ap = lip_pos(a), bp = lip_pos(b);
-        const Vector3 drop(0.0f, p_depth, 0.0f);
-        const int32_t al = add(lowered, a, ap - drop), bl = add(lowered, b, bp - drop);
+        const int32_t al = add(lowered, a, ap - Vector3(0.0f, depth_of[a], 0.0f)), bl = add(lowered, b, bp - Vector3(0.0f, depth_of[b], 0.0f));
         if (ap != v[a] || bp != v[b]) {
             const int32_t ax = add(extended, a, ap), bx = add(extended, b, bp);
             ni.push_back(b); ni.push_back(a); ni.push_back(ax);

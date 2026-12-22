@@ -74,6 +74,23 @@ func _find_hill() -> float:
 				_hill = Vector3(x, rim + 2.0, z)
 	return best
 
+## Saved height files whose border differs from the next chunk's: heights of another world (SAVE-SEED).
+func _torn_borders(world: int) -> int:
+	var dir := "user://saves/worlds/world_%d/chunks/" % world
+	var torn := 0
+	for f in DirAccess.get_files_at(dir):
+		var at := f.get_basename().split("_")
+		var next := dir + "chunk_%d_%s.bin" % [int(at[1]) + 1, at[2]]
+		if not FileAccess.file_exists(next): continue
+		var a := FileAccess.get_file_as_bytes(dir + f).to_float32_array()
+		var b := FileAccess.get_file_as_bytes(next).to_float32_array()
+		var side := int(sqrt(a.size()))
+		for i in side:
+			if absf(a[i * side + side - 1] - b[i * side]) > 0.05:
+				torn += 1
+				break
+	return torn
+
 func _physics_process(_delta: float) -> bool:
 	_t += 1
 	if _t > 200 and _t < 420:
@@ -113,7 +130,8 @@ func _physics_process(_delta: float) -> bool:
 			_snap("hill_down")
 			var far := _bodies().filter(func(n): return Vector2(n.global_position.x - _hill.x, n.global_position.z - _hill.z).length() < 40.0)
 			_check(far.size() >= 1, "the far hilltop breaks off: %d" % far.size())
-			_check(far.size() > 0 and far[0].mass > 1.0e6, "a real hill: %.0f t" % (far[0].mass / 1000.0 if far.size() > 0 else 0.0))
+			var heaviest: float = far.reduce(func(most, n): return maxf(most, n.mass), 0.0) # it may crack as it breaks off
+			_check(heaviest > 1.0e6, "a real hill: %.0f t" % (heaviest / 1000.0))
 			for b in far:
 				_check(b.global_position.y > _ground(b.global_position.x, b.global_position.z) - 3.0, "and lies on far ground")
 			_check(_m.get("ground_materials").size() == 6, "six ground materials")
@@ -136,6 +154,8 @@ func _physics_process(_delta: float) -> bool:
 			_m.set("seed", TEST_SEED + 1)
 		1295:
 			_check(_bodies().is_empty(), "pieces go with their world")
+			for w in [TEST_SEED, TEST_SEED + 1]:
+				_check(_torn_borders(w) == 0, "world %d keeps its own heights: %d torn" % [w, _torn_borders(w)])
 			_m.set("seed", TEST_SEED)
 			_wipe()
 			quit(_failed)

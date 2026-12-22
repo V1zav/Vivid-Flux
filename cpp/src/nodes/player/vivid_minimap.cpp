@@ -79,7 +79,7 @@ void VividMinimap::_build(void *p_userdata) {
         t->result->ready = true;
     }
     memdelete(t); // drops the biome reference before the barrier opens
-    mgr->jobs.workers_in_flight.fetch_sub(1);
+    mgr->jobs.background_in_flight.fetch_sub(1);
 }
 
 // ===== MAIN THREAD =====
@@ -93,7 +93,7 @@ void VividMinimap::_request(VividTerrainManager *p_manager, const Vector2 &p_cen
     t->biome = p_manager->get_biome_data();
     t->centre = p_centre;
     t->result = result;
-    p_manager->jobs.workers_in_flight.fetch_add(1); // released by the worker on every exit
+    p_manager->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
     WorkerThreadPool::get_singleton()->add_native_task(&VividMinimap::_build, t);
 }
 

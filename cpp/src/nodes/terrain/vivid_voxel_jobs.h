@@ -188,9 +188,12 @@ public:
     // thread, there is no window where a task exists but is not counted — which is what makes
     // the destructor's wait a real barrier rather than a hope.
     std::atomic<int> workers_in_flight{0};
+    // Workers that own a copy of all they read (debris, far land, minimap). Only the teardown of the
+    // manager waits for them: a chunk that leaves the world must not (EVICT-WAIT).
+    std::atomic<int> background_in_flight{0};
     // Blocks (bounded) until workers_in_flight reaches 0. Called from the destructor before
     // any chunk, sparse layer or queue a worker may still be holding is torn down.
-    void wait_for_workers(uint32_t p_timeout_ms = 3000);
+    void wait_for_workers(uint32_t p_timeout_ms = 3000, bool p_background = false);
 
     // P0-LIFE: Deferred sparse_voxel_chunk free — chunks whose cleanup_resources
     // was deferred because worker_task_count > 0. Drained each frame.

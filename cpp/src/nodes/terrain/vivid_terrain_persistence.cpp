@@ -17,13 +17,23 @@ void VividTerrainPersistence::init(VividWorldSaveSystem *p_save_system) {
     save_system_ref = p_save_system;
 }
 
-void VividTerrainPersistence::enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data) {
+void VividTerrainPersistence::enqueue_save_job(int seed, const Vector2i &coords, const PackedFloat32Array &data) {
     std::lock_guard<std::mutex> lock(deferred_job_queue_mutex);
     DeferredJob job;
     job.type = DeferredJob::SAVE_CHUNK;
+    job.seed = seed;
     job.coords = coords;
     job.height_data = data;
     deferred_job_queue.push_back(job);
+}
+
+void VividTerrainPersistence::drop_save_jobs(int seed) {
+    std::lock_guard<std::mutex> lock(deferred_job_queue_mutex);
+    for (List<DeferredJob>::Element *E = deferred_job_queue.front(); E;) {
+        List<DeferredJob>::Element *next = E->next();
+        if (E->get().type == DeferredJob::SAVE_CHUNK && E->get().seed == seed) deferred_job_queue.erase(E);
+        E = next;
+    }
 }
 
 void VividTerrainPersistence::enqueue_cleanup_job(const Vector2i &coords) {
@@ -34,7 +44,7 @@ void VividTerrainPersistence::enqueue_cleanup_job(const Vector2i &coords) {
     deferred_job_queue.push_back(job);
 }
 
-void VividTerrainPersistence::process_deferred_jobs(int seed, bool p_burst) {
+void VividTerrainPersistence::process_deferred_jobs(bool p_burst) {
     const int budget = p_burst ? INT_MAX : MAX_DEFERRED_JOBS_PER_FRAME;
     List<DeferredJob> local_jobs;
     {
@@ -50,7 +60,7 @@ void VividTerrainPersistence::process_deferred_jobs(int seed, bool p_burst) {
         switch (job.type) {
             case DeferredJob::SAVE_CHUNK:
                 if (save_system_ref) {
-                    save_system_ref->save_chunk(seed, job.coords, job.height_data);
+                    save_system_ref->save_chunk(job.seed, job.coords, job.height_data);
                 }
                 break;
             case DeferredJob::CLEANUP_CHUNK:
