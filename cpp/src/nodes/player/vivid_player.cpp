@@ -39,7 +39,8 @@ using namespace godot;
 static const float DEBUG_SPHERE_RADIUS = 4.0f;
 // Cut planes must be at least ~1.6 m thick: the world is sampled every metre, and a thinner slab
 // slips between the samples in places, which is what made the old blade cut ragged.
-static const Vector3 DEBUG_BLADE_HALF_EXTENTS = Vector3(0.9f, 7.0f, 8.0f);
+static const Vector2 DEBUG_BLADE_HALF = Vector2(45.0f, 40.0f); // along, deep
+static const float DEBUG_BLADE_MOMENTUM = 2.0e7f;
 static const Vector2 DEBUG_FELL_HALF = Vector2(75.0f, 75.0f);
 static const float DEBUG_FELL_MOMENTUM = 3.0e8f; // kg m/s: 2 m/s to a hilltop of 150 000 t
 static const float DEBUG_FELL_SLANT_DEG = 24.0f;
@@ -611,16 +612,17 @@ void VividPlayer::_debug_deform(DebugCut p_cut) {
 
     if (p_cut != CUT_SPHERE) {
         const Basis view = camera ? camera->get_global_transform().basis : get_global_transform().basis;
+        const Vector3 up = get_up_direction();
         Vector3 forward = -view.get_column(2);
-        if (p_cut == CUT_BLADE) { // a slit along the line of sight
-            terrain_manager->deform_box(point + forward * (DEBUG_BLADE_HALF_EXTENTS.z - 2.0f), DEBUG_BLADE_HALF_EXTENTS, view);
+        forward = forward - up * forward.dot(up);
+        forward = forward.length_squared() > 1e-4f ? forward.normalized() : -get_global_transform().basis.get_column(2);
+        Vector3 right = forward.cross(up).normalized();
+        if (p_cut == CUT_BLADE) { // straight down, away from the one who strikes
+            terrain_manager->deform_blade(point + forward * (DEBUG_BLADE_HALF.x - 4.0f), DEBUG_BLADE_HALF,
+                                          Basis(forward, right, forward.cross(right)), forward * DEBUG_BLADE_MOMENTUM);
         } else {
             // A wide sheet through the hill, level or tilted to one side like a sword stroke, so
             // that what is above it slides off.
-            const Vector3 up = get_up_direction();
-            forward = forward - up * forward.dot(up);
-            forward = forward.length_squared() > 1e-4f ? forward.normalized() : -get_global_transform().basis.get_column(2);
-            Vector3 right = forward.cross(up).normalized();
             if (p_cut == CUT_SLANT) right = right.rotated(forward, Math::deg_to_rad(DEBUG_FELL_SLANT_DEG));
             // A hill bulges towards the player on both sides of the point aimed at: start before
             // it, or the flanks stay attached.

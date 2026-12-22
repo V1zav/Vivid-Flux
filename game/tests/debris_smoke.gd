@@ -133,7 +133,7 @@ func _physics_process(_delta: float) -> bool:
 			_snap("hill_down")
 			var far := _bodies().filter(func(n): return Vector2(n.global_position.x - _hill.x, n.global_position.z - _hill.z).length() < 40.0)
 			_check(far.size() >= 1, "the far hilltop breaks off: %d" % far.size())
-			var heaviest: float = far.reduce(func(most, n): return maxf(most, n.mass), 0.0) # it may crack as it breaks off
+			var heaviest: float = far.reduce(func(all, n): return all + n.mass, 0.0) # it cracks as it lands
 			_check(heaviest > 1.0e6, "a real hill: %.0f t" % (heaviest / 1000.0))
 			for b in far:
 				_check(b.global_position.y > _ground(b.global_position.x, b.global_position.z) - 3.0, "and lies on far ground")

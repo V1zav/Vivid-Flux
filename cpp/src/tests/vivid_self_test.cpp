@@ -329,6 +329,37 @@ void test_edits_primitives() {
         back.bake_primitives();
         check(back.blades().size() == 1, "edits.blade_survives_bake");
     }
+    // FISSURE: the three readers agree on a crack that runs slanting to the lattice, and it closes with depth.
+    {
+        VividVoxelEdits crack;
+        const Vector3 along = Vector3(1, 0, 0.6f).normalized();
+        crack.carve_wedge(Vector3(0, 40, 0), Vector3(9, 1.4f, 12), Basis(along, Vector3(0, 1, 0).cross(along), Vector3(0, 1, 0)));
+        constexpr int N = 41, H = 41;
+        std::vector<float> d((size_t)N * N * H);
+        const Vector3 from(-20, 10, -20);
+        for (int z = 0; z < N; z++) for (int y = 0; y < H; y++) for (int x = 0; x < N; x++) d[(size_t)(z * H + y) * N + x] = 40.3f - (10.0f + (float)y);
+        crack.apply_to_grid(d.data(), N, H, from, 1.0f);
+        int wrong = 0, open_top = 0, open_low = 0;
+        float off = 0.0f;
+        for (int z = 1; z < N - 1; z++)
+            for (int x = 1; x < N - 1; x++) {
+                std::vector<std::pair<int, int>> runs(1, { 10, 40 });
+                crack.cut_column(x - 20, z - 20, runs);
+                int top = 9;
+                for (int y = 0; y < H; y++) {
+                    const bool solid = d[(size_t)(z * H + y) * N + x] >= 0.0f;
+                    bool listed = false;
+                    for (const auto &r : runs) listed = listed || (10 + y >= r.first && 10 + y <= r.second);
+                    wrong += solid != listed && 10 + y <= 40;
+                    if (solid) top = 10 + y;
+                    open_top += !solid && 10 + y == 39;
+                    open_low += !solid && 10 + y == 30;
+                }
+                off = std::max(off, std::abs(crack.carve_height((float)(x - 20), (float)(z - 20), 40.3f) - (float)top - 0.5f));
+            }
+        std::snprintf(buf, sizeof(buf), "wrong %d, open %d at the top, %d ten metres down, height off by %.2f", wrong, open_top, open_low, off);
+        check(wrong == 0 && open_top > open_low && open_low > 12 && off <= 0.6f, "edits.fissure", buf);
+    }
     // STATICS: a shelf `length` m out of a wall, `thick` m thick; a bridge is held at both ends.
     {
         using namespace vivid_statics;

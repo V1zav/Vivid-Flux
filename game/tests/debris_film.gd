@@ -215,6 +215,12 @@ func _plan(what: String) -> void:
 			_high = 30.0
 			_blade(0.3, _hill - Vector3(0, 15, 0), Vector2(75, 75), Basis(Vector3(0, 0, 1), deg_to_rad(-24.0)), _toward * 3e8)
 			_limit = 20.0
+		"crack": # a blade straight down into solid ground, away from the viewer
+			_focus = _on(38.0)
+			_dist = 34.0
+			_high = 24.0
+			_blade(0.3, _on(38.0), Vector2(45, 40), Basis(side, _toward, side.cross(_toward)), side * 2e7)
+			_limit = 9.0
 		"topflat": # the wide level cut (N)
 			_focus = _hill - Vector3(0, 3, 0)
 			_blade(0.3, _hill - Vector3(0, 6, 0), Vector2(75, 75), Basis(), side * 3e8)

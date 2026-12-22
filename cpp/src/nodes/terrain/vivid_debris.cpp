@@ -331,8 +331,9 @@ void VividDebris::_crack(const Solid &g, const StrikeTask &p_task, const std::ve
     if (p_changed && p_task.spec.shard_size > 0.0f) {
         int32_t base = 1;
         for (const Hit &h : p_hits) {
-            if (h.shape != VividTerrainManager::BRUSH_SPHERE) continue;
-            const float reach = h.extents.x * 2.2f;
+            const bool landed = h.shape == BRUSH_CRACK; // all through, h.extents.x = how many shards
+            if (!landed && h.shape != VividTerrainManager::BRUSH_SPHERE) continue;
+            const float reach = landed ? (float)(sx + sy) * 1.5f : h.extents.x * 2.2f;
             const Vector3 c = h.centre - origin;
             const int x0 = std::max(1, (int)std::floor(c.x - reach)), x1 = std::min(sx - 2, (int)std::ceil(c.x + reach));
             const int y0 = std::max(1, (int)std::floor(c.y - reach)), y1 = std::min(sy - 2, (int)std::ceil(c.y + reach));
@@ -340,7 +341,7 @@ void VividDebris::_crack(const Solid &g, const StrikeTask &p_task, const std::ve
             int64_t inside = 0;
             for (int pass = 0; pass < 2; pass++) {
                 // Never more shards than there may be bodies.
-                const float cell = std::max(p_task.spec.shard_size, std::cbrt((float)inside / (0.7f * (float)MAX_NEW_PIECES)));
+                const float cell = std::max(p_task.spec.shard_size, std::cbrt((float)inside / (landed ? h.extents.x : 0.7f * (float)MAX_NEW_PIECES)));
                 const int across = (int)std::ceil(2.0f * reach / cell) + 4;
                 for (int z = z0; z <= z1; z++)
                     for (int y = y0; y <= y1; y++)
@@ -392,6 +393,7 @@ void VividDebris::_strike(void *p_userdata) {
     auto marks = std::make_shared<VividVoxelEdits>();
     marks->copy_from(*t->marks);
     for (const Hit &h : t->hits) {
+        if (h.shape == BRUSH_CRACK) { cracked = true; continue; }
         if (h.shape == VividTerrainManager::BRUSH_BLADE) { marks->part(h.centre, Vector2(h.extents.x, h.extents.z), h.basis, VividEditBounds(), h.time); continue; }
         eating.push_back(h);
         if (h.shape == VividTerrainManager::BRUSH_SPHERE) { // a blast bites a small piece and throws it, it does not evaporate it
@@ -1284,11 +1286,13 @@ void VividDebris::_dispatch() {
 
     // Snapshot of the edited chunks under the cut and of the edited ones they touch: a hanging
     // piece consists of columns with edits below it, so it cannot reach past them.
+    std::vector<VividBlow> struck_by;
     std::vector<Vector2i> open;
     std::vector<Region> later;
     for (const Region &r : pending) {
         if (t->regions.size() >= 32) { later.push_back(r); continue; }
         t->regions.push_back(r);
+        if (r.blow.half.x > 0.0f) struck_by.push_back(r.blow);
         for (int z = floor_div(r.lo.y, cs); z <= floor_div(r.hi.y, cs); z++)
             for (int x = floor_div(r.lo.x, cs); x <= floor_div(r.hi.x, cs); x++) open.push_back(Vector2i(x, z));
     }
@@ -1305,6 +1309,7 @@ void VividDebris::_dispatch() {
     if (!open.empty() && (int)t->chunks.size() >= MAX_SNAPSHOT_CHUNKS) VIVID_ERR("[DEBRIS] a cut spans more than ", MAX_SNAPSHOT_CHUNKS, " edited chunks: what hangs past them is not seen");
 
     in_flight = true;
+    blades.swap(struck_by);
     task_seed = manager->seed;
     manager->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
     WorkerThreadPool::get_singleton()->add_native_task(&VividDebris::_search, t.release());
@@ -1320,6 +1325,12 @@ void VividDebris::_apply() {
         if (task_seed == manager->seed) for (auto &step : result_slides) slides.push_back(std::move(step));
         result_slides.clear();
     }
+    if (task_seed == manager->seed && !blades.empty()) {
+        int64_t freed = 0;
+        for (const Built &p : parts) freed += p.samples;
+        for (const VividBlow &b : blades) if ((float)freed < 0.2f * b.half.x * b.half.y) manager->fissures.open(b);
+    }
+    blades.clear();
     if (task_seed != manager->seed || parts.empty()) { in_flight = false; return; }
     spawning = std::move(parts);
     spawn_next = 0;
@@ -1583,6 +1594,11 @@ void VividDebris::_smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, 
         look->set_global_transform(p_piece.before.interpolate_with(p_piece.now, p_fraction));
 }
 
+float VividDebris::_crack_speed(const Piece &p_piece) {
+    if (p_piece.samples < CRACK_SAMPLES || p_piece.spec.merges || p_piece.spec.shard_size <= 0.0f || p_piece.spec.strength <= 0.0f) return 1e9f;
+    return 5.0f * std::sqrt(p_piece.spec.strength) * std::pow(10.0f / MAX(3.0f, p_piece.radius), 0.3f);
+}
+
 void VividDebris::process(double delta) {
     if (manager->shutting_down.load() || manager->biome_data.is_null()) return;
     VIVID_PROF_SCOPE(DEBRIS);
@@ -1671,6 +1687,20 @@ void VividDebris::process(double delta) {
                     _dispatch_stamp(p, body->get_global_transform(), false, depth);
                 }
                 if (p.spec.merges && p.speed - speed > 1.5f) p.fell = true;
+                p.crack_pause -= 1.0f / 60.0f;
+                const float crack = _crack_speed(p);
+                if (p.speed - speed > crack && p.crack_pause <= 0.0f && !p.striking && p.hits.empty() && (int)pieces.size() < MAX_PIECES * 3 / 4) {
+                    p.crack_pause = 0.8f;
+                    const Transform3D xf = body->get_global_transform();
+                    Hit h;
+                    h.shape = BRUSH_CRACK;
+                    h.centre = p.centre + xf.basis.xform_inv(p.heading * 0.6f * p.radius); // where it hit
+                    h.extents.x = CLAMP(2.0f + 4.0f * ((p.speed - speed) / crack - 1.0f), 2.0f, 9.0f);
+                    h.time = manager->world_time;
+                    p.hits.push_back(h);
+                    VIVID_LOG("[DEBRIS] ", p.samples, " m3 lands at ", p.speed, " m/s and cracks");
+                }
+                p.heading = body->get_linear_velocity().normalized();
                 p.speed = speed;
                 p.wake_pause -= 1.0f / 60.0f;
                 if (speed > 0.6f && p.wake_pause <= 0.0f) {

@@ -39,6 +39,8 @@ struct VividBlow {
     Vector3 at, momentum;  // kg m/s given to whatever the blow frees
     float burst = 0.0f;    // the same, away from `at`
     float reach = 0.0f;    // metres, of the burst
+    Vector2 half;          // of the blade that struck, centred at `at`; zero = no blade
+    Basis basis;
 };
 
 // ISLANDS: what a cut leaves hanging in the air falls (2026-12-22).
@@ -96,6 +98,8 @@ private:
     static constexpr uint64_t SPAWN_BUDGET_USEC = 2000; // bodies made per frame, at least one
     // SETTLE: a piece this slow for this long becomes static. Jolt keeps a whole heap awake while
     // any body in it twitches: 48 stacked pieces cost 5-20 ms per physics step, for good.
+    // LANDING: a big piece that hits the ground hard breaks. How hard: stronger and smaller ones bear more.
+    static constexpr int CRACK_SAMPLES = 60, BRUSH_CRACK = -1;
     static constexpr float SETTLE_SPEED = 0.25f, SETTLE_SPIN = 0.1f, SETTLE_SECONDS = 0.6f;
     static constexpr double RELEASE_TIMEOUT = 4.0;
     static constexpr float STIR_SECONDS = 3.0f; // at most, if the edit does not reach the collider
@@ -178,8 +182,9 @@ private:
         bool striking = false; // a worker is cutting it
         bool stamping = false; // a worker is working out its heap or its print
         bool merging = false;  // the land has it; the body goes once the land shows it
+        Vector3 heading; // of its last move
         bool no_merge = false, fell = false; // fell: it has hit something hard
-        float merge_wait = 0.0f;
+        float merge_wait = 0.0f, crack_pause = 0.5f;
         int merge_tries = 0;
         Vector3 spin;
         std::vector<VividBlow> blows; // to be felt when it is let go
@@ -220,6 +225,7 @@ private:
     void _settle(Piece &p_piece, RigidBody3D *p_body, bool p_on);
     // What the blows do to a body here: velocity and spin. False if it is not worth waking it.
     static bool _thrown(const std::vector<VividBlow> &p_blows, const Vector3 &p_at, float p_mass, float p_radius, float p_softness, Vector3 &r_velocity, Vector3 &r_spin);
+    static float _crack_speed(const Piece &p_piece);
     bool _seen(const Piece &p_piece) const; // could the player see it go?
     bool _in_ground(const RigidBody3D *p_body) const;
     void _let_go(Piece &p_piece, RigidBody3D *p_body);
@@ -246,6 +252,7 @@ private:
     float ground_timer = 0.0f;
     double remove_ms = 0.0; // last removal from the terrain, for the slow-frame log
     int task_seed = 0;
+    std::vector<VividBlow> blades; // of the search in flight: FISSURE if they free nothing
     bool in_flight = false;
 
     std::mutex result_mutex;

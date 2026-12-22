@@ -126,7 +126,10 @@ std::vector<int> broken_parts(const std::vector<Slab> &p_slabs, std::vector<Join
 }
 
 bool slump(SoilMap &r_soil, std::vector<int64_t> &r_open, int p_passes, const std::function<Soil(int, int)> &p_column) {
-    static const int STEP[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+    // Eight ways and all columns at once: one after another, or four ways only, it runs down in ribs.
+    static const int STEP[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } };
+    struct Move { int64_t from, to; float amount; };
+    std::vector<Move> moves;
     const auto cell = [&](int x, int z) -> Soil & {
         const auto at = r_soil.find(soil_key(x, z));
         if (at != r_soil.end()) return at->second;
@@ -140,25 +143,32 @@ bool slump(SoilMap &r_soil, std::vector<int64_t> &r_open, int p_passes, const st
         next.clear();
         queued.clear();
         const auto wake = [&](int x, int z) { if (queued.emplace(soil_key(x, z), 1).second) next.push_back(soil_key(x, z)); };
+        moves.clear();
         for (const int64_t key : r_open) {
             const int x = (int)(key >> 32), z = (int)(int32_t)(uint32_t)key;
-            cell(x, z);
-            for (const auto &s : STEP) cell(x + s[0], z + s[1]); // all there before a reference is held
-            Soil &from = r_soil.at(key);
-            bool moved = false;
-            for (const auto &s : STEP) {
-                Soil &to = r_soil.at(soil_key(x + s[0], z + s[1]));
-                const float holds = std::max(from.slope, std::abs(from.natural - to.natural) + 0.05f);
-                const float move = std::min(from.top - from.hard, 0.25f * (from.top - to.top - holds));
-                if (move <= 0.02f) continue;
-                from.top -= move;
-                to.top += move;
-                moved = true;
-                wake(x + s[0], z + s[1]);
+            const Soil from = cell(x, z);
+            float over[8], all = 0.0f, most = 0.0f;
+            for (int k = 0; k < 8; k++) {
+                const Soil &to = cell(x + STEP[k][0], z + STEP[k][1]);
+                const float far = k < 4 ? 1.0f : 1.41421356f;
+                const float holds = std::max(from.slope * far, std::abs(from.natural - to.natural) + 0.05f);
+                over[k] = std::max(0.0f, from.top - to.top - holds) / far;
+                all += over[k];
+                most = std::max(most, over[k]);
             }
-            if (!moved) continue;
-            wake(x, z);
-            for (const auto &s : STEP) wake(x + s[0], z + s[1]); // what stood above it
+            const float run = std::min(from.top - from.hard, 0.4f * most);
+            if (run <= 0.02f) continue;
+            for (int k = 0; k < 8; k++)
+                if (over[k] > 0.0f) moves.push_back({ key, soil_key(x + STEP[k][0], z + STEP[k][1]), run * over[k] / all });
+        }
+        for (const Move &m : moves) {
+            r_soil.at(m.from).top -= m.amount;
+            r_soil.at(m.to).top += m.amount;
+            for (const int64_t key : { m.from, m.to }) { // and what stood above it
+                const int x = (int)(key >> 32), z = (int)(int32_t)(uint32_t)key;
+                if (key == m.to) { wake(x, z); continue; }
+                for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) wake(x + dx, z + dz);
+            }
         }
         r_open.swap(next);
     }

@@ -127,6 +127,14 @@ public:
                          const VividEditBounds &p_clip = VividEditBounds(), double p_time = 0.0);
     std::vector<Blade> blades() const;
 
+    // FISSURE: a stretch of a crack. Basis: along, across, out of the ground. Half extents: length,
+    // width at the surface, depth; p_center is on the surface and as much is cut above it.
+    // Narrows to WEDGE_TIP at the bottom, or it would slip between the samples.
+    static VividEditBounds wedge_bounds(const Vector3 &p_center, const Vector3 &p_half, const Basis &p_basis);
+    VividEditBounds carve_wedge(const Vector3 &p_center, const Vector3 &p_half, const Basis &p_basis,
+                                const VividEditBounds &p_clip = VividEditBounds(), double p_time = 0.0);
+    static constexpr float WEDGE_TIP = 0.55f;
+
     // Slumped pit in loose ground: everything above a cone of the given slope opening upwards
     // from p_apex, up to p_height above it (ground that cannot stand steeper slides in).
     VividEditBounds carve_cone(const Vector3 &p_apex, float p_slope, float p_height,
@@ -301,7 +309,7 @@ private:
     // min() is what makes repeated overlapping brushes idempotent and order-independent.
     void carve_at(int x, int y, int z, float v);
 
-    enum PrimShape : uint32_t { PRIM_SPHERE = 0, PRIM_BOX = 1, PRIM_CONE = 2, PRIM_BLADE = 3 };
+    enum PrimShape : uint32_t { PRIM_SPHERE = 0, PRIM_BOX = 1, PRIM_CONE = 2, PRIM_BLADE = 3, PRIM_WEDGE = 4 };
     struct Primitive {
         uint32_t shape = PRIM_SPHERE;
         Vector3 center;
@@ -316,6 +324,8 @@ private:
         // piece that had been cut free.
         static constexpr float SKIN = 0.002f;
         float cut(const Vector3 &p) const { return sdf(p) - SKIN; }
+        // [lo, hi] of world Y the brush covers in a column.
+        bool span(float x, float z, float &lo, float &hi) const;
         Blade blade() const { return { center, basis.get_column(1), basis.get_column(0), basis.get_column(2), half.x, half.z, time }; }
         bool same_as(const Primitive &o) const;
     };

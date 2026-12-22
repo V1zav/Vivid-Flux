@@ -22,6 +22,7 @@
 
 #include "vivid_collision_manager.h"
 #include "vivid_debris.h"
+#include "vivid_fissures.h"
 #include "vivid_far_terrain.h"
 #include <functional>
 #include "vivid_terrain_persistence.h"
@@ -164,6 +165,7 @@ public:
     VividCollisionManager collision_mgr;
     VividTerrainPersistence persistence;
     VividDebris debris;          // pieces a cut left hanging: they fall (ISLANDS)
+    VividFissures fissures;     // cracks blades leave (FISSURE)
     VividFarTerrain far_terrain; // the horizon beyond the streamed chunks (FAR-SHELL)
     // Seed changes, reconfiguration, wholesale clears and the editor's static grid. Everything
     // that discards and rebuilds the WHOLE world, as opposed to the per-frame streaming cycle.
@@ -203,10 +205,12 @@ public:
     // column 1 of p_basis, p_half its reach along columns 0 and 2. p_momentum (kg m/s) goes to what it
     // frees: 3e8 pushes a hilltop, 1e6 a house.
     void deform_blade(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis, const Vector3 &p_momentum = Vector3());
+    // One stretch of a crack (FISSURE): half length, half width at the surface, depth.
+    void deform_wedge(const Vector3 &p_at, const Vector3 &p_half, const Basis &p_basis) { _apply_brush(BRUSH_WEDGE, p_at, p_half, p_basis); }
 
     // Takes broken-off samples out of every chunk that samples them, and remeshes those chunks.
     void remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
-    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_BLADE = 2 };
+    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_BLADE = 2, BRUSH_WEDGE = 3 };
     // Ground put down or pressed in by a piece that landed (EDIT-LAYER).
     void add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers);
     // Top of the ground with the player's edits, as a height field (no tunnels). Main thread.

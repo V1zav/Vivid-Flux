@@ -78,6 +78,7 @@ VividTerrainManager::VividTerrainManager() {
     jobs.init(this);
     lifecycle.init(this);
     far_terrain.init(this);
+    fissures.init(this);
     debris.init(this);
     persistence.init(save_system);
 }
@@ -338,6 +339,7 @@ void VividTerrainManager::_process(double delta) {
     collision_mgr.process_voxel_colliders(get_player_position());
     far_terrain.process(get_player_position());
     debris.process(delta);
+    fissures.process(delta);
 }
 
 void VividTerrainManager::_editor_follow_save(double delta) {
@@ -691,6 +693,7 @@ void VividTerrainManager::set_seed(int p_seed) {
     persist_all_voxel_edits();
     _save_world_clock();
 
+    fissures.clear();
     debris.clear(); // pieces of the old world
     seed = p_seed;
     _current_seed = new_seed;
@@ -1055,6 +1058,7 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
     // that reach is not something you can read off the half-extents.
     const VividEditBounds brush = p_shape == BRUSH_BLADE ? VividVoxelEdits::blade_bounds(p_center, Vector2(p_extents.x, p_extents.z), p_basis) : (p_shape == BRUSH_BOX)
         ? VividVoxelEdits::box_bounds(p_center, p_extents, p_basis)
+        : p_shape == BRUSH_WEDGE ? VividVoxelEdits::wedge_bounds(p_center, p_extents, p_basis)
         : VividVoxelEdits::sphere_bounds(p_center, p_extents.x);
     if (!brush.valid) return;
 
@@ -1070,11 +1074,12 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
     const int touched = _edit_chunks(Vector2i(brush.min_voxel.x, brush.min_voxel.z), Vector2i(brush.max_voxel.x, brush.max_voxel.z), required_floor,
         [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) {
             if (p_shape == BRUSH_BOX) return r_edits.carve_box(p_center, p_extents, p_basis, p_region, world_time);
+            if (p_shape == BRUSH_WEDGE) return r_edits.carve_wedge(p_center, p_extents, p_basis, p_region, world_time);
             if (p_shape == BRUSH_BLADE) return r_edits.part(p_center, Vector2(p_extents.x, p_extents.z), p_basis, p_region, world_time);
             return r_edits.carve_sphere(p_center, p_extents.x, p_region, world_time);
         }, p_shape != BRUSH_BLADE);
 
-    debris.strike(p_shape, p_center, p_extents, p_basis, world_time, p_blow); // pieces already broken off
+    if (p_shape != BRUSH_WEDGE) debris.strike(p_shape, p_center, p_extents, p_basis, world_time, p_blow); // pieces already broken off
     if (touched > 0) {
         debris.request_check(Vector2i(brush.min_voxel.x, brush.min_voxel.z), Vector2i(brush.max_voxel.x, brush.max_voxel.z), p_blow);
     }
@@ -1216,7 +1221,9 @@ void VividTerrainManager::deform_blade(const Vector3 &p_center, const Vector2 &p
     VividBlow blow;
     blow.at = p_center;
     blow.momentum = p_momentum;
-    _apply_brush(BRUSH_BLADE, p_center, Vector3(p_half.x, 0.0f, p_half.y), p_basis.orthonormalized(), blow);
+    blow.half = p_half;
+    blow.basis = p_basis.orthonormalized();
+    _apply_brush(BRUSH_BLADE, p_center, Vector3(p_half.x, 0.0f, p_half.y), blow.basis, blow);
 }
 
 void VividTerrainManager::queue_voxelize_chunk(const Vector2i &coords, bool p_force) {
@@ -1322,6 +1329,7 @@ void VividTerrainManager::begin_shutdown() {
     // Stop producing work.
     jobs.clear_queues();
     collision_mgr.clear_voxel_colliders();
+    fissures.clear();
     debris.clear();
     generator.pregen_queue.clear();
 
@@ -1400,6 +1408,9 @@ void VividTerrainManager::begin_shutdown() {
 // ========================================================================
 
 void VividTerrainManager::_bind_methods() {
+    // FISSURE: a stretch of a crack has opened. For what the blow leaves in it: sparks, lava, wind.
+    ADD_SIGNAL(MethodInfo("fissure_opened", PropertyInfo(Variant::VECTOR3, "at"), PropertyInfo(Variant::VECTOR3, "along"),
+                          PropertyInfo(Variant::VECTOR3, "normal"), PropertyInfo(Variant::FLOAT, "width"), PropertyInfo(Variant::FLOAT, "depth")));
     ClassDB::bind_method(D_METHOD("pregenerate_world", "center_position"), &VividTerrainManager::pregenerate_world);
     ClassDB::bind_method(D_METHOD("spawn_all_cached_chunks"), &VividTerrainManager::spawn_all_cached_chunks);
     ClassDB::bind_method(D_METHOD("_spawn_batch"), &VividTerrainManager::_spawn_batch);

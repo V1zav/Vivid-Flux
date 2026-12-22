@@ -180,6 +180,48 @@ VividEditBounds VividVoxelEdits::carve_box(const Vector3 &p_center, const Vector
     return b;
 }
 
+// ===== FISSURE =====
+
+VividEditBounds VividVoxelEdits::wedge_bounds(const Vector3 &p_center, const Vector3 &p_half, const Basis &p_basis) {
+    return box_bounds(p_center, Vector3(p_half.x, std::max(p_half.y, WEDGE_TIP), p_half.z), p_basis);
+}
+
+VividEditBounds VividVoxelEdits::carve_wedge(const Vector3 &p_center, const Vector3 &p_half, const Basis &p_basis,
+                                            const VividEditBounds &p_clip, double p_time) {
+    VividEditBounds b = wedge_bounds(p_center, p_half, p_basis);
+    if (!clip_to(b, p_clip)) return b;
+    Primitive prim;
+    prim.shape = PRIM_WEDGE;
+    prim.center = p_center;
+    prim.half = Vector3(p_half.x, std::max(p_half.y, WEDGE_TIP), p_half.z);
+    prim.basis = p_basis;
+    prim.inv_basis = p_basis.inverse();
+    prim.bounds = b;
+    prim.time = p_time;
+    std::lock_guard<std::mutex> lock(mutex);
+    add_primitive(prim);
+    return b;
+}
+
+bool VividVoxelEdits::Primitive::span(float x, float z, float &lo, float &hi) const {
+    if (!column_span(center, half, shape, inv_basis, x, z, lo, hi)) return false;
+    if (shape != PRIM_WEDGE) return true;
+    // The box round it, narrowed to where it really is: one unbroken stretch in any column.
+    const auto in = [&](float y) { return sdf(Vector3(x, y, z)) <= 0.0f; };
+    const float a0 = lo, b0 = hi, step = 0.25f;
+    float a = lo, b = hi;
+    while (a <= b && !in(a)) a += step;
+    if (a > b) return false;
+    while (b > a && !in(b)) b -= step;
+    for (int k = 0; k < 2; k++) { // the ends to a centimetre
+        float out = k == 0 ? std::max(a0, a - step) : std::min(b0, b + step), inside = k == 0 ? a : b;
+        if (in(out)) inside = out;
+        for (int i = 0; i < 5 && out != inside; i++) { const float m = 0.5f * (out + inside); (in(m) ? inside : out) = m; }
+        (k == 0 ? lo : hi) = inside;
+    }
+    return true;
+}
+
 // ===== BLADE =====
 
 VividEditBounds VividVoxelEdits::blade_bounds(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis) {
@@ -545,6 +587,11 @@ float VividVoxelEdits::Primitive::sdf(const Vector3 &p) const {
         const float n = std::sqrt(1.0f + half.x * half.x);
         return std::max((std::sqrt(dx * dx + dz * dz) * half.x - y) / n, y - half.y);
     }
+    if (shape == PRIM_WEDGE) {
+        const Vector3 q = inv_basis.xform(p - center);
+        const float wide = WEDGE_TIP + (half.y - WEDGE_TIP) * std::clamp(1.0f + q.z / half.z, 0.0f, 1.0f);
+        return std::max(std::abs(q.y) - wide, std::max(std::abs(q.x) - half.x, std::abs(q.z) - half.z));
+    }
     if (shape == PRIM_BOX || shape == PRIM_BLADE) return sdf_box_local(inv_basis.xform(p - center), half);
     return sdf_sphere(p, center, half.x);
 }
@@ -784,7 +831,7 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
     for (uint32_t i = 0; i < prim_count; i++) {
         Primitive q;
         q.shape = get<uint32_t>(p);
-        if (q.shape > PRIM_BLADE) return false;
+        if (q.shape > PRIM_WEDGE) return false;
         for (int k = 0; k < 3; k++) q.center[k] = get<float>(p);
         for (int k = 0; k < 3; k++) q.half[k] = get<float>(p);
         for (int r = 0; r < 3; r++)
@@ -895,7 +942,7 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
         }
         if ((float)q.time < from || p_x < (float)q.bounds.min_voxel.x || p_x > (float)q.bounds.max_voxel.x ||
             p_z < (float)q.bounds.min_voxel.z || p_z > (float)q.bounds.max_voxel.z ||
-            !column_span(q.center, q.half, q.shape, q.inv_basis, p_x, p_z, lo, hi)) continue;
+            !q.span(p_x, p_z, lo, hi)) continue;
         if (lo > (float)top - reach + 0.99f && lo < (float)top + reach + 0.01f && hi >= std::min(h, (float)top + 1.0f) - 1e-4f) cut = std::min(cut, lo);
     }
     if (put_down != layers_->end())
