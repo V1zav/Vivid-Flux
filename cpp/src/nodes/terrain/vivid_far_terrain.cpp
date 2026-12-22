@@ -9,6 +9,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <vector>
 
 using namespace godot;
@@ -18,6 +20,14 @@ struct VividFarTerrain::Task {
     Ref<VividBiomeData> biome;
     Vector2i center;
     int chunk_size = 32;
+    std::map<std::pair<int, int>, std::shared_ptr<const VividVoxelEdits>> edits;
+
+    float height(float p_x, float p_z) const {
+        const float h = biome->calculate_height(p_x, p_z);
+        if (edits.empty()) return h;
+        const auto it = edits.find({ (int)std::floor(p_x / (float)chunk_size), (int)std::floor(p_z / (float)chunk_size) });
+        return it == edits.end() ? h : it->second->carve_height(p_x, p_z, h);
+    }
 };
 
 namespace {
@@ -29,14 +39,15 @@ struct Shell {
 };
 
 // One square tile: SEG x SEG quads plus a skirt that hides the step to any neighbour.
-void add_tile(Shell &r, const VividBiomeData *p_biome, float p_x, float p_z, float p_size, int p_seg,
+template <typename Heights>
+void add_tile(Shell &r, const Heights &p_land, float p_x, float p_z, float p_size, int p_seg,
               const Vector2 &p_owner, std::vector<float> &p_h) {
     const float step = p_size / (float)p_seg;
     const int m = p_seg + 3; // one extra sample on each side for the normals
     p_h.resize((size_t)m * m);
     for (int j = 0; j < m; j++)
         for (int i = 0; i < m; i++)
-            p_h[(size_t)j * m + i] = p_biome->calculate_height(p_x + (float)(i - 1) * step, p_z + (float)(j - 1) * step);
+            p_h[(size_t)j * m + i] = p_land.height(p_x + (float)(i - 1) * step, p_z + (float)(j - 1) * step);
 
     const int base = (int)r.v.size(), w = p_seg + 1;
     for (int j = 0; j < w; j++) {
@@ -88,6 +99,7 @@ void VividFarTerrain::_build(void *p_userdata) {
     VividTerrainManager *mgr = Object::cast_to<VividTerrainManager>(ObjectDB::get_instance(t->manager_id));
     if (!mgr) { memdelete(t); return; } // only after the barrier drained; see _voxelize_chunk_task
 
+    const uint64_t t0 = vivid_prof::now_usec();
     Shell s;
     std::vector<float> heights;
     const float cs = (float)t->chunk_size;
@@ -97,13 +109,13 @@ void VividFarTerrain::_build(void *p_userdata) {
             const int cx = t->center.x + bx * BLOCK, cz = t->center.y + bz * BLOCK;
             const bool close = bx >= -NEAR_BLOCKS && bx < NEAR_BLOCKS && bz >= -NEAR_BLOCKS && bz < NEAR_BLOCKS;
             if (!close) {
-                add_tile(s, t->biome.ptr(), (float)cx * cs, (float)cz * cs, cs * BLOCK, 8,
+                add_tile(s, *t, (float)cx * cs, (float)cz * cs, cs * BLOCK, 8,
                          Vector2((float)cx, (float)cz), heights);
                 continue;
             }
             for (int j = cz; j < cz + BLOCK; j++)
                 for (int i = cx; i < cx + BLOCK; i++)
-                    add_tile(s, t->biome.ptr(), (float)i * cs, (float)j * cs, cs, 4, Vector2((float)i, (float)j), heights);
+                    add_tile(s, *t, (float)i * cs, (float)j * cs, cs, 4, Vector2((float)i, (float)j), heights);
         }
     }
 
@@ -120,6 +132,8 @@ void VividFarTerrain::_build(void *p_userdata) {
         mgr->far_terrain.result = arrays;
         mgr->far_terrain.result_ready = true;
     }
+    vivid_log::write_fmt(vivid_log::LEVEL_INFO, "[FAR] shell of %d vertices, %d edited chunk(s), %.1f ms on a worker",
+                         (int)s.v.size(), (int)t->edits.size(), (double)(vivid_prof::now_usec() - t0) / 1000.0);
     memdelete(t); // drops the biome reference before the barrier opens
     mgr->jobs.background_in_flight.fetch_sub(1);
 }
@@ -134,6 +148,17 @@ void VividFarTerrain::_request(const Vector2i &p_center) {
     t->biome = manager->biome_data;
     t->center = p_center;
     t->chunk_size = manager->chunk_size;
+    for (const Vector2i &c : manager->persistence.edited_chunks_of(manager->seed)) {
+        if (!_in_reach(c)) continue;
+        const std::shared_ptr<VividVoxelEdits> e = manager->persistence.loaded_edits_of(manager->seed, c);
+        if (!e) { to_load.push_back(c); continue; } // drawn untouched until it is read
+        if (e->is_empty()) continue;
+        auto copy = std::make_shared<VividVoxelEdits>();
+        copy->copy_from(*e);
+        t->edits[{ c.x, c.y }] = copy;
+    }
+    building_stamp = stamp;
+    stale = stale_in_sight = false;
     manager->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
     WorkerThreadPool::get_singleton()->add_native_task(&VividFarTerrain::_build, t);
 }
@@ -171,6 +196,21 @@ void VividFarTerrain::_apply() {
     mesh.instantiate();
     mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
     instance->set_mesh(mesh);
+    shown_stamp = building_stamp;
+}
+
+int VividFarTerrain::radius_m() const { return FAR_BLOCKS * BLOCK * manager->chunk_size; }
+
+bool VividFarTerrain::_in_reach(const Vector2i &p_coords) const {
+    return std::abs(p_coords.x - center.x) <= FAR_BLOCKS * BLOCK + 1 && std::abs(p_coords.y - center.y) <= FAR_BLOCKS * BLOCK + 1;
+}
+
+void VividFarTerrain::edited(const Vector2i &p_coords) {
+    if (!requested || !_in_reach(p_coords)) return;
+    stamp++;
+    stale = true;
+    stale_in_sight = stale_in_sight || !manager->active_chunks.has(p_coords);
+    edited_usec = vivid_prof::now_usec();
 }
 
 void VividFarTerrain::_update_mask() {
@@ -191,11 +231,21 @@ void VividFarTerrain::process(const Vector3 &p_player_pos) {
     VIVID_PROF_SCOPE(FAR_SHELL);
     if (in_flight) _apply();
     if (instance) _update_mask();
+    if (!to_load.empty()) { // a file or two a frame; when all are read the shell is built again
+        const uint64_t t0 = vivid_prof::now_usec();
+        while (!to_load.empty() && vivid_prof::now_usec() - t0 < 1000) {
+            manager->edits_of(to_load.back());
+            to_load.pop_back();
+        }
+        if (to_load.empty()) stale = stale_in_sight = true;
+        return;
+    }
     if (in_flight) return;
 
     const Vector2i chunk = manager->world_to_chunk_coords(p_player_pos.x, p_player_pos.z);
     const bool far_off = std::abs(chunk.x - center.x) > BLOCK || std::abs(chunk.y - center.y) > BLOCK;
-    if (requested && !far_off && built_seed == manager->seed) return;
+    const bool edits_wait = stale && (stale_in_sight || vivid_prof::now_usec() - edited_usec > EDIT_PAUSE_USEC);
+    if (requested && !far_off && built_seed == manager->seed && !edits_wait) return;
     auto snap = [](int v) { return (int)std::lround((float)v / (float)BLOCK) * BLOCK; };
     _request(Vector2i(snap(chunk.x), snap(chunk.y)));
 }

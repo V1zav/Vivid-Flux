@@ -112,8 +112,18 @@ public:
     struct Run {
         int32_t x = 0, z = 0, y0 = 0, y1 = 0; // inclusive
     };
-    VividEditBounds remove_runs(const std::vector<Run> &p_runs,
+    VividEditBounds remove_runs(const std::vector<Run> &p_runs, double p_time,
                                 const VividEditBounds &p_clip = VividEditBounds());
+
+    // ===== REWIND (EDIT-REWIND) =====
+    // Forgets everything that happened after p_time: the land of that moment. Every record carries
+    // its time, and nothing newer than KEEP_PRIMITIVES brushes is ever baked, so the recent past
+    // is always there. Returns the box that changed.
+    VividEditBounds rewind(double p_time);
+
+    // Saves older than version 6 were written when a chunk missed every brush that landed while it
+    // was not in the scene: a neighbour answers for its own columns (p_owned) and for the brushes.
+    void adopt(const VividVoxelEdits &p_owner, const VividEditBounds &p_owned, const VividEditBounds &p_clip);
 
     // ===== LAYERS (EDIT-LAYER, 2026-12-22) =====
     // Ground that was put down (a heap of dirt that merged with the land) or pressed in (the print
@@ -175,8 +185,8 @@ public:
     double primitive_time(int p_index) const;
     // Bakes every primitive into lattice samples (identical result at scale 1). Called
     // automatically past MAX_PRIMITIVES; public for tests.
-    void bake_primitives();
-    static const int MAX_PRIMITIVES = 512;
+    void bake_primitives(int p_keep = 0); // all but the newest p_keep
+    static const int MAX_PRIMITIVES = 512, KEEP_PRIMITIVES = 256;
 
     // ===== GRID FLOOR (cross-chunk invariant) =====
     // The lowest world Y this chunk's density grid must reach, or +FLT_MAX when untouched.
@@ -229,6 +239,7 @@ public:
     uint32_t revision() const;
 
     // ===== PERSISTENCE (EDIT-PERSIST) =====
+    // Version 6 ('VFE6') = version 5 + f32 time in every run.
     // Version 5 ('VFE5') = version 4 + u32 layer count after the run count, and the layers
     // (i32 x, z, f32 y0, y1, time, u32 solid) at the end.
     // Version 4 ('VFE4') = version 3 + u32 run count after the sample count, and the runs
@@ -242,7 +253,8 @@ public:
     std::vector<uint8_t> serialize() const;
     // Replaces the whole store. Rejects anything that is not a well-formed v1/v2 blob and
     // leaves the store untouched in that case.
-    bool deserialize(const uint8_t *p_data, size_t p_size);
+    // r_version: of the blob.
+    bool deserialize(const uint8_t *p_data, size_t p_size, uint32_t *r_version = nullptr);
 
 private:
     // Packs a world voxel coordinate into one key. 21 bits per axis, signed, biased — covers
@@ -275,18 +287,19 @@ private:
         bool same_as(const Primitive &o) const;
     };
     void add_primitive(Primitive &p_prim); // caller holds the lock
-    void bake_locked();
+    void bake_locked(int p_keep);
     std::vector<Primitive> prims;
     double latest_time_ = 0.0;
 
     static inline int64_t column_key(int x, int z) { return ((int64_t)x << 32) | (uint32_t)z; }
+    struct Gone { int32_t y0, y1; float time; };
     // column -> [y0, y1]. Shared between copies and cloned on write: a worker's snapshot of a
     // felled hill is thousands of columns, taken on the main thread.
-    using Removed = std::unordered_map<int64_t, std::vector<std::pair<int32_t, int32_t>>>;
+    using Removed = std::unordered_map<int64_t, std::vector<Gone>>;
     std::shared_ptr<Removed> removed_ = std::make_shared<Removed>();
     const Removed &removed() const { return *removed_; }
     size_t removed_count = 0;
-    bool add_run(const Run &p_run); // caller holds the lock
+    bool add_run(const Run &p_run, float p_time); // caller holds the lock
 
     struct Span {
         float y0, y1, time;

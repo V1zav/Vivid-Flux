@@ -228,7 +228,7 @@ void test_edits_primitives() {
     // Auto-bake past MAX_PRIMITIVES keeps the store bounded.
     VividVoxelEdits many;
     for (int i = 0; i <= VividVoxelEdits::MAX_PRIMITIVES; i++) many.carve_sphere(Vector3((float)i * 0.25f, 0, 0), 1.0f);
-    check(many.primitive_count() == 0 && !many.is_empty(), "edits.auto_bake_past_limit");
+    check(many.primitive_count() == VividVoxelEdits::KEEP_PRIMITIVES && many.edit_count() > VividVoxelEdits::KEEP_PRIMITIVES, "edits.auto_bake_past_limit");
 
     // EDIT-HM: heightfield carve. Sphere r=3 at (0,5,0), surface at 6.
     VividVoxelEdits h;
@@ -256,18 +256,51 @@ void test_edits_primitives() {
     runs = { { INT_MIN, 10 } };
     slab.cut_column(20, 0, runs);
     check(runs.size() == 1 && runs[0].second == 10, "edits.cut_column_misses");
-    slab.remove_runs({ { 1, 1, 7, 10 } });
+    slab.remove_runs({ { 1, 1, 7, 10 } }, 1.0);
     runs = { { INT_MIN, 10 } };
     slab.cut_column(1, 1, runs);
     check(runs.size() == 1 && runs[0].second == 3, "edits.remove_runs_column");
     check(std::abs(slab.carve_height(1, 1, 10.3f) - 4.0f) < 1e-3f && slab.carve_height(2, 1, 10.3f) == 10.3f,
           "edits.remove_runs_height");
+    // EDIT-REWIND: the land of any moment comes back, sample by sample, also after a save.
+    VividVoxelEdits past;
+    past.carve_box(Vector3(0, 8, 0), Vector3(6, 1, 6), Basis(), VividEditBounds(), 1.0);
+    past.remove_runs({ { 1, 1, 10, 14 }, { 2, 1, 10, 14 } }, 2.0);
+    past.add_layers({ { 1, 1, 6.0f, 8.5f, true } }, 3.0);
+    const auto column_at = [](const VividVoxelEdits &e, int x, int z) {
+        std::vector<std::pair<int, int>> r(1, { -50, 14 });
+        e.cut_column(x, z, r);
+        return r;
+    };
+    const auto then = column_at(past, 1, 1);
+    const std::vector<uint8_t> past_blob = past.serialize();
+    past.carve_sphere(Vector3(1, 5, 1), 3.0f, VividEditBounds(), 4.0);
+    past.remove_runs({ { 1, 1, -5, 1 } }, 5.0);
+    past.add_layers({ { 1, 1, 0.0f, 12.0f, true } }, 6.0);
+    check(column_at(past, 1, 1) != then, "edits.rewind_setup");
+    check(past.rewind(3.0).valid && column_at(past, 1, 1) == then && past.latest_time() == 3.0, "edits.rewind_restores");
+    uint32_t blob_version = 0;
+    VividVoxelEdits past_loaded;
+    check(past_loaded.deserialize(past_blob.data(), past_blob.size(), &blob_version) && blob_version == 6 && past_loaded.rewind(1.5).valid &&
+          column_at(past_loaded, 1, 1).size() == 2, "edits.rewind_after_load");
+    check(!past.rewind(3.0).valid, "edits.rewind_nothing");
+    // SEAM-HEAL: a brush that only the neighbour has recorded.
+    VividEditBounds left, right, left_own;
+    left.min_voxel = Vector3i(-8, -1000, -8); left.max_voxel = Vector3i(40, 1000, 40); left.valid = true;
+    right.min_voxel = Vector3i(24, -1000, -8); right.max_voxel = Vector3i(72, 1000, 40); right.valid = true;
+    left_own.min_voxel = Vector3i(0, 0, 0); left_own.max_voxel = Vector3i(31, 0, 31); left_own.valid = true;
+    VividVoxelEdits west, east;
+    west.carve_sphere(Vector3(31, 10, 10), 5.0f, left, 1.0);
+    west.remove_runs({ { 30, 10, 2, 3 } }, 1.0, left);
+    east.adopt(west, left_own, right);
+    check(column_at(east, 30, 10) == column_at(west, 30, 10) && column_at(east, 33, 10) == column_at(west, 33, 10), "edits.adopt_neighbour");
+
     // HM-SPIKES: a hill taken down in twenty slices, every one of them removed.
     VividVoxelEdits slices;
     for (int k = 0; k < 20; k++) {
         const float y = 95.0f - 4.0f * (float)k;
         slices.carve_box(Vector3(0, y, 0), Vector3(4, 1, 4), Basis(), VividEditBounds(), (double)k);
-        slices.remove_runs({ { 1, 1, (int)y + 2, (int)y + 5 } });
+        slices.remove_runs({ { 1, 1, (int)y + 2, (int)y + 5 } }, 1.0);
     }
     check(std::abs(slices.carve_height(1, 1, 99.4f) - 18.0f) < 1e-3f, "edits.many_slices_height");
     slices.bake_primitives();
@@ -275,7 +308,7 @@ void test_edits_primitives() {
     // The top sample (99) was cave air: never recorded as gone, and a cut lies between it and the rest.
     VividVoxelEdits cave;
     cave.carve_box(Vector3(0, 97, 0), Vector3(4, 1, 4));
-    cave.remove_runs({ { 1, 1, 60, 95 } });
+    cave.remove_runs({ { 1, 1, 60, 95 } }, 1.0);
     check(cave.carve_height(1, 1, 99.4f) < 61.0f, "edits.cave_air_is_no_needle");
     const std::vector<uint8_t> slab_file = slab.serialize();
     VividVoxelEdits back;
@@ -320,7 +353,7 @@ void test_edits_primitives() {
     check(std::abs(heap.carve_height(0, 0, 18.4f) - 21.3f) < 1e-3f && heap.required_ceiling_y() == 21.3f, "edits.layer_fills_crater");
     heap.carve_box(Vector3(-4, 19, 0), Vector3(2.2f, 2.3f, 2.2f), Basis(Vector3(0, 0, 1), 0.3f), VividEditBounds(), 3.0);
     heap.add_layers(print, 4.0);
-    heap.remove_runs({ { 0, -3, 17, 21 } });
+    heap.remove_runs({ { 0, -3, 17, 21 } }, 1.0);
     check(std::abs(heap.carve_height(3, 3, 18.4f) - 16.6f) < 1e-3f && heap.carve_height(-4, 0, 18.4f) < 17.5f, "edits.layer_order");
     const auto agree = [&](const VividVoxelEdits &p_e) {
         Grid hg = plane_grid(21, 30, 18.4f);

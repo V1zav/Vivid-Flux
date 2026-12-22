@@ -34,7 +34,7 @@ namespace {
 
 constexpr int64_t MAX_GRID = 24000000;  // samples of one piece's mesh grid (~100 MB)
 constexpr size_t MAX_COLUMNS = 40000;   // a "piece" wider than this is the world itself
-constexpr int MAX_SNAPSHOT_CHUNKS = 128;
+constexpr int MAX_SNAPSHOT_CHUNKS = 2048;
 
 int64_t key_of(int x, int z) { return ((int64_t)x << 32) | (uint32_t)z; }
 constexpr int CLEAR = 3; // samples of air kept around a piece in its grid
@@ -85,7 +85,7 @@ PackedVector3Array hull_points(const std::vector<Vector3> &p_cloud) {
 
 struct VividDebris::Task {
     struct Chunk {
-        PackedFloat32Array heights;
+        PackedFloat32Array heights; // empty: the chunk is not in the scene, the generator knows them
         VividVoxelEdits edits;
     };
     uint64_t manager_id = 0;
@@ -101,7 +101,8 @@ struct VividDebris::Task {
         return it == chunks.end() ? nullptr : it->second.get();
     }
     float height(int x, int z) const {
-        if (const Chunk *c = chunk_at(x, z)) {
+        const Chunk *c = chunk_at(x, z);
+        if (c && !c->heights.is_empty()) {
             const int lx = x - floor_div(x, chunk_size) * chunk_size, lz = z - floor_div(z, chunk_size) * chunk_size;
             return c->heights.ptr()[lz * (chunk_size + 1) + lx];
         }
@@ -940,12 +941,12 @@ void VividDebris::_stir(const Vector2i &p_min, const Vector2i &p_max, float p_ab
 // Copies one edited chunk for a worker; the untouched land needs no copy, the generator knows it.
 void VividDebris::_snapshot(Task &r_task, const Vector2i &p_chunk) const {
     const int full = (manager->chunk_size + 1) * (manager->chunk_size + 1);
-    if (!manager->active_chunks.has(p_chunk)) return;
-    const VividTerrainChunk *chunk = manager->active_chunks[p_chunk];
-    if (!chunk || !chunk->sparse_voxel_chunk || chunk->get_cached_heightmap().size() != full) return;
+    const std::shared_ptr<VividVoxelEdits> edits = manager->edits_of(p_chunk);
+    if (!edits || edits->is_empty()) return;
     auto copy = std::make_unique<Task::Chunk>();
-    copy->heights = chunk->get_cached_heightmap();
-    copy->edits.copy_from(chunk->sparse_voxel_chunk->get_edits());
+    const VividTerrainChunk *chunk = manager->active_chunks.has(p_chunk) ? manager->active_chunks[p_chunk] : nullptr;
+    if (chunk && chunk->get_cached_heightmap().size() == full) copy->heights = chunk->get_cached_heightmap();
+    copy->edits.copy_from(*edits);
     r_task.chunks[{ p_chunk.x, p_chunk.y }] = std::move(copy);
 }
 
@@ -1010,9 +1011,14 @@ void VividDebris::_wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &
     for (const Vector2i &c : p_columns) seen[{ floor_div(c.x, manager->chunk_size), floor_div(c.y, manager->chunk_size) }] = true;
     p_piece.waiting.clear();
     p_piece.wait = 0.0;
+    p_piece.shell = false;
     for (const auto &c : seen) {
         const Vector2i coords(c.first.first, c.first.second);
-        if (!manager->active_chunks.has(coords)) continue;
+        if (!manager->active_chunks.has(coords)) {
+            p_piece.shell = true;
+            p_piece.shell_stamp = manager->far_terrain.edit_stamp();
+            continue;
+        }
         const VividTerrainChunk *chunk = manager->active_chunks[coords];
         if (chunk && chunk->sparse_voxel_chunk) p_piece.waiting.emplace_back(coords, chunk->sparse_voxel_chunk->get_edit_revision());
     }
@@ -1112,7 +1118,7 @@ void VividDebris::_settle(Piece &p_piece, RigidBody3D *p_body, bool p_on) {
         for (const uint64_t id : p_piece.hulls) Object::cast_to<CollisionShape3D>(ObjectDB::get_instance(id))->set_disabled(false);
         p_piece.exact_on = 0;
     }
-    if (!p_on) p_body->set_freeze_enabled(p_piece.held);
+    if (!p_on) p_body->set_freeze_enabled(false);
     const uint64_t t1 = vivid_prof::now_usec();
     if (t1 - t0 > 3000) VIVID_LOG("[SLOW-DEBRIS] settle ", p_on, " ", (double)(t1 - t0) / 1000.0, " ms, ", p_piece.samples, " m3");
 }
@@ -1137,18 +1143,16 @@ void VividDebris::_dispatch() {
             for (int x = floor_div(r.lo.x, cs); x <= floor_div(r.hi.x, cs); x++) open.push_back(Vector2i(x, z));
     }
     pending.swap(later);
-    const int full = (cs + 1) * (cs + 1);
     while (!open.empty() && (int)t->chunks.size() < MAX_SNAPSHOT_CHUNKS) {
         const Vector2i c = open.back();
         open.pop_back();
-        if (t->chunks.count({ c.x, c.y }) || !manager->active_chunks.has(c)) continue;
-        const VividTerrainChunk *chunk = manager->active_chunks[c];
-        if (!chunk || !chunk->sparse_voxel_chunk || chunk->sparse_voxel_chunk->get_edits().is_empty() ||
-            chunk->get_cached_heightmap().size() != full) continue;
+        if (t->chunks.count({ c.x, c.y })) continue;
         _snapshot(*t, c);
+        if (!t->chunks.count({ c.x, c.y })) continue;
         for (const Vector2i &step : { Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1) }) open.push_back(c + step);
     }
     if (t->chunks.empty()) return;
+    if (!open.empty() && (int)t->chunks.size() >= MAX_SNAPSHOT_CHUNKS) VIVID_ERR("[DEBRIS] a cut spans more than ", MAX_SNAPSHOT_CHUNKS, " edited chunks: what hangs past them is not seen");
 
     in_flight = true;
     task_seed = manager->seed;
@@ -1300,6 +1304,7 @@ bool VividDebris::_ready_to_fall(Piece &p_piece) {
     if (!p_piece.cut && !p_piece.merging) return false;
     if (p_piece.wait > RELEASE_TIMEOUT) return true;
     if (!p_piece.grounded) return false;
+    if (p_piece.shell && !manager->far_terrain.shows(p_piece.shell_stamp)) return false;
     for (const auto &w : p_piece.waiting) {
         if (!manager->active_chunks.has(w.first)) continue;
         const VividTerrainChunk *chunk = manager->active_chunks[w.first];
@@ -1327,19 +1332,15 @@ void VividDebris::_update_ground() {
         bool complete = true;
         const Vector3 at = body->get_global_position();
         const float reach = piece.radius + 4.0f;
-        // Hold a piece only when its own middle is over nothing. Asking for its whole outline kept
-        // every big slab near the edge of the loaded land hanging in the air.
-        const Vector2i middle((int)std::floor(at.x / cs), (int)std::floor(at.z / cs));
-        const bool on_loaded_land = manager->active_chunks.has(middle) && manager->active_chunks[middle]->get_cached_heightmap().size() == (cs + 1) * (cs + 1);
         for (int z = (int)std::floor((at.z - reach) / cs); z <= (int)std::floor((at.z + reach) / cs); z++) {
             for (int x = (int)std::floor((at.x - reach) / cs); x <= (int)std::floor((at.x + reach) / cs); x++) {
                 const Vector2i coords(x, z);
                 const VividTerrainChunk *chunk = manager->active_chunks.has(coords) ? manager->active_chunks[coords] : nullptr;
                 const int full = cs + 1;
-                if (!chunk || chunk->get_cached_heightmap().size() != full * full) continue;
-                const bool far = !chunk->has_voxel_collision();
+                const bool far = !chunk || !chunk->has_voxel_collision();
                 if (!far && piece.radius < BIG_RADIUS) continue;
-                const uint32_t revision = chunk->sparse_voxel_chunk ? chunk->sparse_voxel_chunk->get_edit_revision() : 0;
+                const std::shared_ptr<VividVoxelEdits> edits = manager->edits_of(coords);
+                const uint32_t revision = edits ? edits->revision() : 0;
                 Ground *have = nullptr;
                 for (Ground &g : grounds) if (g.coords == coords) have = &g;
                 if (have) {
@@ -1359,14 +1360,14 @@ void VividDebris::_update_ground() {
                 }
                 have->revision = revision;
                 have->far = far;
-                const float *h = chunk->get_cached_heightmap().ptr();
-                const bool edited = chunk->sparse_voxel_chunk && !chunk->sparse_voxel_chunk->get_edits().is_empty();
+                const PackedFloat32Array heights = chunk && chunk->get_cached_heightmap().size() == full * full ? chunk->get_cached_heightmap() : PackedFloat32Array();
+                const bool edited = edits && !edits->is_empty();
                 Vector3 p[COARSE_CELLS + 1][COARSE_CELLS + 1];
                 for (int j = 0; j <= COARSE_CELLS; j++)
                     for (int i = 0; i <= COARSE_CELLS; i++) {
                         const int lx = i * cs / COARSE_CELLS, lz = j * cs / COARSE_CELLS;
-                        float y = h[lz * full + lx];
-                        if (edited) y = chunk->sparse_voxel_chunk->get_edits().carve_height((float)(x * cs + lx), (float)(z * cs + lz), y);
+                        float y = heights.is_empty() ? manager->biome_data->calculate_height((float)(x * cs + lx), (float)(z * cs + lz)) : heights.ptr()[lz * full + lx];
+                        if (edited) y = edits->carve_height((float)(x * cs + lx), (float)(z * cs + lz), y);
                         p[j][i] = Vector3((float)lx, y, (float)lz);
                     }
                 PackedVector3Array faces;
@@ -1391,12 +1392,9 @@ void VividDebris::_update_ground() {
                 ps->body_set_space(have->body, manager->get_world_3d()->get_space());
             }
         }
-        // Over land that is not loaded there is nothing to fall on: hold it until it is.
         if (complete) piece.grounded = true;
         if (!piece.released || piece.drop > 0.0f) continue;
         if (at.y < manager->ground_height(at.x, at.z) - 40.0f) piece.lost = true; // fell into a slit out of collider range
-        piece.held = !on_loaded_land;
-        if (body->is_freeze_enabled() != piece.held) body->set_freeze_enabled(piece.held);
     }
     for (size_t i = 0; i < grounds.size();) {
         if (grounds[i].used) { i++; continue; }
@@ -1525,9 +1523,9 @@ void VividDebris::process(double delta) {
             const float ease = CLAMP(p.restless / 4.0f, 1.0f, 3.0f);
             const bool slow = body->get_linear_velocity().length() < SETTLE_SPEED * ease && body->get_angular_velocity().length() < SETTLE_SPIN * ease;
             // A piece that floats is free to be pushed; one that only just began to fall is slow too.
-            p.still = slow && !p.held && p.stir <= 0.0f && p.gravity_scale > 0.0f ? p.still + (float)delta : 0.0f;
+            p.still = slow && p.stir <= 0.0f && p.gravity_scale > 0.0f ? p.still + (float)delta : 0.0f;
             if (body->is_sleeping() || p.still > SETTLE_SECONDS) {
-                if (!p.held && p.gravity_scale > 0.0f) {
+                if (p.gravity_scale > 0.0f) {
                     _settle(p, body, true);
                     _smooth(p, body, true, 1.0f);
                     if (MeshInstance3D *look = Object::cast_to<MeshInstance3D>(ObjectDB::get_instance(p.look_id))) look->set_transform(Transform3D());

@@ -79,9 +79,7 @@ void VividSparseVoxelChunk::_notification(int p_what) {
                 terrain_manager->jobs.wait_for_workers();
             }
         }
-        // EDIT-PERSIST: before cleanup_voxel_data() clears the store. This node exits the tree
-        // BEFORE its parent chunk (Godot notifies children first), so the owner cannot do it.
-        persist_edits();
+        if (terrain_manager) terrain_manager->persistence.save_edits(terrain_manager->seed, chunk_coords); // EDIT-PERSIST
         cleanup_voxel_data();
     }
 }
@@ -95,12 +93,8 @@ void VividSparseVoxelChunk::cleanup_voxel_data() {
     abort_generation = true;
     is_generating.store(false);
 
-    edits.clear();
+    edits = std::make_shared<VividVoxelEdits>(); // the chunk's own store lives on in VividTerrainPersistence
     base_cache = BaseDensityCache(); // releases the memory (pooled nodes are reused)
-    // A cleared store is not "unsaved": it must never be persisted over the chunk's real file.
-    // (Persisting is the owner's job and happens BEFORE this, in VividTerrainChunk.)
-    persisted_edit_revision = edits.revision();
-
     // Chunks come from a pool, so a recycled node must not carry the previous life's collider
     // handles. The nodes themselves are owned by the scene tree; only the cached pointers are
     // dropped here.
@@ -183,13 +177,13 @@ float VividSparseVoxelChunk::max_grid_halo_world(int p_chunk_size) {
 
 // A brush writes a world-voxel AABB; collision is bucketed in (chunk-local X/Z, world Y).
 // Convert once, here, so the two never drift apart.
-void VividSparseVoxelChunk::_mark_dirty_bricks(const VividEditBounds &p_bounds) {
+void VividSparseVoxelChunk::mark_dirty_bricks(const VividEditBounds &p_bounds) {
     if (!p_bounds.valid) return;
     const float bw = _brick_world_size();
     if (bw <= 0.0f) return;
     // Called right after the carve, on the main thread (the only writer), so this is the
     // revision that carve produced.
-    const uint32_t revision = edits.revision();
+    const uint32_t revision = edits->revision();
 
     const int64_t lo_x = (int64_t)std::floor((p_bounds.min_voxel.x - world_offset.x) / bw);
     const int64_t hi_x = (int64_t)std::floor((p_bounds.max_voxel.x - world_offset.x) / bw);
@@ -221,48 +215,27 @@ void VividSparseVoxelChunk::_retire_dirty_bricks(uint32_t p_revision) {
     }
 }
 
-void VividSparseVoxelChunk::persist_edits() {
-    if (!terrain_manager || !has_unsaved_edits()) return;
-    const uint32_t revision = edits.revision();
-    if (terrain_manager->persistence.save_voxel_edits(terrain_manager->seed, chunk_coords,
-                                                      edits.serialize())) {
-        persisted_edit_revision = revision;
-    }
-}
-
 void VividSparseVoxelChunk::restore_edits() {
     if (!terrain_manager) return;
-    std::vector<uint8_t> raw;
-    if (!terrain_manager->persistence.load_voxel_edits(terrain_manager->seed, chunk_coords, raw)) return;
-    if (edits.deserialize(raw.data(), raw.size())) {
-        persisted_edit_revision = edits.revision();
-        terrain_manager->observe_edit_time(edits.latest_time()); // EDIT-TIME monotonic guard
-        VIVID_LOG("[EDIT-PERSIST] restored chunk ", chunk_coords, " edits=", edits.edit_count());
-        // Crumbs left hanging by an older session come down too.
-        const Vector2i corner = chunk_coords * chunk_size;
-        terrain_manager->debris.request_check(corner, corner + Vector2i(chunk_size - 1, chunk_size - 1));
-    } else {
-        VIVID_ERR("[EDIT-PERSIST] chunk ", chunk_coords, ": saved edit file is not a valid edit store; ignored");
-    }
+    edits = terrain_manager->edits_of(chunk_coords, true);
+    if (edits->is_empty()) return;
+    // Crumbs left hanging by an older session come down too.
+    const Vector2i corner = chunk_coords * chunk_size;
+    terrain_manager->debris.request_check(corner, corner + Vector2i(chunk_size - 1, chunk_size - 1));
 }
 
 uint32_t VividSparseVoxelChunk::applied_edit_revision() const {
     return voxel_render_mode == (int)FULL_VOXEL ? collider_edit_revision : mesh_edit_revision;
 }
 
-void VividSparseVoxelChunk::reload_edits() {
-    edits.clear();
-    persisted_edit_revision = edits.revision();
-    restore_edits();
-}
-
-VividEditBounds VividSparseVoxelChunk::_sampled_region() const {
+VividEditBounds VividSparseVoxelChunk::sampled_region(const Vector2i &p_coords, int p_chunk_size) {
     VividEditBounds r;
-    const int h = (int)std::ceil(max_grid_halo_world(chunk_size));
-    r.min_voxel.x = (int)std::floor(world_offset.x) - h;
-    r.max_voxel.x = (int)std::ceil(world_offset.x + (float)chunk_size) + h;
-    r.min_voxel.z = (int)std::floor(world_offset.z) - h;
-    r.max_voxel.z = (int)std::ceil(world_offset.z + (float)chunk_size) + h;
+    const int h = (int)std::ceil(max_grid_halo_world(p_chunk_size));
+    const Vector2i lo = p_coords * p_chunk_size;
+    r.min_voxel.x = lo.x - h;
+    r.max_voxel.x = lo.x + p_chunk_size + h;
+    r.min_voxel.z = lo.y - h;
+    r.max_voxel.z = lo.y + p_chunk_size + h;
     // Y is deliberately unbounded, to the limit of the key packing. The slab's vertical extent
     // is recomputed from the floor on EVERY remesh, so clipping Y to the current grid would
     // throw away exactly the deep edits the chunk needs the moment the shaft goes lower.
@@ -270,33 +243,6 @@ VividEditBounds VividSparseVoxelChunk::_sampled_region() const {
     r.max_voxel.y = (1 << 20) - 1;
     r.valid = true;
     return r;
-}
-
-VividEditBounds VividSparseVoxelChunk::carve_sphere(const Vector3 &p_center, float p_radius, double p_time) {
-    const VividEditBounds b = edits.carve_sphere(p_center, p_radius, _sampled_region(), p_time);
-    _mark_dirty_bricks(b);
-    return b;
-}
-
-VividEditBounds VividSparseVoxelChunk::carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
-                                                const Basis &p_basis, double p_time) {
-    const VividEditBounds b = edits.carve_box(p_center, p_half_extents, p_basis, _sampled_region(), p_time);
-    _mark_dirty_bricks(b);
-    return b;
-}
-
-VividEditBounds VividSparseVoxelChunk::carve_cone(const Vector3 &p_apex, float p_slope, float p_height, double p_time) {
-    const VividEditBounds b = edits.carve_cone(p_apex, p_slope, p_height, _sampled_region(), p_time);
-    _mark_dirty_bricks(b);
-    return b;
-}
-
-void VividSparseVoxelChunk::add_layers(const std::vector<VividVoxelEdits::Layer> &p_layers, double p_time) {
-    _mark_dirty_bricks(edits.add_layers(p_layers, p_time, _sampled_region()));
-}
-
-void VividSparseVoxelChunk::remove_runs(const std::vector<VividVoxelEdits::Run> &p_runs) {
-    _mark_dirty_bricks(edits.remove_runs(p_runs, _sampled_region()));
 }
 
 // ========================================================================
@@ -429,7 +375,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     out_has_mesh = false;
     // EDIT-REV: read before anything below samples the edit store (floor or overrides). A brush
     // landing mid-mesh then makes this stamp older than the store, never newer.
-    out_edit_revision = edits.revision();
+    out_edit_revision = edits->revision();
     out_vertices.clear();
     out_normals.clear();
     out_colors.clear();
@@ -474,7 +420,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     // fixed 8 planes under the terrain and a mined shaft eventually exits the bottom of the
     // sampled world, taking the mesh and the collider with it.
     VividVoxelSampler::compute_grid_bounds(height_data_cache, surface_depth,
-                                           edits.required_floor_y(), edits.required_ceiling_y(), origin_y, grid_h);
+                                           edits->required_floor_y(), edits->required_ceiling_y(), origin_y, grid_h);
     world_offset.y = origin_y;
     if (grid_h < full_res) grid_h = full_res;
 
@@ -562,7 +508,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
         // stair-stepped and QEF had no gradient to snap a crease to; and it wrote through
         // PackedFloat32Array::set(), a GDExtension boundary ptrcall per sample.
         // VividVoxelEdits stores the brush's own signed distance and writes through ptrw().
-        edits.apply_to_grid(grid.density.ptrw(), grid.size_xz, grid.size_y,
+        edits->apply_to_grid(grid.density.ptrw(), grid.size_xz, grid.size_y,
                             grid.world_origin, grid.scale_xz);
 
         const int ext_chunk_size = (int)std::lround(grid.scale_xz * (double)(grid.size_xz - 1));
@@ -580,7 +526,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
         out_vertices = sn.vertices;
         out_normals = sn.normals;
         out_colors = biome_data->cover_colors(out_vertices, world_offset.x, world_offset.z);
-        out_cut = edits.cut_marks(out_vertices, world_offset.x, world_offset.z);
+        out_cut = edits->cut_marks(out_vertices, world_offset.x, world_offset.z);
         out_indices = sn.indices;
         out_has_mesh = true;
         return;
@@ -596,7 +542,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
 
     // Player deformations (Marching-Cubes path). Same hard CSG subtract as the Surface Nets
     // branch above; the MC grid simply has no halo, so its origin is the chunk origin.
-    edits.apply_to_grid(density_grid.ptrw(), full_res, grid_h,
+    edits->apply_to_grid(density_grid.ptrw(), full_res, grid_h,
                         world_offset, (float)chunk_size / (float)(full_res - 1));
 
     // Seam Fix: FULL_VOXEL uses same MC path as DEPTH_AWARE for surface continuity.
@@ -663,7 +609,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
         out_has_mesh = true;
     }
     out_colors = biome_data->cover_colors(out_vertices, world_offset.x, world_offset.z);
-    out_cut = edits.cut_marks(out_vertices, world_offset.x, world_offset.z);
+    out_cut = edits->cut_marks(out_vertices, world_offset.x, world_offset.z);
 }
 
 // ========================================================================
@@ -780,7 +726,7 @@ bool VividSparseVoxelChunk::plan_collider(const PackedVector3Array &p_vertices,
 
     // Centroid decides the owner: every triangle lands in exactly one brick, so the union of
     // the buckets is the original soup. Mesh X/Z are chunk-local, Y is world — the same frame
-    // _mark_dirty_bricks converts into.
+    // mark_dirty_bricks converts into.
     std::unordered_map<int64_t, std::vector<Vector3>> buckets;
     for (int t = 0; t < face_count; t++) {
         const int32_t i0 = idx[t * 3 + 0], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];

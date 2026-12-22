@@ -23,6 +23,7 @@
 #include "vivid_collision_manager.h"
 #include "vivid_debris.h"
 #include "vivid_far_terrain.h"
+#include <functional>
 #include "vivid_terrain_persistence.h"
 #include "vivid_chunk_streamer.h"
 #include "vivid_terrain_generator.h"
@@ -210,6 +211,9 @@ public:
     // around the player.
     bool aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const;
     int get_debris_count() const { return debris.count(); }
+    // Tests: columns two neighbours both sample and answer differently for (a slit you see the sky
+    // through). Loaded chunks only.
+    int count_seam_faults() const;
 
     // ===== GROUND MATERIALS (GROUND-MATERIAL) =====
     TypedArray<VividGroundMaterial> ground_materials; // order of VividGroundMaterial::Kind
@@ -237,6 +241,10 @@ private:
     // Shared fan-out: world AABB -> touched chunks -> carve -> forced remesh.
     void _apply_brush(int p_shape, const Vector3 &p_center, const Vector3 &p_extents,
                       const Basis &p_basis);
+    // The one way to change the land: hands p_edit the store of every chunk that samples a point of
+    // these columns (inclusive), and has those chunks shown anew. p_floor: how deep it goes.
+    using Edit = std::function<VividEditBounds(VividVoxelEdits &, const VividEditBounds &)>;
+    int _edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi, float p_floor, const Edit &p_edit);
 
     // Chunks whose post-deformation remesh has not landed yet, and when the brush fired.
     HashMap<Vector2i, uint64_t> deform_pending_usec;
@@ -384,6 +392,8 @@ public:
 
     // EDIT-PERSIST: saves every active chunk's unsaved cuts. Before a seed switch and at shutdown.
     void persist_all_voxel_edits();
+    // EDIT-STORE: the edits of any chunk of this world, in the scene or not. Null: none, unless p_create.
+    std::shared_ptr<VividVoxelEdits> edits_of(const Vector2i &coords, bool p_create = false);
 
     void enqueue_save_job(const Vector2i &coords, const PackedFloat32Array &data);
     void enqueue_cleanup_job(const Vector2i &coords);

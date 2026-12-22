@@ -17,6 +17,7 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <unordered_map>
@@ -72,7 +73,9 @@ private:
     // per carved sample. That store was also unreachable in practice — its only writer was
     // set_voxel(), and nothing in the project called it — so swapping it cannot change existing
     // behaviour. See vivid_voxel_edits.h for why signed distances rather than a binary mask.
-    VividVoxelEdits edits;
+    // EDIT-STORE: shared with VividTerrainPersistence, which owns it: a brush reaches a chunk whether
+    // or not it has a node.
+    std::shared_ptr<VividVoxelEdits> edits = std::make_shared<VividVoxelEdits>();
 
     // ===== PERSISTENT BRICK COLLISION =====
     // The body and its per-brick shapes SURVIVE a remesh. Rebuilding them wholesale is what
@@ -100,10 +103,6 @@ private:
     // before a brush landed would wipe that brush's dirty bricks and the mesh that did contain
     // the cut found nothing to rebuild incrementally.
     std::unordered_map<int64_t, uint32_t> dirty_bricks;
-
-    // Edit revision last written to (or read from) disk. edits.revision() != this means the
-    // chunk has cuts that would be lost on unload.
-    uint32_t persisted_edit_revision = 0;
 
     // Edit revision the live collider was last built from. In FULL_VOXEL (the only mode with a
     // voxel collider) the mesh is always step 1, so a remesh with no dirty bricks and the same
@@ -211,40 +210,13 @@ public:
     // PROFESSIONAL NOTE: Cleanup resources on destruction
     void cleanup_voxel_data();
     
-    // ===== DEFORMATION =====
-    // Hard CSG brushes. Coordinates are WORLD space — a brush that straddles a chunk border is
-    // applied to each chunk it touches, and each stores only its own lattice points.
-    // Returns the world voxel AABB written, so the caller can mark the bricks it dirtied.
-    VividEditBounds carve_sphere(const Vector3 &p_center, float p_radius, double p_time = 0.0);
-    VividEditBounds carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
-                              const Basis &p_basis = Basis(), double p_time = 0.0);
-    VividEditBounds carve_cone(const Vector3 &p_apex, float p_slope, float p_height, double p_time = 0.0);
-    // ISLANDS: solid samples that broke off (VividDebris).
-    void remove_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
-    // EDIT-LAYER: ground put down or pressed in.
-    void add_layers(const std::vector<VividVoxelEdits::Layer> &p_layers, double p_time);
-    bool has_edits() const { return !edits.is_empty(); }
+    bool has_edits() const { return !edits->is_empty(); }
     // The edit revision the player sees and stands on: mesh, and collider where there is one.
     uint32_t applied_edit_revision() const;
-    uint32_t get_edit_revision() const { return edits.revision(); }
+    uint32_t get_edit_revision() const { return edits->revision(); }
 
-    // ===== EDIT PERSISTENCE (EDIT-PERSIST, main thread) =====
-    // True when the edit store changed since it was last saved or loaded.
-    bool has_unsaved_edits() const { return edits.revision() != persisted_edit_revision; }
-    // Writes the edits through terrain_manager->persistence if they changed since the last
-    // save/load. Called on EXIT_TREE (before cleanup clears the store), and by the manager
-    // before a seed switch or shutdown detaches the chunks. No-op without a manager.
-    void persist_edits();
-    // Loads this chunk's saved edits, if any. Called once, right after creation.
+    // Takes this chunk's edits from the persistence layer. Called once, right after creation.
     void restore_edits();
-    // Editor: takes the file as it is now, a missing one meaning no edits.
-    void reload_edits();
-
-    // CROSS-CHUNK FLOOR. Lowers the depth this chunk's density slab must reach, WITHOUT
-    // carving anything. The manager calls it on every chunk a brush is coupled to, which is a
-    // strictly wider set than the chunks the brush wrote a lattice point into -- see the GRID
-    // FLOOR note in vivid_voxel_edits.h for the hole that opens when two neighbours disagree.
-    void require_floor_y(float p_world_y) { edits.require_floor_y(p_world_y); }
 
     // Worst-case world distance a chunk's density grid reaches BEYOND its own X/Z footprint.
     // Surface Nets samples a halo of 2*step cells on each side (the MICRO-GAP FIX inside
@@ -258,12 +230,9 @@ public:
     // whose edits it was never given.
     static float max_grid_halo_world(int p_chunk_size);
 
-private:
-    // The lattice AABB this chunk can ever sample: its own X/Z footprint widened by the halo.
+    // The lattice AABB a chunk can ever sample: its own X/Z footprint widened by the halo.
     // Brushes are clipped to it so a chunk stores only the edits it can read back.
-    VividEditBounds _sampled_region() const;
-
-public:
+    static VividEditBounds sampled_region(const Vector2i &p_coords, int p_chunk_size);
 
     // Brick key shared by the brush and the collision bucketing. They MUST agree, or a brush
     // would mark one brick dirty and the bucketer would rebuild a different one.
@@ -353,11 +322,11 @@ public:
     bool has_dirty_bricks() const { return !dirty_bricks.empty(); }
     bool has_collider() const { return collision_body.is_valid(); }
     // Read-only view of this chunk's terrain edits (EDIT-HM: the heightmap mesh carves with it).
-    const VividVoxelEdits &get_edits() const { return edits; }
-private:
+    const VividVoxelEdits &get_edits() const { return *edits; }
     // Converts a brush's world-voxel AABB into brick keys and records them as dirty at the
-    // store's current revision.
-    void _mark_dirty_bricks(const VividEditBounds &p_bounds);
+    // store's current revision. Main thread, right after the edit.
+    void mark_dirty_bricks(const VividEditBounds &p_bounds);
+private:
     // Drops dirty entries that a collider built from a revision-p_revision mesh now covers.
     void _retire_dirty_bricks(uint32_t p_revision);
     // Brick size in world units, derived from chunk_size — no magic number at the call sites.

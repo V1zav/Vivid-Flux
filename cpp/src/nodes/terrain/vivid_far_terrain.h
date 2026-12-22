@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace godot {
 
@@ -21,7 +22,8 @@ class VividTerrainManager;
 // when the player has moved a few chunks from its centre. It covers the area of the real chunks
 // too: a 64x64 mask says which chunks are on screen, and the vertex shader collapses the shell's
 // tiles there. So a chunk that has not streamed in yet shows its coarse shape, never a hole.
-// Player edits are not drawn on the shell.
+// The land is drawn as the player left it (FAR-EDITS): the worker carves its heights with the edits
+// of every edited chunk under the shell, and the shell is built anew when they change.
 //
 // A plain member of VividTerrainManager. Main thread only, except the task body, which touches
 // its own payload and the mutex-protected result slot (CLAUDE.md §2 worker rules).
@@ -29,6 +31,12 @@ class VividFarTerrain {
 public:
     void init(VividTerrainManager *p_manager) { manager = p_manager; }
     void process(const Vector3 &p_player_pos); // once per frame, game only
+    // This chunk's edits changed. Main thread.
+    void edited(const Vector2i &p_coords);
+    // Whether the shell on screen shows everything edited() has been told up to now.
+    uint32_t edit_stamp() const { return stamp; }
+    bool shows(uint32_t p_stamp) const { return (int32_t)(shown_stamp - p_stamp) >= 0; }
+    int radius_m() const;
     // The shell's own copy of the terrain material (weather writes the same parameters to both).
     Ref<ShaderMaterial> get_material() const { return material; }
 
@@ -43,6 +51,7 @@ private:
     void _request(const Vector2i &p_center);
     void _apply();
     void _update_mask();
+    bool _in_reach(const Vector2i &p_coords) const;
 
     VividTerrainManager *manager = nullptr;
     MeshInstance3D *instance = nullptr; // child of the manager
@@ -54,6 +63,11 @@ private:
     int built_seed = 0;
     bool requested = false; // a shell for (center, built_seed) exists or is being computed
     bool in_flight = false;
+    uint32_t stamp = 0, building_stamp = 0, shown_stamp = 0;
+    bool stale = false, stale_in_sight = false; // edits it does not show; some where only it is on screen
+    uint64_t edited_usec = 0;
+    std::vector<Vector2i> to_load; // edited chunks whose edits are still on disk
+    static constexpr uint64_t EDIT_PAUSE_USEC = 1000000; // under real chunks the shell can wait for a lull
 
     std::mutex result_mutex;
     Array result;           // surface arrays from the worker

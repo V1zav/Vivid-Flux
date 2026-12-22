@@ -233,6 +233,7 @@ void VividTerrainManager::_process(double delta) {
     {
         VIVID_PROF_SCOPE(PERSIST);
         persistence.process_deferred_jobs(pregen_active);
+        if (!is_editor_mode && Engine::get_singleton()->get_process_frames() % 20 == 0) persistence.save_some_edits(seed);
     }
 
     // PROFESSIONAL NOTE: enable_voxelization controls ONLY the voxel pipeline.
@@ -349,7 +350,7 @@ void VividTerrainManager::_editor_follow_save(double delta) {
     if (stamp == editor_save_stamp) return;
     editor_save_stamp = stamp;
     if (first) return; // the chunks were just built from this very save
-    persistence.forget_edit_listing();
+    persistence.forget_edits();
     for (const KeyValue<Vector2i, VividTerrainChunk *> &pair : active_chunks) {
         if (pair.value) pair.value->sync_saved_edits(true);
     }
@@ -616,6 +617,7 @@ void VividTerrainManager::_do_deferred_update() {
         VIVID_LOG("[BIOME] Biome hash CHANGED → deleting world folder (seed ", seed, ")");
         save_system->delete_world_folder(seed);
         persistence.drop_save_jobs(seed); // heights of the old shape
+        persistence.forget_edits();
     }
     {
         std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
@@ -986,23 +988,14 @@ void VividTerrainManager::set_use_voxel_mode(bool p_enabled) {
 // TERRAFORMING — world-space CSG brushes
 // ========================================================================
 
-void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
-                                       const Vector3 &p_extents, const Basis &p_basis) {
-    if (chunk_size <= 0) return;
-    VIVID_PROF_SCOPE(BRUSH);
+std::shared_ptr<VividVoxelEdits> VividTerrainManager::edits_of(const Vector2i &coords, bool p_create) {
+    const std::shared_ptr<VividVoxelEdits> e = persistence.edits_of(seed, coords, p_create, chunk_size);
+    if (e) observe_edit_time(e->latest_time()); // EDIT-TIME monotonic guard
+    return e;
+}
 
+int VividTerrainManager::_edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi, float p_floor, const Edit &p_edit) {
     const uint64_t t0 = Time::get_singleton()->get_ticks_usec();
-
-    // The lattice AABB this brush writes, resolved ONCE and shared by every chunk. Asking
-    // VividVoxelEdits for it rather than re-deriving it here is what stops the coupling test
-    // and the carve from ever disagreeing about how far a brush reaches -- for an ORIENTED box
-    // that reach is not something you can read off the half-extents.
-    const VividEditBounds brush = (p_shape == BRUSH_BOX)
-        ? VividVoxelEdits::box_bounds(p_center, p_extents, p_basis)
-        : (p_shape == BRUSH_CONE ? VividVoxelEdits::cone_bounds(p_center, p_extents.x, p_extents.y)
-                                 : VividVoxelEdits::sphere_bounds(p_center, p_extents.x));
-    if (!brush.valid) return;
-
     // ===== COUPLING RADIUS =====
     // A chunk is affected by this brush when the brush's lattice AABB reaches into the region
     // that chunk SAMPLES: its own footprint widened by the halo, 2*step cells on each X/Z side.
@@ -1018,11 +1011,53 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
     // 24-brush shaft beside that border the two floors ended up 4 world units apart -- a slot
     // that tall and one cell wide, running along the border at the bottom of the shaft. That
     // is what you fall through.
-    const float halo = VividSparseVoxelChunk::max_grid_halo_world(chunk_size);
-    const int cx0 = (int)std::floor(((float)brush.min_voxel.x - halo) / (float)chunk_size);
-    const int cx1 = (int)std::floor(((float)brush.max_voxel.x + halo) / (float)chunk_size);
-    const int cz0 = (int)std::floor(((float)brush.min_voxel.z - halo) / (float)chunk_size);
-    const int cz1 = (int)std::floor(((float)brush.max_voxel.z + halo) / (float)chunk_size);
+    const float halo = VividSparseVoxelChunk::max_grid_halo_world(chunk_size), cs = (float)chunk_size;
+    int touched = 0;
+    for (int cz = (int)std::floor(((float)p_lo.y - halo) / cs); cz <= (int)std::floor(((float)p_hi.y + halo) / cs); cz++) {
+        for (int cx = (int)std::floor(((float)p_lo.x - halo) / cs); cx <= (int)std::floor(((float)p_hi.x + halo) / cs); cx++) {
+            const Vector2i coords(cx, cz);
+            VividTerrainChunk *chunk = active_chunks.has(coords) ? active_chunks[coords] : nullptr;
+            // Creating the sparse layer is a main-thread scene-tree operation; this is the main thread.
+            VividSparseVoxelChunk *sv = chunk ? chunk->get_or_create_sparse_voxel_chunk() : nullptr;
+            const std::shared_ptr<VividVoxelEdits> edits = edits_of(coords, true);
+            const uint32_t before = edits->revision();
+            // Floor first, and unconditionally. A chunk at the edge of the coupling radius can
+            // receive no lattice point of this brush at all once the carve is clipped to what
+            // it can sample -- and it is precisely that chunk which would otherwise keep the
+            // shallow slab and re-open the seam.
+            if (p_floor < 1e8f) edits->require_floor_y(p_floor);
+            const VividEditBounds wrote = p_edit(*edits, VividSparseVoxelChunk::sampled_region(coords, chunk_size));
+            if (edits->revision() == before) continue;
+            touched++;
+            persistence.mark_edited(seed, coords);
+            far_terrain.edited(coords);
+            if (!sv) continue; // the far shell shows it
+            sv->mark_dirty_bricks(wrote);
+            // Timestamp for the latency read-out. Overwrites any earlier pending entry, so
+            // rapid repeat hits on one chunk measure the most recent brush, not the first.
+            deform_pending_usec[coords] = t0;
+            // Forced: the chunk is still at its target LOD and render mode, so the normal
+            // convergence early-out would drop this.
+            queue_voxelize_chunk(coords, true);
+        }
+    }
+    return touched;
+}
+
+void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
+                                       const Vector3 &p_extents, const Basis &p_basis) {
+    if (chunk_size <= 0) return;
+    VIVID_PROF_SCOPE(BRUSH);
+
+    // The lattice AABB this brush writes, resolved ONCE and shared by every chunk. Asking
+    // VividVoxelEdits for it rather than re-deriving it here is what stops the coupling test
+    // and the carve from ever disagreeing about how far a brush reaches -- for an ORIENTED box
+    // that reach is not something you can read off the half-extents.
+    const VividEditBounds brush = (p_shape == BRUSH_BOX)
+        ? VividVoxelEdits::box_bounds(p_center, p_extents, p_basis)
+        : (p_shape == BRUSH_CONE ? VividVoxelEdits::cone_bounds(p_center, p_extents.x, p_extents.y)
+                                 : VividVoxelEdits::sphere_bounds(p_center, p_extents.x));
+    if (!brush.valid) return;
 
     // ===== CROSS-CHUNK FLOOR =====
     // One value, taken from the BRUSH and not from any chunk, so that every coupled chunk sizes
@@ -1032,44 +1067,13 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
     // that is identical everywhere is worth more than one that is tight.
     const float required_floor = (float)brush.min_voxel.y;
 
-    int touched = 0;
-    for (int cz = cz0; cz <= cz1; cz++) {
-        for (int cx = cx0; cx <= cx1; cx++) {
-            const Vector2i coords(cx, cz);
-            if (!active_chunks.has(coords)) continue;   // not streamed in: nothing to carve yet
-            VividTerrainChunk *chunk = active_chunks[coords];
-            if (!chunk) continue;
-
-            // Creating the sparse layer is a main-thread scene-tree operation; this entry point
-            // is called from gameplay, i.e. the main thread, which is what makes that legal.
-            VividSparseVoxelChunk *sv = chunk->get_or_create_sparse_voxel_chunk();
-            if (!sv) continue;
-
-            // Floor first, and unconditionally. A chunk at the edge of the coupling radius can
-            // receive no lattice point of this brush at all once the carve is clipped to what
-            // it can sample -- and it is precisely that chunk which would otherwise keep the
-            // shallow slab and re-open the seam.
-            sv->require_floor_y(required_floor);
-
-            // EDIT-TIME: every chunk's copy of one brush carries the same world-clock stamp.
-            if (p_shape == BRUSH_BOX) {
-                sv->carve_box(p_center, p_extents, p_basis, world_time);
-            } else if (p_shape == BRUSH_CONE) {
-                sv->carve_cone(p_center, p_extents.x, p_extents.y, world_time);
-            } else {
-                sv->carve_sphere(p_center, p_extents.x, world_time);
-            }
-
-            // Timestamp for the latency read-out. Overwrites any earlier pending entry, so
-            // rapid repeat hits on one chunk measure the most recent brush, not the first.
-            deform_pending_usec[coords] = t0;
-
-            // Forced: the chunk is still at its target LOD and render mode, so the normal
-            // convergence early-out would drop this.
-            queue_voxelize_chunk(coords, true);
-            touched++;
-        }
-    }
+    // EDIT-TIME: every chunk's copy of one brush carries the same world-clock stamp.
+    const int touched = _edit_chunks(Vector2i(brush.min_voxel.x, brush.min_voxel.z), Vector2i(brush.max_voxel.x, brush.max_voxel.z), required_floor,
+        [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) {
+            if (p_shape == BRUSH_BOX) return r_edits.carve_box(p_center, p_extents, p_basis, p_region, world_time);
+            if (p_shape == BRUSH_CONE) return r_edits.carve_cone(p_center, p_extents.x, p_extents.y, p_region, world_time);
+            return r_edits.carve_sphere(p_center, p_extents.x, p_region, world_time);
+        });
 
     debris.strike(p_shape, p_center, p_extents, p_basis, world_time); // pieces already broken off
     if (touched > 0) {
@@ -1098,56 +1102,62 @@ void VividTerrainManager::deform_sphere(const Vector3 &p_world_center, float p_r
 
 void VividTerrainManager::remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs) {
     if (p_runs.empty()) return;
-    int lo_x = INT_MAX, hi_x = INT_MIN, lo_z = INT_MAX, hi_z = INT_MIN, lo_y = INT_MAX;
+    Vector2i lo(INT_MAX, INT_MAX), hi(INT_MIN, INT_MIN);
+    int lo_y = INT_MAX;
     for (const VividVoxelEdits::Run &r : p_runs) {
-        lo_x = MIN(lo_x, r.x); hi_x = MAX(hi_x, r.x);
-        lo_z = MIN(lo_z, r.z); hi_z = MAX(hi_z, r.z);
+        lo = lo.min(Vector2i(r.x, r.z));
+        hi = hi.max(Vector2i(r.x, r.z));
         lo_y = MIN(lo_y, r.y0);
     }
-    // The same coupling rule as a brush: every chunk that samples a removed point gets it.
-    const float halo = VividSparseVoxelChunk::max_grid_halo_world(chunk_size);
-    for (int cz = (int)std::floor(((float)lo_z - halo) / chunk_size); cz <= (int)std::floor(((float)hi_z + halo) / chunk_size); cz++) {
-        for (int cx = (int)std::floor(((float)lo_x - halo) / chunk_size); cx <= (int)std::floor(((float)hi_x + halo) / chunk_size); cx++) {
-            const Vector2i coords(cx, cz);
-            if (!active_chunks.has(coords) || !active_chunks[coords]) continue;
-            VividSparseVoxelChunk *sv = active_chunks[coords]->get_or_create_sparse_voxel_chunk();
-            const uint32_t before = sv->get_edit_revision();
-            sv->require_floor_y((float)(lo_y - 1));
-            sv->remove_runs(p_runs);
-            if (sv->get_edit_revision() != before) queue_voxelize_chunk(coords, true);
-        }
-    }
+    _edit_chunks(lo, hi, (float)(lo_y - 1), [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.remove_runs(p_runs, world_time, p_region); });
 }
 
 void VividTerrainManager::add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers) {
     if (p_layers.empty()) return;
-    int lo_x = INT_MAX, hi_x = INT_MIN, lo_z = INT_MAX, hi_z = INT_MIN;
+    Vector2i lo(INT_MAX, INT_MAX), hi(INT_MIN, INT_MIN);
     float lo_y = 1e9f;
     for (const VividVoxelEdits::Layer &l : p_layers) {
-        lo_x = MIN(lo_x, l.x); hi_x = MAX(hi_x, l.x);
-        lo_z = MIN(lo_z, l.z); hi_z = MAX(hi_z, l.z);
-        if (!l.solid) lo_y = MIN(lo_y, l.y0);
+        lo = lo.min(Vector2i(l.x, l.z));
+        hi = hi.max(Vector2i(l.x, l.z));
+        if (!l.solid) lo_y = MIN(lo_y, std::floor(l.y0) - 1.0f);
     }
-    const float halo = VividSparseVoxelChunk::max_grid_halo_world(chunk_size);
-    for (int cz = (int)std::floor(((float)lo_z - halo) / chunk_size); cz <= (int)std::floor(((float)hi_z + halo) / chunk_size); cz++) {
-        for (int cx = (int)std::floor(((float)lo_x - halo) / chunk_size); cx <= (int)std::floor(((float)hi_x + halo) / chunk_size); cx++) {
-            const Vector2i coords(cx, cz);
-            if (!active_chunks.has(coords) || !active_chunks[coords]) continue;
-            VividSparseVoxelChunk *sv = active_chunks[coords]->get_or_create_sparse_voxel_chunk();
-            const uint32_t before = sv->get_edit_revision();
-            if (lo_y < 1e8f) sv->require_floor_y(std::floor(lo_y) - 1.0f);
-            sv->add_layers(p_layers, world_time);
-            if (sv->get_edit_revision() != before) queue_voxelize_chunk(coords, true);
+    _edit_chunks(lo, hi, lo_y, [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.add_layers(p_layers, world_time, p_region); });
+}
+
+int VividTerrainManager::count_seam_faults() const {
+    int faults = 0;
+    const int halo = 2; // what the finest grid reads past its border
+    std::vector<std::pair<int, int>> a, b;
+    for (const KeyValue<Vector2i, VividTerrainChunk *> &pair : active_chunks) {
+        for (const Vector2i &step : { Vector2i(1, 0), Vector2i(0, 1) }) {
+            const std::shared_ptr<VividVoxelEdits> mine = persistence.loaded_edits_of(seed, pair.key), other = persistence.loaded_edits_of(seed, pair.key + step);
+            if (!mine && !other) continue;
+            int here = 0;
+            Vector2i first;
+            for (int along = 0; along <= chunk_size; along++) {
+                for (int across = -halo; across <= halo; across++) {
+                    const Vector2i at = pair.key * chunk_size + (step.x ? Vector2i(chunk_size + across, along) : Vector2i(along, chunk_size + across));
+                    const int top = (int)std::floor(biome_data->calculate_height((float)at.x, (float)at.y));
+                    a.assign(1, { -100000, top });
+                    b = a;
+                    if (mine) mine->cut_column(at.x, at.y, a);
+                    if (other) other->cut_column(at.x, at.y, b);
+                    if (a == b) continue;
+                    if (here++ == 0) first = at;
+                }
+            }
+            if (here > 0) VIVID_LOG("[SEAM] ", pair.key, " and ", pair.key + step, ": ", here, " column(s) differ, first ", first);
+            faults += here;
         }
     }
+    return faults;
 }
 
 float VividTerrainManager::ground_height(float p_x, float p_z) const {
     if (biome_data.is_null()) return 0.0f;
     const float h = biome_data->calculate_height(p_x, p_z);
-    const Vector2i coords = world_to_chunk_coords(p_x, p_z);
-    if (!active_chunks.has(coords) || !active_chunks[coords]->sparse_voxel_chunk) return h;
-    return active_chunks[coords]->sparse_voxel_chunk->get_edits().carve_height(p_x, p_z, h);
+    const std::shared_ptr<VividVoxelEdits> edits = persistence.loaded_edits_of(seed, world_to_chunk_coords(p_x, p_z));
+    return edits ? edits->carve_height(p_x, p_z, h) : h;
 }
 
 bool VividTerrainManager::aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const {
@@ -1285,11 +1295,7 @@ void VividTerrainManager::process_deferred_jobs() {
 // Bounded: a stuck counter must not hang the process on quit. In-flight meshing is tens of
 // milliseconds, so the deadline is never reached in practice.
 void VividTerrainManager::persist_all_voxel_edits() {
-    for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
-        if (pair.value && pair.value->sparse_voxel_chunk) {
-            pair.value->sparse_voxel_chunk->persist_edits();
-        }
-    }
+    persistence.save_all_edits(seed);
 }
 
 void VividTerrainManager::begin_shutdown() {
@@ -1469,6 +1475,7 @@ void VividTerrainManager::_bind_methods() {
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "voxel_lod_distance", PROPERTY_HINT_RANGE, "0.25,8.0,0.05"), "set_voxel_lod_distance", "get_voxel_lod_distance");
 
     ADD_SUBGROUP("Meshing", "");
+    ClassDB::bind_method(D_METHOD("count_seam_faults"), &VividTerrainManager::count_seam_faults);
     ClassDB::bind_method(D_METHOD("deform_sphere", "world_center", "radius"), &VividTerrainManager::deform_sphere);
     ClassDB::bind_method(D_METHOD("deform_box", "world_center", "half_extents", "basis"), &VividTerrainManager::deform_box, DEFVAL(Basis()));
     ClassDB::bind_method(D_METHOD("ground_height", "x", "z"), &VividTerrainManager::ground_height);

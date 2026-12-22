@@ -1,5 +1,6 @@
 #include "vivid_terrain_persistence.h"
 #include "vivid_world_save_system.h"
+#include "vivid_sparse_voxel_chunk.h"
 #include "../../core/vivid_log.h"
 
 #include <climits>
@@ -119,10 +120,12 @@ namespace {
 // Upper bound on a decompressed edit blob, so a corrupt header cannot make decompress allocate
 // gigabytes. 64 MB is ~5.5M edited samples in one chunk — far past anything a player digs.
 constexpr uint32_t MAX_EDIT_BLOB = 64u * 1024u * 1024u;
+constexpr uint32_t LATEST_EDITS = 6;
 } // namespace
 
-bool VividTerrainPersistence::save_voxel_edits(int seed, const Vector2i &coords,
-                                               const std::vector<uint8_t> &raw) {
+bool VividTerrainPersistence::_write(int seed, const Vector2i &coords, Store &r_store) {
+    const uint32_t revision = r_store.edits->revision();
+    const std::vector<uint8_t> raw = r_store.edits->serialize();
     if (!save_system_ref || raw.empty() || raw.size() > MAX_EDIT_BLOB) return false;
 
     PackedByteArray plain;
@@ -137,40 +140,96 @@ bool VividTerrainPersistence::save_voxel_edits(int seed, const Vector2i &coords,
     std::memcpy(file.ptrw() + 4, packed.ptr(), (size_t)packed.size());
 
     const bool ok = save_system_ref->save_voxel_deltas(seed, coords, file);
-    if (ok && edited_chunks_loaded && edited_chunks_seed == seed) edited_chunks.insert(coords);
+    if (ok) r_store.saved_revision = revision;
     VIVID_LOG("[EDIT-PERSIST] save chunk ", coords, ok ? " ok " : " FAILED ", (int64_t)raw.size(),
               " -> ", file.size(), " bytes");
     return ok;
 }
 
-bool VividTerrainPersistence::has_voxel_edits(int seed, const Vector2i &coords) {
-    if (!save_system_ref) return false;
-    if (!edited_chunks_loaded || edited_chunks_seed != seed) {
-        edited_chunks.clear();
-        for (const Vector2i &c : save_system_ref->list_voxel_delta_chunks(seed)) edited_chunks.insert(c);
-        edited_chunks_seed = seed;
-        edited_chunks_loaded = true;
-    }
-    return edited_chunks.has(coords);
+void VividTerrainPersistence::save_edits(int seed, const Vector2i &coords) {
+    if (stores_seed != seed || !stores.has(coords)) return;
+    Store &s = stores[coords];
+    if (s.edits->revision() != s.saved_revision) _write(seed, coords, s);
 }
 
-bool VividTerrainPersistence::load_voxel_edits(int seed, const Vector2i &coords,
-                                               std::vector<uint8_t> &out_raw) {
-    out_raw.clear();
-    if (!save_system_ref) return false;
+void VividTerrainPersistence::save_all_edits(int seed) {
+    if (stores_seed != seed) return;
+    for (KeyValue<Vector2i, Store> &pair : stores)
+        if (pair.value.edits->revision() != pair.value.saved_revision) _write(seed, pair.key, pair.value);
+}
 
+void VividTerrainPersistence::save_some_edits(int seed) {
+    if (stores_seed != seed) return;
+    for (KeyValue<Vector2i, Store> &pair : stores) {
+        if (pair.value.edits->revision() == pair.value.saved_revision || pair.value.edits.use_count() > 1) continue; // a node saves its own
+        _write(seed, pair.key, pair.value);
+        return;
+    }
+}
+
+void VividTerrainPersistence::forget_edits() {
+    stores.clear();
+    edited_chunks_loaded = false;
+}
+
+const HashSet<Vector2i> &VividTerrainPersistence::edited_chunks_of(int seed) {
+    if (!edited_chunks_loaded || edited_chunks_seed != seed) {
+        edited_chunks.clear();
+        if (save_system_ref)
+            for (const Vector2i &c : save_system_ref->list_voxel_delta_chunks(seed)) edited_chunks.insert(c);
+        edited_chunks_seed = seed;
+        edited_chunks_loaded = save_system_ref != nullptr;
+    }
+    return edited_chunks;
+}
+
+std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::loaded_edits_of(int seed, const Vector2i &coords) const {
+    if (stores_seed != seed || !stores.has(coords)) return nullptr;
+    return stores[coords].edits;
+}
+
+std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::edits_of(int seed, const Vector2i &coords, bool p_create, int chunk_size) {
+    if (stores_seed != seed) {
+        stores.clear();
+        stores_seed = seed;
+    }
+    if (stores.has(coords)) return stores[coords].edits;
+    const bool on_disk = has_voxel_edits(seed, coords);
+    if (!on_disk && !p_create) return nullptr;
+
+    Store s;
+    uint32_t version = LATEST_EDITS;
+    if (on_disk) s.edits = _read(seed, coords, version);
+    if (!s.edits) s.edits = std::make_shared<VividVoxelEdits>();
+    s.saved_revision = s.edits->revision();
+    const int cs = chunk_size;
+    for (int k = 0; k < 9 && version < LATEST_EDITS && cs > 0; k++) { // SEAM-HEAL, once per old save
+        const Vector2i other = coords + Vector2i(k % 3 - 1, k / 3 - 1);
+        uint32_t v = 0;
+        if (other == coords || !has_voxel_edits(seed, other)) continue;
+        const std::shared_ptr<VividVoxelEdits> owner = stores.has(other) ? stores[other].edits : _read(seed, other, v);
+        if (!owner) continue;
+        VividEditBounds owned;
+        owned.min_voxel = Vector3i(other.x * cs, 0, other.y * cs);
+        owned.max_voxel = Vector3i(other.x * cs + cs - 1, 0, other.y * cs + cs - 1);
+        s.edits->adopt(*owner, owned, VividSparseVoxelChunk::sampled_region(coords, cs));
+    }
+    stores[coords] = s;
+    return s.edits;
+}
+
+std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::_read(int seed, const Vector2i &coords, uint32_t &r_version) {
+    if (!save_system_ref) return nullptr;
     const PackedByteArray file = save_system_ref->load_voxel_deltas(seed, coords);
-    if (file.size() < 4) return false;
-
     uint32_t raw_size = 0;
-    std::memcpy(&raw_size, file.ptr(), 4);
-    if (raw_size == 0 || raw_size > MAX_EDIT_BLOB) return false;
-
-    const PackedByteArray packed = file.slice(4);
-    const PackedByteArray plain = packed.decompress((int64_t)raw_size, FileAccess::COMPRESSION_ZSTD);
-    if ((uint32_t)plain.size() != raw_size) return false;
-
-    out_raw.resize(raw_size);
-    std::memcpy(out_raw.data(), plain.ptr(), raw_size);
-    return true;
+    if (file.size() >= 4) std::memcpy(&raw_size, file.ptr(), 4);
+    if (raw_size == 0 || raw_size > MAX_EDIT_BLOB) return nullptr;
+    const PackedByteArray plain = file.slice(4).decompress((int64_t)raw_size, FileAccess::COMPRESSION_ZSTD);
+    auto edits = std::make_shared<VividVoxelEdits>();
+    if ((uint32_t)plain.size() != raw_size || !edits->deserialize(plain.ptr(), raw_size, &r_version)) {
+        VIVID_ERR("[EDIT-PERSIST] chunk ", coords, ": saved edit file is not a valid edit store; ignored");
+        return nullptr;
+    }
+    VIVID_LOG("[EDIT-PERSIST] restored chunk ", coords, " edits=", edits->edit_count());
+    return edits;
 }

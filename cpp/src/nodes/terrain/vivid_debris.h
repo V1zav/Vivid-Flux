@@ -157,7 +157,6 @@ private:
         bool cut = false;      // the ground has been told to lose it
         bool released = false;
         bool settled = false;  // static until the ground under it is touched
-        bool held = false;     // over land that is not loaded
         bool striking = false; // a worker is cutting it
         bool stamping = false; // a worker is working out its heap or its print
         bool merging = false;  // the land has it; the body goes once the land shows it
@@ -176,6 +175,8 @@ private:
         uint64_t look_id = 0;  // its mesh, drawn between physics ticks
         Transform3D before, now;
         std::vector<std::pair<Vector2i, uint32_t>> waiting; // chunk, edit revision to be applied
+        bool shell = false;       // a part of it stood where only the far shell is drawn
+        uint32_t shell_stamp = 0; // what the shell has to show before it may go
     };
     struct Ground {
         Vector2i coords;

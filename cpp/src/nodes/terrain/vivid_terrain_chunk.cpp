@@ -186,7 +186,7 @@ void VividTerrainChunk::refresh_carved_heightmap() {
 
 void VividTerrainChunk::sync_saved_edits(bool p_rebuild) {
     if (sparse_voxel_chunk) {
-        sparse_voxel_chunk->reload_edits();
+        sparse_voxel_chunk->restore_edits();
     } else {
         if (!terrain_manager->persistence.has_voxel_edits(terrain_manager->seed, chunk_coords)) return;
         get_or_create_sparse_voxel_chunk();
