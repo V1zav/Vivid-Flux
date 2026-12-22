@@ -1,4 +1,6 @@
 #include "vivid_player.h"
+#include "vivid_minimap.h"
+#include <godot_cpp/classes/canvas_layer.hpp>
 #include "../../core/vivid_physics_layers.h"
 #include "data/resources/vivid_biome_data.h"
 #include "../terrain/vivid_world_save_system.h"
@@ -208,6 +210,7 @@ void VividPlayer::_ready() {
     camera->set_name("PlayerCamera");
     add_child(camera);
     camera->set_position(Vector3(0, CAMERA_EYE_HEIGHT, 0));
+    eye_height = CAMERA_EYE_HEIGHT;
     // Camera Z-Far: Increase far plane to make sure terrain is visible
     camera->set_far(2000.0f);
     apply_user_settings();
@@ -248,6 +251,13 @@ void VividPlayer::_ready() {
     settings_menu = memnew(VividSettingsMenu);
     settings_menu->set_name("SettingsMenu");
     add_child(settings_menu);
+
+    CanvasLayer *map_layer = memnew(CanvasLayer);
+    map_layer->set_name("Minimap");
+    add_child(map_layer);
+    minimap = memnew(VividMinimap);
+    map_layer->add_child(minimap);
+    minimap->set_visible(hud_mode != HUD_OFF);
 
     // Footprints: whatever node keeps ground traces listens to this body's feet.
     if (Object *traces = get_tree()->get_first_node_in_group("ground_traces")) connect("footstep", Callable(traces, "on_footstep"));
@@ -508,6 +518,7 @@ void VividPlayer::apply_user_settings() {
 void VividPlayer::set_hud_mode(int p_mode) {
     hud_mode = CLAMP(p_mode, 0, HUD_MODE_COUNT - 1);
     hud_timer = 0.0f;
+    if (minimap) minimap->set_visible(hud_mode != HUD_OFF);
     vivid_settings::set("display", "hud_mode", hud_mode);
     vivid_settings::save();
 }
@@ -777,9 +788,26 @@ void VividPlayer::update_camera(double delta) {
 
     // Eased, not snapped: a hard jump every time the ray flickers on a voxel edge reads as
     // camera stutter, which is worse than the brief clip it prevents.
-    const float current = camera->get_position().y;
+    const float current = eye_height;
     const float t = Math::min(1.0f, (float)delta * CAMERA_CLEARANCE_SPEED);
-    camera->set_position(Vector3(0.0f, current + (target_eye - current) * t, 0.0f));
+    eye_height = current + (target_eye - current) * t;
+}
+
+void VividPlayer::_process(double) {
+    if (!camera) return;
+    static constexpr float JUMP_CUT = 4.0f; // metres in one tick: a teleport, not a movement
+    const Engine *engine = Engine::get_singleton();
+    const Transform3D xf = get_global_transform();
+    if (engine->get_physics_frames() != eye_tick) {
+        eye_tick = engine->get_physics_frames();
+        eye_before = eye_now;
+        eye_now = xf.origin;
+    }
+    if (eye_now.distance_to(xf.origin) > JUMP_CUT) eye_now = xf.origin;
+    if (eye_before.distance_to(eye_now) > JUMP_CUT) eye_before = eye_now;
+    const Vector3 shown = eye_before.lerp(eye_now, (float)engine->get_physics_interpolation_fraction());
+    camera->set_rotation(Vector3(camera_rotation_x, 0, 0));
+    camera->set_position(Vector3(0.0f, eye_height, 0.0f) + xf.basis.inverse().xform(shown - xf.origin));
 }
 
 // Геттеры и сеттеры

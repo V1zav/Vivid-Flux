@@ -74,6 +74,8 @@ ui_down={
 
 [physics]
 
+common/max_physics_steps_per_frame=3
+common/physics_jitter_fix=0.0
 3d/physics_engine="Jolt Physics"
 
 [rendering]

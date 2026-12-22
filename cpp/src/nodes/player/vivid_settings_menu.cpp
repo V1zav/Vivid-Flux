@@ -39,7 +39,9 @@ VividPlayer *VividSettingsMenu::_player() const { return Object::cast_to<VividPl
 
 namespace {
 enum AntiAliasing { AA_OFF, AA_FXAA, AA_SMAA, AA_MSAA_2X, AA_MSAA_4X, AA_TAA, AA_FSR2_NATIVE };
-constexpr int FPS_LIMITS[] = { 0, 30, 60, 90, 120, 144, 165, 240 };
+// The first is "as fast as it goes", the second leaves it to the screen (VSync).
+constexpr int FPS_UNLIMITED = 0, FPS_VSYNC = 1;
+constexpr int FPS_LIMITS[] = { 0, 0, 30, 60, 90, 120, 144, 165, 240 };
 constexpr float UPSCALE[] = { 1.0f, 0.77f, 0.67f, 0.59f, 0.5f };
 constexpr int SCREEN_SPACE_AA_SMAA = 2; // Godot 4.5+; the 4.3 bindings do not name it
 } // namespace
@@ -60,7 +62,7 @@ void VividSettingsMenu::set_fullscreen(Window *p_window, bool p_on) {
 
 void VividSettingsMenu::apply_display(Window *p_window) {
     if (!p_window) return;
-    const int fps = CLAMP((int)vivid_settings::get("display", "fps_limit", 0), 0, (int)(sizeof(FPS_LIMITS) / sizeof(FPS_LIMITS[0])) - 1);
+    const int fps = CLAMP((int)vivid_settings::get("display", "frame_limit", FPS_UNLIMITED), 0, (int)(sizeof(FPS_LIMITS) / sizeof(FPS_LIMITS[0])) - 1);
     Engine::get_singleton()->set_max_fps(FPS_LIMITS[fps]);
 
     const int aa = vivid_settings::get("display", "anti_aliasing", (int)AA_SMAA);
@@ -77,7 +79,7 @@ void VividSettingsMenu::apply_display(Window *p_window) {
 
     if (DisplayServer::get_singleton()->get_name() == "headless") return;
     set_fullscreen(p_window, vivid_settings::get("display", "fullscreen", false));
-    DisplayServer::get_singleton()->window_set_vsync_mode((bool)vivid_settings::get("display", "vsync", true)
+    DisplayServer::get_singleton()->window_set_vsync_mode(fps == FPS_VSYNC
             ? DisplayServer::VSYNC_ENABLED : DisplayServer::VSYNC_DISABLED);
 }
 
@@ -156,10 +158,11 @@ void VividSettingsMenu::_build() {
         fullscreen_button->set_disabled(true);
         fullscreen_button->set_text("not in the editor's Game tab");
     }
-    _add_switch("VSync", "vsync", vivid_settings::get("display", "vsync", true));
     PackedStringArray limits;
-    for (int fps : FPS_LIMITS) limits.push_back(fps == 0 ? String("Unlimited") : String::num_int64(fps));
-    _add_choice("Frame limit (VSync off)", "fps_limit", limits, vivid_settings::get("display", "fps_limit", 0));
+    limits.push_back("Unlimited");
+    limits.push_back("Screen (VSync)");
+    for (int k = FPS_VSYNC + 1; k < (int)(sizeof(FPS_LIMITS) / sizeof(FPS_LIMITS[0])); k++) limits.push_back(String::num_int64(FPS_LIMITS[k]));
+    _add_choice("Frame limit", "frame_limit", limits, vivid_settings::get("display", "frame_limit", FPS_UNLIMITED));
     _add_choice("Anti-aliasing", "anti_aliasing", PackedStringArray({ "Off", "FXAA", "SMAA", "MSAA 2x", "MSAA 4x", "TAA", "FSR 2 native" }),
                 vivid_settings::get("display", "anti_aliasing", (int)AA_SMAA));
     _add_choice("Upscaling (FSR 2)", "upscaling", PackedStringArray({ "Off", "Ultra quality", "Quality", "Balanced", "Performance" }),

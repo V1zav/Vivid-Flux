@@ -31,7 +31,8 @@
 | `vivid_collision_manager` | heightmap-коллизия (своё состояние — образец владения) |
 | `vivid_terrain_persistence` / `vivid_world_save_system` | отложенные save-джобы / диск |
 | `vivid_world_lifecycle` | смена сида/размера, полная пересборка мира |
-| `vivid_debris` | отрезанная земля (ISLANDS): поиск висящих кусков на воркере, их `RigidBody3D`, опора вдали от игрока (слой `FAR_GROUND`) |
+| `vivid_debris` | отрезанная земля (ISLANDS): поиск висящих кусков на воркере, их `RigidBody3D`, опора вдали от игрока (слой `FAR_GROUND`), улёгшиеся куски статичны (SETTLE) |
+| `player/vivid_minimap` | миникарта: картинка из генератора на воркере, метки по группам |
 | `vivid_far_terrain` | дальняя оболочка до ~900 м (FAR-SHELL): сетка на воркере, маска загруженных чанков, общий с чанками шейдер |
 | `vivid_terrain` | **DEPRECATED** одномешевый ландшафт, только для старых сцен |
 

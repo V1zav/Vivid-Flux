@@ -32,6 +32,7 @@ void VividPickup::_notification(int p_what) {
     // shapes/meshes in the scene.
     if (p_what == NOTIFICATION_READY) {
         if (Engine::get_singleton()->is_editor_hint()) return;
+        add_to_group("pickup"); // the minimap looks here
         bool has_shape = false;
         TypedArray<Node> kids = get_children();
         for (int i = 0; i < kids.size(); i++) {

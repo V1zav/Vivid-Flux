@@ -24,7 +24,7 @@ class VividTerrainManager;
 
 // Physical numbers of one ground kind, copied out of the resources for a worker.
 struct VividGroundSpec {
-    float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.0f;
+    float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.5f;
     bool loose() const { return repose < VividGroundMaterial::LOOSE_BELOW; }
 };
 
@@ -58,10 +58,15 @@ public:
     Ref<ShaderMaterial> get_material() const { return material; }
 
 private:
-    static constexpr int MAX_PIECES = 48;        // alive at once
-    static constexpr int MAX_NEW_PIECES = 24;    // from one check; smaller ones just vanish
+    static constexpr int MAX_PIECES = 32;        // alive at once
+    static constexpr int MAX_NEW_PIECES = 12;    // from one check; smaller ones just vanish
+    static constexpr int CRUMB_SAMPLES = 4;      // m3; smaller than this is dust: no body at all
     static constexpr int SMALL_SAMPLES = 40;     // m3; smaller pieces are cleaned up once at rest
-    static constexpr float SMALL_LIFETIME = 90.0f;
+    static constexpr float SMALL_LIFETIME = 45.0f;
+    static constexpr uint64_t SPAWN_BUDGET_USEC = 2000; // bodies made per frame, at least one
+    // SETTLE: a piece this slow for this long becomes static. Jolt keeps a whole heap awake while
+    // any body in it twitches: 48 stacked pieces cost 5-20 ms per physics step, for good.
+    static constexpr float SETTLE_SPEED = 0.25f, SETTLE_SPIN = 0.1f, SETTLE_SECONDS = 0.6f;
     static constexpr double RELEASE_TIMEOUT = 4.0;
     static constexpr float STIR_SECONDS = 3.0f; // longer than an edit takes to reach the collider
 
@@ -87,10 +92,19 @@ private:
         uint64_t body_id = 0;
         int samples = 0;
         float radius = 1.0f;
+        float gravity_scale = 1.0f;
         float age = 0.0f;
         float stir = 0.0f; // seconds left during which it may not fall asleep
+        float still = 0.0f;
         double wait = 0.0;
+        bool grounded = false; // the land it will fall on has colliders
+        bool lost = false;
+        bool cut = false;      // the ground has been told to lose it
         bool released = false;
+        bool settled = false;  // static until the ground under it is touched
+        bool held = false;     // over land that is not loaded
+        uint64_t look_id = 0;  // its mesh, drawn between physics ticks
+        Transform3D before, now;
         std::vector<std::pair<Vector2i, uint32_t>> waiting; // chunk, edit revision to be applied
     };
     struct Ground {
@@ -103,6 +117,9 @@ private:
     void _dispatch();
     void _apply();
     void _spawn(Built &p_piece);
+    void _finish_apply();
+    void _stir(const Vector2i &p_min, const Vector2i &p_max);
+    static void _smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, float p_fraction);
     bool _ready_to_fall(Piece &p_piece);
     void _update_ground();
     void _free_ground(Ground &p_ground);
@@ -111,8 +128,13 @@ private:
     Ref<ShaderMaterial> material;
     std::vector<Region> pending;
     std::vector<Piece> pieces;
+    std::vector<Built> spawning; // found, not all in the world yet; the ground keeps them till then
+    size_t spawn_next = 0;
+    std::vector<uint64_t> fresh; // bodies of `spawning`, to be told what to wait for
+    uint64_t last_tick = 0;
     std::vector<Ground> grounds;
     float ground_timer = 0.0f;
+    double remove_ms = 0.0; // last removal from the terrain, for the slow-frame log
     int task_seed = 0;
     bool in_flight = false;
 

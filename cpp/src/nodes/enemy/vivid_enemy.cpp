@@ -56,6 +56,7 @@ void VividEnemy::_bind_methods() {
 void VividEnemy::_notification(int p_what) {
     if (p_what == NOTIFICATION_READY) {
         if (Engine::get_singleton()->is_editor_hint()) return;
+        add_to_group("enemy"); // the minimap looks here
         // Auto capsule so a bare node works in a test scene.
         bool has_shape = false;
         TypedArray<Node> kids = get_children();

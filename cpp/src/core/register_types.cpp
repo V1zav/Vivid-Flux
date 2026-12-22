@@ -25,6 +25,7 @@
 #include "../nodes/magic/vivid_magic_wall.h"
 #include "../nodes/magic/vivid_workbench.h"
 #include "../nodes/player/vivid_settings_menu.h"
+#include "../nodes/player/vivid_minimap.h"
 #include "../nodes/world/vivid_gravity_zone.h"
 #include "../nodes/world/vivid_ground_traces.h"
 #include "../nodes/world/vivid_weather.h"
@@ -81,6 +82,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     ClassDB::register_class<VividMagicWall>();
     ClassDB::register_class<VividWorkbench>();
     ClassDB::register_class<VividSettingsMenu>();
+    ClassDB::register_class<VividMinimap>();
 
     // World reactions
     ClassDB::register_class<VividGravityZone>();

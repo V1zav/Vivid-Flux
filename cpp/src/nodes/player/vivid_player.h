@@ -126,6 +126,11 @@ private:
 
     // Internal state
     float camera_rotation_x = 0.0f;
+    // The body moves with the physics tick (60 Hz); the eye is drawn in between (EYE-SMOOTH).
+    float eye_height = 0.0f;
+    Vector3 eye_before, eye_now;
+    uint64_t eye_tick = 0;
+    class VividMinimap *minimap = nullptr;
     Label* fps_label = nullptr;
 
 protected:
@@ -138,6 +143,7 @@ public:
     void _ready() override;
     void _input(const Ref<InputEvent> &event) override;
     void _physics_process(double delta) override;
+    void _process(double delta) override;
 
     // Getters and setters for Inspector
     void set_speed(float p_speed);

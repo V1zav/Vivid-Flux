@@ -50,6 +50,7 @@
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector3i.hpp>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -257,7 +258,11 @@ private:
     double latest_time_ = 0.0;
 
     static inline int64_t column_key(int x, int z) { return ((int64_t)x << 32) | (uint32_t)z; }
-    std::unordered_map<int64_t, std::vector<std::pair<int32_t, int32_t>>> removed; // column -> [y0, y1]
+    // column -> [y0, y1]. Shared between copies and cloned on write: a worker's snapshot of a
+    // felled hill is thousands of columns, taken on the main thread.
+    using Removed = std::unordered_map<int64_t, std::vector<std::pair<int32_t, int32_t>>>;
+    std::shared_ptr<Removed> removed_ = std::make_shared<Removed>();
+    const Removed &removed() const { return *removed_; }
     size_t removed_count = 0;
     bool add_run(const Run &p_run); // caller holds the lock
 

@@ -90,7 +90,7 @@ func _physics_process(_delta: float) -> bool:
 				_check(b[0].mass > 50000.0 and b[0].mass < 2000000.0, "it weighs %.0f t" % (b[0].mass / 1000.0))
 		340: # dig under it once it lies still
 			set_meta("rest", _bodies()[0].global_position.y)
-			_check(_bodies()[0].sleeping, "it comes to rest")
+			_check(_bodies()[0].sleeping or _bodies()[0].freeze, "it comes to rest")
 			_m.call("deform_sphere", _bodies()[0].global_position - Vector3(0, 5, 0), 6.0)
 		460:
 			var sank: float = float(get_meta("rest")) - _bodies()[0].global_position.y

@@ -44,7 +44,7 @@ public:
     VividSettingsMenu();
     void toggle(); // also releases / captures the mouse; saves on closing
 
-    // Window mode, vsync, frame limit, anti-aliasing and upscaling from the settings file.
+    // Window mode, frame limit or vsync, anti-aliasing and upscaling from the settings file.
     // The window part is a no-op without a real window (headless).
     static void apply_display(Window *p_window);
     static void set_fullscreen(Window *p_window, bool p_on);

@@ -22,7 +22,9 @@ private:
                                    // LOOSE_BELOW a crater slumps and a broken piece crumbles.
     float friction = 0.7f;
     float bounce = 0.05f;
-    float gravity_scale = 1.0f;    // share of gravity a broken piece feels: 0 floats, < 0 rises
+    // Share of gravity a broken piece feels: 0 floats, < 0 rises. Above 1 because a hill that
+    // falls at 9.8 m/s2 looks slow: the eye judges by its size.
+    float gravity_scale = 1.5f;
 
 protected:
     static void _bind_methods();

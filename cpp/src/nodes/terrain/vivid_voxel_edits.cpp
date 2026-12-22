@@ -167,7 +167,8 @@ VividEditBounds VividVoxelEdits::carve_cone(const Vector3 &p_apex, float p_slope
 // ===== DETACHED PIECES (ISLANDS) =====
 
 bool VividVoxelEdits::add_run(const Run &p_run) {
-    auto &column = removed[column_key(p_run.x, p_run.z)];
+    if (removed_.use_count() > 1) removed_ = std::make_shared<Removed>(*removed_);
+    auto &column = (*removed_)[column_key(p_run.x, p_run.z)];
     for (const auto &r : column) {
         if (r.first <= p_run.y0 && r.second >= p_run.y1) return false;
     }
@@ -227,7 +228,7 @@ void VividVoxelEdits::copy_from(const VividVoxelEdits &p_other) {
     std::scoped_lock lock(mutex, p_other.mutex);
     prims = p_other.prims;
     overrides = p_other.overrides;
-    removed = p_other.removed;
+    removed_ = p_other.removed_;
     removed_count = p_other.removed_count;
     latest_time_ = p_other.latest_time_;
     floor_y = p_other.floor_y;
@@ -302,7 +303,7 @@ int VividVoxelEdits::primitive_count() const {
 
 bool VividVoxelEdits::is_empty() const {
     std::lock_guard<std::mutex> lock(mutex);
-    return overrides.empty() && prims.empty() && removed.empty();
+    return overrides.empty() && prims.empty() && removed().empty();
 }
 
 int VividVoxelEdits::edit_count() const {
@@ -314,7 +315,7 @@ void VividVoxelEdits::clear() {
     std::lock_guard<std::mutex> lock(mutex);
     overrides.clear();
     prims.clear();
-    removed.clear();
+    removed_ = std::make_shared<Removed>();
     removed_count = 0;
     latest_time_ = 0.0;
     floor_y = 3.4028235e38f;
@@ -383,7 +384,7 @@ std::vector<uint8_t> VividVoxelEdits::serialize() const {
         put<int64_t>(p, kv.first);
         put<float>(p, kv.second);
     }
-    for (const auto &kv : removed) {
+    for (const auto &kv : removed()) {
         for (const auto &r : kv.second) {
             put<int32_t>(p, (int32_t)(kv.first >> 32));
             put<int32_t>(p, (int32_t)(uint32_t)kv.first);
@@ -475,7 +476,7 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size) {
     }
 
     std::lock_guard<std::mutex> lock(mutex);
-    removed.clear();
+    removed_ = std::make_shared<Removed>();
     removed_count = 0;
     for (const Run &r : runs) add_run(r);
     overrides.swap(loaded);
@@ -547,9 +548,9 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
                 changed = true;
             }
         }
-        if (!removed.empty()) {
-            const auto it = removed.find(column_key((int)std::lround(p_x), (int)std::lround(p_z)));
-            if (it != removed.end()) {
+        if (!removed().empty()) {
+            const auto it = removed().find(column_key((int)std::lround(p_x), (int)std::lround(p_z)));
+            if (it != removed().end()) {
                 // The sample under a run is air (that is what cut it off), so the next pass
                 // finds the brush that contains it and drops to the real ground.
                 for (const auto &r : it->second) {
@@ -591,8 +592,8 @@ void VividVoxelEdits::cut_column(int p_x, int p_z, std::vector<std::pair<int, in
         while (a <= b && q.cut(Vector3((float)p_x, (float)b, (float)p_z)) >= 0.0f) b--;
         take(a, b);
     }
-    const auto it = removed.find(column_key(p_x, p_z));
-    if (it != removed.end()) for (const auto &r : it->second) take(r.first, r.second);
+    const auto it = removed().find(column_key(p_x, p_z));
+    if (it != removed().end()) for (const auto &r : it->second) take(r.first, r.second);
     if (!overrides.empty() && r_runs.size() > 0) {
         for (int y = r_runs.back().second; y >= (int)std::floor(std::min(floor_y, 1e6f)); y--) {
             const auto o = overrides.find(pack(p_x, y, p_z));
@@ -622,14 +623,19 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
                                     const Vector3 &p_grid_origin, float p_scale_xz) const {
     if (!p_density || p_size_xz <= 0 || p_size_y <= 0 || p_scale_xz <= 0.0f) return;
 
-    std::lock_guard<std::mutex> lock(mutex);
-    if (overrides.empty() && prims.empty() && removed.empty()) return;
+    // Work on a snapshot: evaluating the brushes takes milliseconds, and the main thread waits on
+    // this lock for every height it asks about.
+    std::unique_lock<std::mutex> lock(mutex);
+    if (overrides.empty() && prims.empty() && removed().empty()) return;
+    const std::vector<Primitive> my_prims = prims;
+    const std::shared_ptr<const Removed> my_removed = removed_;
+    if (overrides.empty()) lock.unlock();
 
     // Primitives: evaluate the SDF at every grid sample inside the primitive's lattice AABB, at
     // the grid's own resolution (any scale_xz — a coarse LOD grid gets exact values, not just
     // the lattice points that happen to coincide with its samples).
     const float inv_scale = 1.0f / p_scale_xz;
-    for (const Primitive &q : prims) {
+    for (const Primitive &q : my_prims) {
         const VividEditBounds &b = q.bounds;
         const int x0 = std::max(0, (int)std::ceil(((float)b.min_voxel.x - p_grid_origin.x) * inv_scale - 1e-4f));
         const int x1 = std::min(p_size_xz - 1, (int)std::floor(((float)b.max_voxel.x - p_grid_origin.x) * inv_scale + 1e-4f));
@@ -649,7 +655,7 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
             }
         }
     }
-    for (const auto &kv : removed) {
+    for (const auto &kv : *my_removed) {
         const float fx = ((float)(int32_t)(kv.first >> 32) - p_grid_origin.x) * inv_scale;
         const float fz = ((float)(int32_t)(uint32_t)kv.first - p_grid_origin.z) * inv_scale;
         const int gx = (int)std::lround(fx), gz = (int)std::lround(fz);
@@ -664,7 +670,7 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
             }
         }
     }
-    if (overrides.empty()) return;
+    if (!lock.owns_lock()) return;
 
     // Iterating the SPARSE SET and projecting each edit into the grid, rather than walking the
     // grid and querying the map per sample. A chunk grid is ~200k samples; a crater is a few

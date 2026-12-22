@@ -21,6 +21,7 @@ void VividExtractionPoint::_notification(int p_what) {
     // Bare-node convenience shape (see VividPickup) so a test scene works without manual setup.
     if (p_what == NOTIFICATION_READY) {
         if (Engine::get_singleton()->is_editor_hint()) return;
+        add_to_group("extraction"); // the minimap looks here
         bool has_shape = false;
         TypedArray<Node> kids = get_children();
         for (int i = 0; i < kids.size(); i++) {
