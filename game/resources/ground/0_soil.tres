@@ -1,0 +1,8 @@
+[gd_resource type="VividGroundMaterial" format=3]
+
+[resource]
+material_name = "Soil"
+density = 1600.0
+repose_angle = 90.0
+friction = 0.8
+bounce = 0.0

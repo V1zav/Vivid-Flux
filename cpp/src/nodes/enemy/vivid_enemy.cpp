@@ -21,7 +21,7 @@ VividEnemy::VividEnemy() {
     hp = max_hp;
     // Found by the player's melee hitbox and beam; stands on terrain, blocked by conjured walls.
     set_collision_layer(vivid_layers::ENEMY);
-    set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER);
+    set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER | vivid_layers::DEBRIS);
 }
 
 VividEnemy::~VividEnemy() {}
@@ -110,7 +110,7 @@ bool VividEnemy::_can_reach(const Node3D *p_player, float p_range) const {
     PhysicsDirectSpaceState3D *space = get_world_3d()->get_direct_space_state();
     if (!space) return false;
     return space->intersect_ray(PhysicsRayQueryParameters3D::create(from, to,
-            vivid_layers::TERRAIN | vivid_layers::BARRIER)).is_empty();
+            vivid_layers::TERRAIN | vivid_layers::BARRIER | vivid_layers::DEBRIS)).is_empty();
 }
 
 void VividEnemy::_physics_process(double delta) {

@@ -377,6 +377,7 @@ void VividVoxelJobs::_voxelize_chunk_task(void *p_userdata) {
         result.vertices,
         result.normals,
         result.colors,
+        result.cut,
         result.indices,
         result.has_mesh,
         result.edit_revision
@@ -439,6 +440,7 @@ void VividVoxelJobs::process_voxelization_results() {
                 result.vertices,
                 result.normals,
                 result.colors,
+                result.cut,
                 result.indices,
                 result.edit_revision
             );
@@ -455,6 +457,7 @@ void VividVoxelJobs::process_voxelization_results() {
                 PackedVector3Array(),
                 PackedVector3Array(),
                 PackedColorArray(),
+                PackedVector2Array(),
                 PackedInt32Array(),
                 result.edit_revision
             );
@@ -616,6 +619,7 @@ void VividVoxelJobs::_lod_upgrade_task(void *p_userdata) {
     PackedVector3Array vertices;
     PackedVector3Array normals;
     PackedColorArray colors;
+    PackedVector2Array cut;
     PackedInt32Array indices;
     bool has_mesh = false;
     uint32_t edit_revision = 0;
@@ -623,7 +627,7 @@ void VividVoxelJobs::_lod_upgrade_task(void *p_userdata) {
     voxel_chunk->generate_voxel_mesh_data(
         task_data->target_lod, task_data->render_mode,
         task_data->mesh_algorithm, task_data->sharpness,
-        vertices, normals, colors, indices,
+        vertices, normals, colors, cut, indices,
         has_mesh, edit_revision
     );
 
@@ -636,6 +640,7 @@ void VividVoxelJobs::_lod_upgrade_task(void *p_userdata) {
     result.vertices = vertices;
     result.normals = normals;
     result.colors = colors;
+    result.cut = cut;
     result.indices = indices;
     result.has_mesh = has_mesh;
     result.edit_revision = edit_revision;
@@ -687,11 +692,11 @@ void VividVoxelJobs::process_lod_upgrade_results() {
         // (handled centrally by finalize_voxel_mesh). We do NOT build a duplicate heightmap
         // mesh on the sparse layer here — that produced two overlapping surfaces (z-fighting).
         if (result.has_mesh) {
-            voxel_chunk->finalize_voxel_mesh(result.vertices, result.normals, result.colors, result.indices,
+            voxel_chunk->finalize_voxel_mesh(result.vertices, result.normals, result.colors, result.cut, result.indices,
                                              result.edit_revision);
         } else {
             voxel_chunk->finalize_voxel_mesh(
-                PackedVector3Array(), PackedVector3Array(), PackedColorArray(), PackedInt32Array(),
+                PackedVector3Array(), PackedVector3Array(), PackedColorArray(), PackedVector2Array(), PackedInt32Array(),
                 result.edit_revision);
         }
 

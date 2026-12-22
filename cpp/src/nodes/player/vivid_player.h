@@ -254,7 +254,8 @@ private:
     // on the player because the player already owns the camera, the input handler and a resolved
     // terrain_manager, so the tool needs no scene wiring of its own — it is live the moment the
     // scene runs. p_box selects the blade slab over the explosion sphere.
-    void _debug_deform(bool p_box);
+    enum DebugCut { CUT_SPHERE, CUT_BLADE, CUT_FLAT, CUT_SLANT };
+    void _debug_deform(DebugCut p_cut);
     // Camera ray against terrain collision; falls back to the analytic surface under the feet
     // when the ray misses (terrain far from the player carries no collider at all).
     bool _aim_terrain_point(Vector3 &r_point) const;

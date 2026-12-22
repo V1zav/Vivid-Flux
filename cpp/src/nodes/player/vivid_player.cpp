@@ -35,7 +35,12 @@ using namespace godot;
 // Terraform debug brush constants. Sized from the brief: a 4-unit blast and a 6 x 2 x 0.6 slab.
 // Reach is generous because the camera sits well above the ground.
 static const float DEBUG_SPHERE_RADIUS = 4.0f;
-static const Vector3 DEBUG_SLAB_HALF_EXTENTS = Vector3(6.0f, 2.0f, 0.6f);
+// Cut planes must be at least ~1.6 m thick: the world is sampled every metre, and a thinner slab
+// slips between the samples in places, which is what made the old blade cut ragged.
+static const Vector3 DEBUG_BLADE_HALF_EXTENTS = Vector3(0.9f, 7.0f, 8.0f);
+static const Vector3 DEBUG_FELL_HALF_EXTENTS = Vector3(75.0f, 1.1f, 75.0f);
+static const float DEBUG_FELL_SLANT_DEG = 24.0f;
+static const float DEBUG_FELL_REACH = 300.0f;
 static const float DEBUG_DEFORM_REACH = 80.0f;
 
 // Camera ceiling clearance. Eye height matches the value _ready() installs; the probe starts
@@ -58,7 +63,7 @@ VividPlayer::VividPlayer() {
     fps_label = nullptr;
 
     set_collision_layer(vivid_layers::PLAYER);
-    set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER);
+    set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER | vivid_layers::DEBRIS);
 }
 
 VividPlayer::~VividPlayer() {}
@@ -166,7 +171,7 @@ void VividPlayer::_ready() {
         vivid_settings::set("controls", "look_stick_speed", look_stick_speed);
         vivid_settings::save();
     }
-    VividSettingsMenu::apply_display();
+    VividSettingsMenu::apply_display(get_window());
 
     // ELEMENT-DATA: the scene may set `elements`; otherwise the spectrum set from disk.
     if (elements.is_empty()) {
@@ -265,8 +270,8 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     }
     if (workbench->is_visible()) return;
     if (event->is_action_pressed(act::TOGGLE_FULLSCREEN)) {
-        const bool on = !VividSettingsMenu::is_fullscreen();
-        VividSettingsMenu::set_fullscreen(on);
+        const bool on = !VividSettingsMenu::is_fullscreen(get_window());
+        VividSettingsMenu::set_fullscreen(get_window(), on);
         vivid_settings::set("display", "fullscreen", on);
         vivid_settings::save();
         return;
@@ -322,8 +327,10 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     else if (event->is_action_pressed(act::DEBUG_TP_PLAINS)) _teleport_to_nearest_biome(0);
     else if (event->is_action_pressed(act::DEBUG_TP_HILLS)) _teleport_to_nearest_biome(1);
     else if (event->is_action_pressed(act::DEBUG_TP_MOUNTAINS)) _teleport_to_nearest_biome(2);
-    else if (event->is_action_pressed(act::DEBUG_CARVE)) _debug_deform(false);  // sphere (explosion)
-    else if (event->is_action_pressed(act::DEBUG_CUT)) _debug_deform(true);     // slab (blade cut)
+    else if (event->is_action_pressed(act::DEBUG_CARVE)) _debug_deform(CUT_SPHERE);
+    else if (event->is_action_pressed(act::DEBUG_CUT)) _debug_deform(CUT_BLADE);
+    else if (event->is_action_pressed(act::DEBUG_FELL_FLAT)) _debug_deform(CUT_FLAT);
+    else if (event->is_action_pressed(act::DEBUG_FELL_SLANT)) _debug_deform(CUT_SLANT);
     else if (event->is_action_pressed(act::DEBUG_TP_ORIGIN)) {
         // Teleport to world origin at a safe height.
         _ensure_terrain_manager();
@@ -518,7 +525,7 @@ void VividPlayer::_debug_gravity_zone() {
 // By the clock → clear → rain → snow → by the clock.
 void VividPlayer::_debug_next_weather() {
     VividWeather *weather = Object::cast_to<VividWeather>(get_tree()->get_first_node_in_group("weather"));
-    if (weather) weather->set_forced(weather->get_forced() + 1);
+    if (weather) weather->force_now(weather->get_forced() + 1); // clock -> clear -> rain -> snow -> clock
 }
 
 // ========================================================================
@@ -546,8 +553,17 @@ bool VividPlayer::_aim_terrain_point(Vector3 &r_point) const {
                 exclude.push_back(get_rid());
                 q->set_exclude(exclude);
                 Dictionary hit = space->intersect_ray(q);
+                // Only chunks around the player have a collider: beyond them the ray flies through
+                // the near slope and may hit a farther one. The ground itself has the last word.
+                Vector3 seen;
+                const bool sees = terrain_manager && terrain_manager->aim_ground(from, (to - from).normalized(), DEBUG_FELL_REACH, seen);
                 if (!hit.is_empty()) {
                     r_point = hit["position"];
+                    if (sees && from.distance_to(seen) < from.distance_to(r_point) - 2.0f) r_point = seen;
+                    return true;
+                }
+                if (sees) {
+                    r_point = seen;
                     return true;
                 }
             }
@@ -565,7 +581,7 @@ bool VividPlayer::_aim_terrain_point(Vector3 &r_point) const {
     return false;
 }
 
-void VividPlayer::_debug_deform(bool p_box) {
+void VividPlayer::_debug_deform(DebugCut p_cut) {
     _ensure_terrain_manager();
     if (!terrain_manager) {
         VIVID_LOG("[DEFORM] no VividTerrainManager in scene");
@@ -578,14 +594,28 @@ void VividPlayer::_debug_deform(bool p_box) {
         return;
     }
 
-    if (p_box) {
-        // Blade slab, oriented to the camera: wide and tall across the view, thin along it, so
-        // it reads as a cut THROUGH the rock rather than a box removed from it. Without the
-        // orientation the slab would always be world-axis-aligned and could not be aimed at a
-        // face, which is the whole point of the test.
-        Basis basis = camera ? camera->get_global_transform().basis : get_global_transform().basis;
-        terrain_manager->deform_box(point, DEBUG_SLAB_HALF_EXTENTS, basis);
-        VIVID_LOG("[DEFORM] slab cut at ", point);
+    if (p_cut != CUT_SPHERE) {
+        const Basis view = camera ? camera->get_global_transform().basis : get_global_transform().basis;
+        Vector3 forward = -view.get_column(2);
+        Basis plane = view; // CUT_BLADE: a slit along the line of sight
+        Vector3 half = DEBUG_BLADE_HALF_EXTENTS;
+        float lead = 2.0f; // how far the near edge sits in front of the point aimed at
+        if (p_cut != CUT_BLADE) {
+            // A wide sheet through the hill, level or tilted to one side like a sword stroke, so
+            // that what is above it drops or slides off.
+            const Vector3 up = get_up_direction();
+            forward = forward - up * forward.dot(up);
+            forward = forward.length_squared() > 1e-4f ? forward.normalized() : -get_global_transform().basis.get_column(2);
+            Vector3 right = forward.cross(up).normalized();
+            if (p_cut == CUT_SLANT) right = right.rotated(forward, Math::deg_to_rad(DEBUG_FELL_SLANT_DEG));
+            plane = Basis(right, right.cross(forward), -forward);
+            half = DEBUG_FELL_HALF_EXTENTS;
+            // A hill bulges towards the player on both sides of that point: start before it, or
+            // the flanks stay attached.
+            lead = 25.0f;
+        }
+        terrain_manager->deform_box(point + forward * (half.z - lead), half, plane);
+        VIVID_LOG("[DEFORM] cut ", (int)p_cut, " at ", point);
     } else {
         terrain_manager->deform_sphere(point, DEBUG_SPHERE_RADIUS);
         VIVID_LOG("[DEFORM] sphere carve r=", DEBUG_SPHERE_RADIUS, " at ", point);
@@ -667,7 +697,7 @@ void VividPlayer::_update_debug_hud(double delta) {
         text += "\n[" + _key_label(act::DEBUG_TP_PLAINS) + "]Plains [" + _key_label(act::DEBUG_TP_HILLS) + "]Hills ["
               + _key_label(act::DEBUG_TP_MOUNTAINS) + "]Mtn [" + _key_label(act::DEBUG_TP_ORIGIN) + "]Origin ["
               + _key_label(act::DEBUG_UNSTUCK) + "]Unstuck [" + _key_label(act::DEBUG_HUD) + "]HUD";
-        text += "\n[" + _key_label(act::DEBUG_CARVE) + "]Carve sphere r4  [" + _key_label(act::DEBUG_CUT) + "]Blade cut 6x2x0.6";
+        text += "\n[" + _key_label(act::DEBUG_CARVE) + "]Carve sphere r4  [" + _key_label(act::DEBUG_CUT) + "]Blade cut  [" + _key_label(act::DEBUG_FELL_FLAT) + "]Fell flat  [" + _key_label(act::DEBUG_FELL_SLANT) + "]Fell slanted";
         text += "\n[" + _key_label(act::DEBUG_FLY) + "]Observer" + (observer ? " ON, wheel = speed " + String::num(observer_speed, 0) : String(""))
               + "  [" + _key_label(act::DEBUG_GRAVITY) + "]Gravity bubble  [" + _key_label(act::DEBUG_WEATHER) + "]Weather  ["
               + _key_label(act::TOGGLE_FULLSCREEN) + "]Fullscreen  [" + _key_label(act::TOGGLE_MOUSE) + "]Settings";
@@ -731,7 +761,7 @@ void VividPlayer::update_camera(double delta) {
             const Vector3 top = get_global_position() + up * CAMERA_EYE_HEIGHT;
 
             Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(base, top);
-            q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER);
+            q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::BARRIER | vivid_layers::DEBRIS);
             TypedArray<RID> exclude;
             exclude.push_back(get_rid());
             q->set_exclude(exclude);

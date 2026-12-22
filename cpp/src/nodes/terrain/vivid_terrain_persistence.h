@@ -70,6 +70,8 @@ public:
     // that renders only a heightmap still load its edits and show its craters after a reload.
     bool has_voxel_edits(int seed, const Vector2i &coords);
 
+    void forget_edit_listing() { edited_chunks_loaded = false; } // the folder changed behind us
+
     static const int MAX_DEFERRED_JOBS_PER_FRAME = 4;
 
 private:

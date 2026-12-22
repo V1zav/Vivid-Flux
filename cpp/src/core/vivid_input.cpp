@@ -46,6 +46,8 @@ const char *const DEBUG_FLY = "debug_fly";
 const char *const FLY_DOWN = "fly_down";
 const char *const DEBUG_GRAVITY = "debug_gravity";
 const char *const DEBUG_WEATHER = "debug_weather";
+const char *const DEBUG_FELL_FLAT = "debug_fell_flat";
+const char *const DEBUG_FELL_SLANT = "debug_fell_slant";
 
 namespace {
 
@@ -90,6 +92,8 @@ const ActionDef ACTIONS[] = {
     { &FLY_DOWN, "key:Ctrl" },
     { &DEBUG_GRAVITY, "key:B" },
     { &DEBUG_WEATHER, "key:K" },
+    { &DEBUG_FELL_FLAT, "key:N" },
+    { &DEBUG_FELL_SLANT, "key:M" },
 };
 constexpr int ACTION_COUNT = (int)(sizeof(ACTIONS) / sizeof(ACTIONS[0]));
 

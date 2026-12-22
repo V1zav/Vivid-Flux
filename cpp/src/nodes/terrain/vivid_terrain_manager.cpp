@@ -4,6 +4,7 @@
 #include "../../core/vivid_profiler.h"
 
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/classes/viewport.hpp>
@@ -17,6 +18,7 @@
 #include <godot_cpp/templates/list.hpp>
 #include <mutex>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <algorithm>
 #include <memory>
@@ -76,6 +78,7 @@ VividTerrainManager::VividTerrainManager() {
     jobs.init(this);
     lifecycle.init(this);
     far_terrain.init(this);
+    debris.init(this);
     persistence.init(save_system);
 }
 
@@ -100,6 +103,15 @@ void VividTerrainManager::_ready() {
 
     is_editor_mode = Engine::get_singleton()->is_editor_hint();
     if (!is_editor_mode) _load_world_clock();
+    if (ground_materials.is_empty() && !is_editor_mode) {
+        for (const char *path : { "res://resources/ground/0_soil.tres", "res://resources/ground/1_rock.tres",
+                                  "res://resources/ground/2_basalt.tres", "res://resources/ground/3_ice.tres",
+                                  "res://resources/ground/4_crystal.tres", "res://resources/ground/5_dust.tres" }) {
+            Ref<VividGroundMaterial> m = ResourceLoader::get_singleton()->load(path);
+            if (m.is_null()) VIVID_ERR("[TERRAIN] missing ground material ", path);
+            ground_materials.push_back(m);
+        }
+    }
 
     // PROFESSIONAL NOTE (voxelization fix): _process must be enabled here.
     // Previously set_process(true) was only called from generator.pregenerate_world(),
@@ -194,6 +206,10 @@ void VividTerrainManager::start_generation() {
 void VividTerrainManager::_process(double delta) {
     if (is_editor_mode) {
         process_deferred_jobs();
+        // Heights of a world with no cache come from workers in the editor too; without this
+        // the first launch showed an empty world until something regenerated it synchronously.
+        jobs.process_heightmap_results();
+        _editor_follow_save(delta);
         return;
     }
 
@@ -320,12 +336,30 @@ void VividTerrainManager::_process(double delta) {
     // FULL_VOXEL colliders queued by mesh finalize, within their frame budget (COL-QUEUE).
     collision_mgr.process_voxel_colliders(get_player_position());
     far_terrain.process(get_player_position());
+    debris.process(delta);
+}
+
+void VividTerrainManager::_editor_follow_save(double delta) {
+    editor_poll -= delta;
+    if (editor_poll > 0.0 || !save_system) return;
+    editor_poll = 2.0;
+    const String clock = save_system->get_world_dir(seed) + String("world_clock.json");
+    const uint64_t stamp = FileAccess::file_exists(clock) ? FileAccess::get_modified_time(clock) : 0;
+    const bool first = editor_save_stamp == 0;
+    if (stamp == editor_save_stamp) return;
+    editor_save_stamp = stamp;
+    if (first) return; // the chunks were just built from this very save
+    persistence.forget_edit_listing();
+    for (const KeyValue<Vector2i, VividTerrainChunk *> &pair : active_chunks) {
+        if (pair.value) pair.value->sync_saved_edits(true);
+    }
 }
 
 void VividTerrainManager::set_ground_parameter(const StringName &p_name, const Variant &p_value) {
     const Ref<ShaderMaterial> near_material = terrain_material;
     if (near_material.is_valid()) near_material->set_shader_parameter(p_name, p_value);
     if (far_terrain.get_material().is_valid()) far_terrain.get_material()->set_shader_parameter(p_name, p_value);
+    if (debris.get_material().is_valid()) debris.get_material()->set_shader_parameter(p_name, p_value);
 }
 
 // ========================================================================
@@ -654,6 +688,7 @@ void VividTerrainManager::set_seed(int p_seed) {
     persist_all_voxel_edits();
     _save_world_clock();
 
+    debris.clear(); // pieces of the old world
     seed = p_seed;
     _current_seed = new_seed;
     _load_world_clock();
@@ -963,7 +998,8 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
     // that reach is not something you can read off the half-extents.
     const VividEditBounds brush = (p_shape == BRUSH_BOX)
         ? VividVoxelEdits::box_bounds(p_center, p_extents, p_basis)
-        : VividVoxelEdits::sphere_bounds(p_center, p_extents.x);
+        : (p_shape == BRUSH_CONE ? VividVoxelEdits::cone_bounds(p_center, p_extents.x, p_extents.y)
+                                 : VividVoxelEdits::sphere_bounds(p_center, p_extents.x));
     if (!brush.valid) return;
 
     // ===== COUPLING RADIUS =====
@@ -1017,6 +1053,8 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
             // EDIT-TIME: every chunk's copy of one brush carries the same world-clock stamp.
             if (p_shape == BRUSH_BOX) {
                 sv->carve_box(p_center, p_extents, p_basis, world_time);
+            } else if (p_shape == BRUSH_CONE) {
+                sv->carve_cone(p_center, p_extents.x, p_extents.y, world_time);
             } else {
                 sv->carve_sphere(p_center, p_extents.x, world_time);
             }
@@ -1032,12 +1070,96 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
         }
     }
 
+    if (touched > 0) {
+        debris.request_check(Vector2i(brush.min_voxel.x, brush.min_voxel.z), Vector2i(brush.max_voxel.x, brush.max_voxel.z));
+    }
     VIVID_LOG_HOT("[DEFORM] brush shape=", p_shape, " at ", p_center, " touched ", touched, " chunk(s)");
 }
 
 void VividTerrainManager::deform_sphere(const Vector3 &p_world_center, float p_radius) {
     if (p_radius <= 0.0f) return;
+    // Loose ground cannot hold a pit steeper than its angle of repose: the walls come down to a
+    // cone. Measured before the cut, applied after it.
+    float slope = 0.0f, height = 0.0f;
+    const Vector3 apex = p_world_center - Vector3(0.0f, p_radius, 0.0f);
+    if (biome_data.is_valid()) {
+        const float top = ground_height(p_world_center.x, p_world_center.z);
+        const VividGroundSpec spec = ground_spec(biome_data->ground_kind_at(p_world_center.x, p_world_center.z, top - p_world_center.y));
+        if (spec.loose() && top > apex.y + 0.5f) {
+            slope = std::tan(Math::deg_to_rad(spec.repose));
+            height = MIN(top - apex.y + 2.0f, 3.0f * p_radius);
+        }
+    }
     _apply_brush(BRUSH_SPHERE, p_world_center, Vector3(p_radius, p_radius, p_radius), Basis());
+    if (height > 0.0f) _apply_brush(BRUSH_CONE, apex, Vector3(slope, height, 0.0f), Basis());
+}
+
+void VividTerrainManager::remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs) {
+    if (p_runs.empty()) return;
+    int lo_x = INT_MAX, hi_x = INT_MIN, lo_z = INT_MAX, hi_z = INT_MIN, lo_y = INT_MAX;
+    for (const VividVoxelEdits::Run &r : p_runs) {
+        lo_x = MIN(lo_x, r.x); hi_x = MAX(hi_x, r.x);
+        lo_z = MIN(lo_z, r.z); hi_z = MAX(hi_z, r.z);
+        lo_y = MIN(lo_y, r.y0);
+    }
+    // The same coupling rule as a brush: every chunk that samples a removed point gets it.
+    const float halo = VividSparseVoxelChunk::max_grid_halo_world(chunk_size);
+    for (int cz = (int)std::floor(((float)lo_z - halo) / chunk_size); cz <= (int)std::floor(((float)hi_z + halo) / chunk_size); cz++) {
+        for (int cx = (int)std::floor(((float)lo_x - halo) / chunk_size); cx <= (int)std::floor(((float)hi_x + halo) / chunk_size); cx++) {
+            const Vector2i coords(cx, cz);
+            if (!active_chunks.has(coords) || !active_chunks[coords]) continue;
+            VividSparseVoxelChunk *sv = active_chunks[coords]->get_or_create_sparse_voxel_chunk();
+            const uint32_t before = sv->get_edit_revision();
+            sv->require_floor_y((float)(lo_y - 1));
+            sv->remove_runs(p_runs);
+            if (sv->get_edit_revision() != before) queue_voxelize_chunk(coords, true);
+        }
+    }
+}
+
+float VividTerrainManager::ground_height(float p_x, float p_z) const {
+    if (biome_data.is_null()) return 0.0f;
+    const float h = biome_data->calculate_height(p_x, p_z);
+    const Vector2i coords = world_to_chunk_coords(p_x, p_z);
+    if (!active_chunks.has(coords) || !active_chunks[coords]->sparse_voxel_chunk) return h;
+    return active_chunks[coords]->sparse_voxel_chunk->get_edits().carve_height(p_x, p_z, h);
+}
+
+bool VividTerrainManager::aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const {
+    float before = 0.0f;
+    for (float t = 0.0f; t < p_reach; t += MAX(0.5f, t * 0.01f)) {
+        const Vector3 p = p_from + p_dir * t;
+        if (p.y > ground_height(p.x, p.z)) { before = t; continue; }
+        float lo = before, hi = t;
+        for (int i = 0; i < 8; i++) {
+            const float mid = 0.5f * (lo + hi);
+            const Vector3 q = p_from + p_dir * mid;
+            (q.y > ground_height(q.x, q.z) ? lo : hi) = mid;
+        }
+        r_point = p_from + p_dir * hi;
+        return t > 0.0f;
+    }
+    return false;
+}
+
+VividGroundSpec VividTerrainManager::ground_spec(int p_kind) const {
+    VividGroundSpec s;
+    if (p_kind < 0 || p_kind >= ground_materials.size()) return s;
+    const Ref<VividGroundMaterial> m = ground_materials[p_kind];
+    if (m.is_null()) return s;
+    s.density = m->get_density();
+    s.repose = m->get_repose_angle();
+    s.friction = m->get_friction();
+    s.bounce = m->get_bounce();
+    s.gravity_scale = m->get_gravity_scale();
+    return s;
+}
+
+Ref<VividGroundMaterial> VividTerrainManager::get_ground_material_at(const Vector3 &p_position) const {
+    if (biome_data.is_null()) return Ref<VividGroundMaterial>();
+    const int kind = biome_data->ground_kind_at(p_position.x, p_position.z,
+                                                biome_data->calculate_height(p_position.x, p_position.z) - p_position.y);
+    return kind < ground_materials.size() ? Ref<VividGroundMaterial>(ground_materials[kind]) : Ref<VividGroundMaterial>();
 }
 
 void VividTerrainManager::deform_box(const Vector3 &p_world_center, const Vector3 &p_half_extents,
@@ -1153,6 +1275,7 @@ void VividTerrainManager::begin_shutdown() {
     // Stop producing work.
     jobs.clear_queues();
     collision_mgr.clear_voxel_colliders();
+    debris.clear();
     generator.pregen_queue.clear();
 
     // Tell whatever is running to bail at its next check.
@@ -1318,7 +1441,13 @@ void VividTerrainManager::_bind_methods() {
 
     ADD_SUBGROUP("Meshing", "");
     ClassDB::bind_method(D_METHOD("deform_sphere", "world_center", "radius"), &VividTerrainManager::deform_sphere);
-    ClassDB::bind_method(D_METHOD("deform_box", "world_center", "half_extents"), &VividTerrainManager::deform_box);
+    ClassDB::bind_method(D_METHOD("deform_box", "world_center", "half_extents", "basis"), &VividTerrainManager::deform_box, DEFVAL(Basis()));
+    ClassDB::bind_method(D_METHOD("ground_height", "x", "z"), &VividTerrainManager::ground_height);
+    ClassDB::bind_method(D_METHOD("get_debris_count"), &VividTerrainManager::get_debris_count);
+    ClassDB::bind_method(D_METHOD("get_ground_material_at", "position"), &VividTerrainManager::get_ground_material_at);
+    ClassDB::bind_method(D_METHOD("set_ground_materials", "materials"), &VividTerrainManager::set_ground_materials);
+    ClassDB::bind_method(D_METHOD("get_ground_materials"), &VividTerrainManager::get_ground_materials);
+    ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "ground_materials", PROPERTY_HINT_ARRAY_TYPE, "VividGroundMaterial"), "set_ground_materials", "get_ground_materials");
 
     ClassDB::bind_method(D_METHOD("set_voxel_mesh_algorithm", "v"), &VividTerrainManager::set_voxel_mesh_algorithm);
     ClassDB::bind_method(D_METHOD("get_voxel_mesh_algorithm"), &VividTerrainManager::get_voxel_mesh_algorithm);

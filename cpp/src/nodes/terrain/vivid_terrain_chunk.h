@@ -142,6 +142,8 @@ public:
     // Rebuilds the heightmap mesh if the sparse layer's edits changed since it was built.
     // Main thread. Called when the voxel pass leaves the heightmap as the visible surface.
     void refresh_carved_heightmap();
+    // Editor only: (re)reads this chunk's saved player edits, creating the layer that holds them.
+    void sync_saved_edits(bool p_rebuild);
     uint32_t heightmap_edit_revision = 0; // edits revision the heightmap mesh was carved with
 
     void set_chunk_coords(const Vector2i &p_coords);

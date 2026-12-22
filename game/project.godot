@@ -69,6 +69,8 @@ ui_down={
 3d_physics/layer_3="hitbox"
 3d_physics/layer_4="enemy"
 3d_physics/layer_5="barrier"
+3d_physics/layer_6="debris"
+3d_physics/layer_7="far_ground"
 
 [physics]
 

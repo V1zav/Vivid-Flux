@@ -142,6 +142,9 @@ void VividTerrainChunk::_build_from_heights() {
 
     compute_edge_heights_from_data();
 
+    // The editor runs no voxel pipeline; the saved cuts are shown on the height mesh (EDIT-HM).
+    if (terrain_manager && terrain_manager->is_editor_mode) sync_saved_edits(false);
+
     if (terrain_manager) {
         std::lock_guard<std::mutex> elock(terrain_manager->edge_cache_mutex);
         terrain_manager->edge_height_cache[chunk_coords] = edge_heights;
@@ -179,6 +182,16 @@ void VividTerrainChunk::refresh_carved_heightmap() {
     if (!sparse_voxel_chunk || generation_state.load() != MESH_BUILT) return;
     if (sparse_voxel_chunk->get_edits().revision() == heightmap_edit_revision) return;
     build_mesh_from_cache(false);
+}
+
+void VividTerrainChunk::sync_saved_edits(bool p_rebuild) {
+    if (sparse_voxel_chunk) {
+        sparse_voxel_chunk->reload_edits();
+    } else {
+        if (!terrain_manager->persistence.has_voxel_edits(terrain_manager->seed, chunk_coords)) return;
+        get_or_create_sparse_voxel_chunk();
+    }
+    if (p_rebuild) refresh_carved_heightmap();
 }
 
 void VividTerrainChunk::build_mesh_from_cache(bool p_requeue_voxelize) {
@@ -263,6 +276,11 @@ void VividTerrainChunk::build_mesh_from_cache(bool p_requeue_voxelize) {
     if (terrain_manager && terrain_manager->get_biome_data().is_valid()) {
         arrays[Mesh::ARRAY_COLOR] = terrain_manager->get_biome_data()->cover_colors(
             vertices, (float)chunk_coords.x * (float)chunk_size, (float)chunk_coords.y * (float)chunk_size);
+    }
+    if (!carved.empty()) {
+        const PackedVector2Array cut = sparse_voxel_chunk->get_edits().cut_marks(
+            vertices, (float)chunk_coords.x * (float)chunk_size, (float)chunk_coords.y * (float)chunk_size);
+        if (cut.size() == vertices.size()) arrays[Mesh::ARRAY_TEX_UV] = cut;
     }
     arrays[Mesh::ARRAY_INDEX] = indices;
 

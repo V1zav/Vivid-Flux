@@ -238,9 +238,22 @@ void VividSparseVoxelChunk::restore_edits() {
         persisted_edit_revision = edits.revision();
         terrain_manager->observe_edit_time(edits.latest_time()); // EDIT-TIME monotonic guard
         VIVID_LOG("[EDIT-PERSIST] restored chunk ", chunk_coords, " edits=", edits.edit_count());
+        // Crumbs left hanging by an older session come down too.
+        const Vector2i corner = chunk_coords * chunk_size;
+        terrain_manager->debris.request_check(corner, corner + Vector2i(chunk_size - 1, chunk_size - 1));
     } else {
         VIVID_ERR("[EDIT-PERSIST] chunk ", chunk_coords, ": saved edit file is not a valid edit store; ignored");
     }
+}
+
+uint32_t VividSparseVoxelChunk::applied_edit_revision() const {
+    return voxel_render_mode == (int)FULL_VOXEL ? collider_edit_revision : mesh_edit_revision;
+}
+
+void VividSparseVoxelChunk::reload_edits() {
+    edits.clear();
+    persisted_edit_revision = edits.revision();
+    restore_edits();
 }
 
 VividEditBounds VividSparseVoxelChunk::_sampled_region() const {
@@ -270,6 +283,16 @@ VividEditBounds VividSparseVoxelChunk::carve_box(const Vector3 &p_center, const 
     const VividEditBounds b = edits.carve_box(p_center, p_half_extents, p_basis, _sampled_region(), p_time);
     _mark_dirty_bricks(b);
     return b;
+}
+
+VividEditBounds VividSparseVoxelChunk::carve_cone(const Vector3 &p_apex, float p_slope, float p_height, double p_time) {
+    const VividEditBounds b = edits.carve_cone(p_apex, p_slope, p_height, _sampled_region(), p_time);
+    _mark_dirty_bricks(b);
+    return b;
+}
+
+void VividSparseVoxelChunk::remove_runs(const std::vector<VividVoxelEdits::Run> &p_runs) {
+    _mark_dirty_bricks(edits.remove_runs(p_runs, _sampled_region()));
 }
 
 // ========================================================================
@@ -394,6 +417,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     PackedVector3Array &out_vertices,
     PackedVector3Array &out_normals,
     PackedColorArray &out_colors,
+    PackedVector2Array &out_cut,
     PackedInt32Array &out_indices,
     bool &out_has_mesh,
     uint32_t &out_edit_revision
@@ -405,6 +429,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     out_vertices.clear();
     out_normals.clear();
     out_colors.clear();
+    out_cut.clear();
     out_indices.clear();
 
     if (!biome_data.is_valid() || height_data_cache.size() != full_res * full_res) {
@@ -551,6 +576,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
         out_vertices = sn.vertices;
         out_normals = sn.normals;
         out_colors = biome_data->cover_colors(out_vertices, world_offset.x, world_offset.z);
+        out_cut = edits.cut_marks(out_vertices, world_offset.x, world_offset.z);
         out_indices = sn.indices;
         out_has_mesh = true;
         return;
@@ -633,6 +659,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
         out_has_mesh = true;
     }
     out_colors = biome_data->cover_colors(out_vertices, world_offset.x, world_offset.z);
+    out_cut = edits.cut_marks(out_vertices, world_offset.x, world_offset.z);
 }
 
 // ========================================================================
@@ -645,8 +672,10 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
 void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertices,
                                                  const PackedVector3Array &normals,
                                                  const PackedColorArray &colors,
+                                                 const PackedVector2Array &cut,
                                                  const PackedInt32Array &indices,
                                                  uint32_t p_edit_revision) {
+    mesh_edit_revision = p_edit_revision;
     if (vertices.size() == 0 || !mesh_instance) {
         if (mesh_instance && mesh_instance->is_inside_tree()) {
             mesh_instance->call_deferred("set_mesh", Ref<ArrayMesh>());
@@ -666,6 +695,7 @@ void VividSparseVoxelChunk::finalize_voxel_mesh(const PackedVector3Array &vertic
     arrays[Mesh::ARRAY_VERTEX] = vertices;
     arrays[Mesh::ARRAY_NORMAL] = normals;
     arrays[Mesh::ARRAY_COLOR] = colors;
+    if (cut.size() == vertices.size()) arrays[Mesh::ARRAY_TEX_UV] = cut;
     arrays[Mesh::ARRAY_INDEX] = indices;
     
     Ref<ArrayMesh> mesh;

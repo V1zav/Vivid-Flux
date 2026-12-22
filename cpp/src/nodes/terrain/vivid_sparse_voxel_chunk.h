@@ -110,6 +110,7 @@ private:
     // revision is geometrically identical and the collider is kept as is. Streaming / LOD
     // results used to rebuild every brick of the chunk anyway — the single biggest main-thread
     // cost in a play session (287 full rebuilds, avg 25 ms, in 133 s).
+    uint32_t mesh_edit_revision = 0; // edits the applied mesh was built from
     uint32_t collider_edit_revision = 0;
     
     // PROFESSIONAL NOTE: Heightmap cache (from parent class compatibility)
@@ -217,7 +218,12 @@ public:
     VividEditBounds carve_sphere(const Vector3 &p_center, float p_radius, double p_time = 0.0);
     VividEditBounds carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
                               const Basis &p_basis = Basis(), double p_time = 0.0);
+    VividEditBounds carve_cone(const Vector3 &p_apex, float p_slope, float p_height, double p_time = 0.0);
+    // ISLANDS: solid samples that broke off (VividDebris).
+    void remove_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
     bool has_edits() const { return !edits.is_empty(); }
+    // The edit revision the player sees and stands on: mesh, and collider where there is one.
+    uint32_t applied_edit_revision() const;
     uint32_t get_edit_revision() const { return edits.revision(); }
 
     // ===== EDIT PERSISTENCE (EDIT-PERSIST, main thread) =====
@@ -229,6 +235,8 @@ public:
     void persist_edits();
     // Loads this chunk's saved edits, if any. Called once, right after creation.
     void restore_edits();
+    // Editor: takes the file as it is now, a missing one meaning no edits.
+    void reload_edits();
 
     // CROSS-CHUNK FLOOR. Lowers the depth this chunk's density slab must reach, WITHOUT
     // carving anything. The manager calls it on every chunk a brush is coupled to, which is a
@@ -277,6 +285,7 @@ public:
     void finalize_voxel_mesh(const PackedVector3Array &vertices,
                             const PackedVector3Array &normals,
                             const PackedColorArray &colors,
+                            const PackedVector2Array &cut,
                             const PackedInt32Array &indices,
                             uint32_t p_edit_revision);
     
@@ -303,6 +312,7 @@ public:
         PackedVector3Array &out_vertices,
         PackedVector3Array &out_normals,
         PackedColorArray &out_colors,
+        PackedVector2Array &out_cut, // (1, time) where a cut made the surface, else (0, 0)
         PackedInt32Array &out_indices,
         bool &out_has_mesh,
         uint32_t &out_edit_revision

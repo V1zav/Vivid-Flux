@@ -4,6 +4,7 @@
 #include "../data/elements/vivid_element_data.h"
 #include "../data/elements/vivid_spell_filter.h"
 #include "../data/resources/vivid_biome_data.h"
+#include "../data/resources/vivid_ground_material.h"
 #include "../data/resources/vivid_rune.h"
 
 // Ноды (Nodes)
@@ -53,6 +54,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     ClassDB::register_class<VividElementData>();
     ClassDB::register_class<VividSpellFilter>();
     ClassDB::register_class<VividBiomeData>();
+    ClassDB::register_class<VividGroundMaterial>();
     ClassDB::register_class<VividRune>();
 
     // 2. Затем компоненты и логика

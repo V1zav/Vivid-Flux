@@ -13,7 +13,7 @@ using namespace godot;
 
 VividGravityZone::VividGravityZone() {
     set_collision_layer(vivid_layers::NONE);
-    set_collision_mask(vivid_layers::PLAYER | vivid_layers::ENEMY);
+    set_collision_mask(vivid_layers::PLAYER | vivid_layers::ENEMY | vivid_layers::DEBRIS);
     set_gravity_space_override_mode(Area3D::SPACE_OVERRIDE_REPLACE);
     set_pull(Vector3(0.0f, 1.5f, 0.0f));
 }

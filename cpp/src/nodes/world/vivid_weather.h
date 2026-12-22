@@ -26,6 +26,7 @@ private:
     int kind = CLEAR;
     float falling = 0.0f;        // 0..1, how hard it falls right now
     float wetness = 0.0f, snow_cover = 0.0f;
+    double snow_epoch = -1.0;    // cuts older than this world time are snowed over; < 0: not known yet
     float open_sky = 1.0f;       // 0 under a roof: nothing falls in a cave
     float roof_timer = 0.0f;
     float warm_up = 0.5f;        // both effects run faintly at start: their shaders compile while loading
@@ -47,6 +48,8 @@ public:
 
     void set_forced(int p_kind) { forced = p_kind >= KIND_COUNT ? -1 : p_kind; }
     int get_forced() const { return forced; }
+    // The forced kind at once, on the ground as well: no build-up, no thaw (debug key).
+    void force_now(int p_kind);
     int get_kind() const { return kind; }
     String get_kind_name() const;
     float get_wetness() const { return wetness; }

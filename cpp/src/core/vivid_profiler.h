@@ -42,6 +42,7 @@ enum Section : uint8_t {
     HM_COLLISION,   // heightmap collision manager
     COLLIDER,       // _setup_voxel_collision (deferred call, outside TERRAIN)
     FAR_SHELL,      // far terrain mask + mesh upload
+    DEBRIS,         // hanging pieces: spawn, release, ground under them
     BRUSH,          // _apply_brush CSG write + remesh requests
     SECTION_COUNT
 };

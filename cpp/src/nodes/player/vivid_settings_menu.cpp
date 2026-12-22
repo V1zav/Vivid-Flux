@@ -6,6 +6,7 @@
 #include <godot_cpp/classes/button.hpp>
 #include <godot_cpp/classes/center_container.hpp>
 #include <godot_cpp/classes/display_server.hpp>
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/h_box_container.hpp>
 #include <godot_cpp/classes/h_slider.hpp>
 #include <godot_cpp/classes/input.hpp>
@@ -27,6 +28,7 @@ void VividSettingsMenu::_bind_methods() {
     ClassDB::bind_method(D_METHOD("toggle"), &VividSettingsMenu::toggle);
     ClassDB::bind_method(D_METHOD("_on_slider", "p_value", "p_key", "p_decimals", "p_label"), &VividSettingsMenu::_on_slider);
     ClassDB::bind_method(D_METHOD("_on_switch", "p_on", "p_key"), &VividSettingsMenu::_on_switch);
+    ClassDB::bind_method(D_METHOD("_on_choice", "p_index", "p_key"), &VividSettingsMenu::_on_choice);
     ClassDB::bind_method(D_METHOD("_on_hud", "p_mode"), &VividSettingsMenu::_on_hud);
     ClassDB::bind_method(D_METHOD("_on_quit"), &VividSettingsMenu::_on_quit);
 }
@@ -35,19 +37,46 @@ VividPlayer *VividSettingsMenu::_player() const { return Object::cast_to<VividPl
 
 // ===== Display =====
 
-bool VividSettingsMenu::is_fullscreen() {
-    const DisplayServer::WindowMode mode = DisplayServer::get_singleton()->window_get_mode();
-    return mode == DisplayServer::WINDOW_MODE_FULLSCREEN || mode == DisplayServer::WINDOW_MODE_EXCLUSIVE_FULLSCREEN;
+namespace {
+enum AntiAliasing { AA_OFF, AA_FXAA, AA_SMAA, AA_MSAA_2X, AA_MSAA_4X, AA_TAA, AA_FSR2_NATIVE };
+constexpr int FPS_LIMITS[] = { 0, 30, 60, 90, 120, 144, 165, 240 };
+constexpr float UPSCALE[] = { 1.0f, 0.77f, 0.67f, 0.59f, 0.5f };
+constexpr int SCREEN_SPACE_AA_SMAA = 2; // Godot 4.5+; the 4.3 bindings do not name it
+} // namespace
+
+bool VividSettingsMenu::is_embedded() {
+    Engine *engine = Engine::get_singleton(); // 4.4+; the bindings are 4.3
+    return engine->has_method("is_embedded_in_editor") && (bool)engine->call("is_embedded_in_editor");
 }
 
-void VividSettingsMenu::set_fullscreen(bool p_on) {
-    if (DisplayServer::get_singleton()->get_name() == "headless" || p_on == is_fullscreen()) return;
-    DisplayServer::get_singleton()->window_set_mode(p_on ? DisplayServer::WINDOW_MODE_FULLSCREEN : DisplayServer::WINDOW_MODE_WINDOWED);
+bool VividSettingsMenu::is_fullscreen(const Window *p_window) {
+    return p_window && (p_window->get_mode() == Window::MODE_FULLSCREEN || p_window->get_mode() == Window::MODE_EXCLUSIVE_FULLSCREEN);
 }
 
-void VividSettingsMenu::apply_display() {
+void VividSettingsMenu::set_fullscreen(Window *p_window, bool p_on) {
+    if (!p_window || DisplayServer::get_singleton()->get_name() == "headless" || is_embedded() || p_on == is_fullscreen(p_window)) return;
+    p_window->set_mode(p_on ? Window::MODE_FULLSCREEN : Window::MODE_WINDOWED);
+}
+
+void VividSettingsMenu::apply_display(Window *p_window) {
+    if (!p_window) return;
+    const int fps = CLAMP((int)vivid_settings::get("display", "fps_limit", 0), 0, (int)(sizeof(FPS_LIMITS) / sizeof(FPS_LIMITS[0])) - 1);
+    Engine::get_singleton()->set_max_fps(FPS_LIMITS[fps]);
+
+    const int aa = vivid_settings::get("display", "anti_aliasing", (int)AA_SMAA);
+    const int up = CLAMP((int)vivid_settings::get("display", "upscaling", 0), 0, (int)(sizeof(UPSCALE) / sizeof(UPSCALE[0])) - 1);
+    const bool fsr2 = up > 0 || aa == AA_FSR2_NATIVE; // carries its own temporal anti-aliasing
+    p_window->set_scaling_3d_mode(fsr2 ? Viewport::SCALING_3D_MODE_FSR2 : Viewport::SCALING_3D_MODE_BILINEAR);
+    p_window->set_scaling_3d_scale(UPSCALE[up]);
+    p_window->set_use_taa(!fsr2 && aa == AA_TAA);
+    p_window->set_msaa_3d(fsr2 ? Viewport::MSAA_DISABLED
+                               : (aa == AA_MSAA_2X ? Viewport::MSAA_2X : (aa == AA_MSAA_4X ? Viewport::MSAA_4X : Viewport::MSAA_DISABLED)));
+    p_window->set_screen_space_aa(fsr2 ? Viewport::SCREEN_SPACE_AA_DISABLED
+                                       : (aa == AA_FXAA ? Viewport::SCREEN_SPACE_AA_FXAA
+                                                        : (aa == AA_SMAA ? (Viewport::ScreenSpaceAA)SCREEN_SPACE_AA_SMAA : Viewport::SCREEN_SPACE_AA_DISABLED)));
+
     if (DisplayServer::get_singleton()->get_name() == "headless") return;
-    set_fullscreen(vivid_settings::get("display", "fullscreen", false));
+    set_fullscreen(p_window, vivid_settings::get("display", "fullscreen", false));
     DisplayServer::get_singleton()->window_set_vsync_mode((bool)vivid_settings::get("display", "vsync", true)
             ? DisplayServer::VSYNC_ENABLED : DisplayServer::VSYNC_DISABLED);
 }
@@ -90,6 +119,14 @@ CheckButton *VividSettingsMenu::_add_switch(const String &p_title, const String 
     return b;
 }
 
+void VividSettingsMenu::_add_choice(const String &p_title, const String &p_key, const PackedStringArray &p_names, int p_selected) {
+    OptionButton *b = memnew(OptionButton);
+    for (const String &name : p_names) b->add_item(name);
+    b->select(CLAMP(p_selected, 0, (int)p_names.size() - 1));
+    b->connect("item_selected", Callable(this, "_on_choice").bind(p_key));
+    _row(p_title)->add_child(b);
+}
+
 void VividSettingsMenu::_build() {
     VividPlayer *player = _player();
     CenterContainer *centre = memnew(CenterContainer);
@@ -114,8 +151,19 @@ void VividSettingsMenu::_build() {
     _add_slider("Gamepad look speed", "look_stick_speed", 0.5f, 8.0f, 0.1f, player->get_look_stick_speed(), 1);
     _add_switch("Invert vertical look", "invert_y", player->get_invert_y());
     _add_slider("Field of view", "fov", 60.0f, 110.0f, 1.0f, player->get_fov(), 0);
-    fullscreen_button = _add_switch("Fullscreen  [" + vivid_input::key_label(vivid_input::TOGGLE_FULLSCREEN) + "]", "fullscreen", is_fullscreen());
+    fullscreen_button = _add_switch("Fullscreen  [" + vivid_input::key_label(vivid_input::TOGGLE_FULLSCREEN) + "]", "fullscreen", is_fullscreen(get_window()));
+    if (is_embedded()) {
+        fullscreen_button->set_disabled(true);
+        fullscreen_button->set_text("not in the editor's Game tab");
+    }
     _add_switch("VSync", "vsync", vivid_settings::get("display", "vsync", true));
+    PackedStringArray limits;
+    for (int fps : FPS_LIMITS) limits.push_back(fps == 0 ? String("Unlimited") : String::num_int64(fps));
+    _add_choice("Frame limit (VSync off)", "fps_limit", limits, vivid_settings::get("display", "fps_limit", 0));
+    _add_choice("Anti-aliasing", "anti_aliasing", PackedStringArray({ "Off", "FXAA", "SMAA", "MSAA 2x", "MSAA 4x", "TAA", "FSR 2 native" }),
+                vivid_settings::get("display", "anti_aliasing", (int)AA_SMAA));
+    _add_choice("Upscaling (FSR 2)", "upscaling", PackedStringArray({ "Off", "Ultra quality", "Quality", "Balanced", "Performance" }),
+                vivid_settings::get("display", "upscaling", 0));
 
     hud_option = memnew(OptionButton);
     for (const char *name : { "Play", "Debug", "Hidden" }) hud_option->add_item(name);
@@ -147,7 +195,7 @@ void VividSettingsMenu::toggle() {
         return;
     }
     // Both can also change by key while the menu is closed.
-    fullscreen_button->set_pressed_no_signal(is_fullscreen());
+    fullscreen_button->set_pressed_no_signal(is_fullscreen(get_window()));
     hud_option->select(_player()->get_hud_mode());
 }
 
@@ -164,7 +212,12 @@ void VividSettingsMenu::_on_switch(bool p_on, const String &p_key) {
         return;
     }
     vivid_settings::set("display", p_key, p_on);
-    apply_display();
+    apply_display(get_window());
+}
+
+void VividSettingsMenu::_on_choice(int p_index, const String &p_key) {
+    vivid_settings::set("display", p_key, p_index);
+    apply_display(get_window());
 }
 
 void VividSettingsMenu::_on_hud(int p_mode) { _player()->set_hud_mode(p_mode); }

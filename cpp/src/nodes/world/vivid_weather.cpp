@@ -27,6 +27,7 @@ namespace {
 constexpr float CHANGE_SECONDS = 12.0f;  // clear sky <-> full fall
 constexpr float SNOW_UP = 70.0f, SNOW_DOWN = 120.0f; // seconds for the cover to build / melt
 constexpr float WET_UP = 20.0f, WET_DOWN = 80.0f;
+constexpr float BURY_SECONDS = 25.0f;    // full snowfall that covers a fresh cut
 constexpr float FOG_IN_FALL = 0.55f;     // visibility under full rain or snow
 constexpr float ROOF_REACH = 40.0f;
 } // namespace
@@ -59,6 +60,16 @@ int VividWeather::kind_at(int p_seed, double p_time, float p_slot, float p_rain,
     const double u = (double)((uint32_t)p_seed * 2654435761u) / 4294967296.0 + (double)slot * 0.6180339887498949;
     const double f = u - std::floor(u);
     return f < p_rain ? RAIN : (f < (double)p_rain + p_snow ? SNOW : CLEAR);
+}
+
+void VividWeather::force_now(int p_kind) {
+    set_forced(p_kind);
+    if (forced < 0) return; // back to the clock: from here on it changes at its own pace
+    if (kind != forced) emit_signal("weather_changed", forced);
+    kind = forced;
+    falling = kind == CLEAR ? 0.0f : 1.0f;
+    wetness = kind == RAIN ? 1.0f : 0.0f;
+    snow_cover = kind == SNOW ? 1.0f : 0.0f;
 }
 
 String VividWeather::get_kind_name() const {
@@ -162,6 +173,18 @@ void VividWeather::_process(double delta) {
     // Thawing snow wets the ground as well.
     const float wet_target = MAX(raining, snowing <= 0.0f && snow_cover > 0.0f ? 0.5f : 0.0f);
     wetness = Math::move_toward(wetness, wet_target, dt / (wet_target > wetness ? WET_UP : WET_DOWN));
+    const double now = terrain->get_world_time();
+    if (snow_epoch < 0.0) {
+        // Entering a world: everything cut before its last scheduled snowfall lies under snow.
+        snow_epoch = 0.0;
+        for (int64_t slot = (int64_t)(now / slot_seconds) - 1, seen = 0; slot > 0 && seen < 200; slot--, seen++) {
+            if (kind_at(terrain->get_seed(), ((double)slot + 0.5) * slot_seconds, slot_seconds, rain_share, snow_share) != SNOW) continue;
+            snow_epoch = (double)(slot + 1) * slot_seconds - BURY_SECONDS;
+            break;
+        }
+    }
+    if (snowing > 0.0f) snow_epoch += (now - snow_epoch) * MIN(1.0, (double)(snowing * dt * 3.0f / BURY_SECONDS));
+    terrain->set_ground_parameter("snow_epoch", snow_epoch);
     terrain->set_ground_parameter("wetness", wetness);
     terrain->set_ground_parameter("snow_cover", snow_cover);
     if (VividGroundTraces *traces = Object::cast_to<VividGroundTraces>(get_tree()->get_first_node_in_group("ground_traces")))

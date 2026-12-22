@@ -21,6 +21,7 @@
 #include "vivid_voxel_modification.h"
 
 #include "vivid_collision_manager.h"
+#include "vivid_debris.h"
 #include "vivid_far_terrain.h"
 #include "vivid_terrain_persistence.h"
 #include "vivid_chunk_streamer.h"
@@ -161,6 +162,7 @@ public:
     VividTerrainGenerator generator;
     VividCollisionManager collision_mgr;
     VividTerrainPersistence persistence;
+    VividDebris debris;          // pieces a cut left hanging: they fall (ISLANDS)
     VividFarTerrain far_terrain; // the horizon beyond the streamed chunks (FAR-SHELL)
     // Seed changes, reconfiguration, wholesale clears and the editor's static grid. Everything
     // that discards and rebuilds the WHOLE world, as opposed to the per-frame streaming cycle.
@@ -197,6 +199,22 @@ public:
     void deform_box(const Vector3 &p_world_center, const Vector3 &p_half_extents,
                     const Basis &p_basis = Basis());
 
+    // Takes broken-off samples out of every chunk that samples them, and remeshes those chunks.
+    void remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
+    // Top of the ground with the player's edits, as a height field (no tunnels). Main thread.
+    float ground_height(float p_x, float p_z) const;
+    // Where a line of sight meets that surface. Reaches past the colliders, which exist only
+    // around the player.
+    bool aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const;
+    int get_debris_count() const { return debris.count(); }
+
+    // ===== GROUND MATERIALS (GROUND-MATERIAL) =====
+    TypedArray<VividGroundMaterial> ground_materials; // order of VividGroundMaterial::Kind
+    void set_ground_materials(const TypedArray<VividGroundMaterial> &p_v) { ground_materials = p_v; }
+    TypedArray<VividGroundMaterial> get_ground_materials() const { return ground_materials; }
+    Ref<VividGroundMaterial> get_ground_material_at(const Vector3 &p_position) const;
+    VividGroundSpec ground_spec(int p_kind) const;
+
     // ===== DEFORMATION TIMING (debug) =====
     // Two numbers, reported separately because they are different problems:
     //   * MESH LATENCY  — brush call to new mesh on screen. Includes queue wait and worker time,
@@ -213,7 +231,7 @@ public:
     void report_remesh_applied(const Vector2i &p_coords, int p_tri_count, int p_render_mode);
 
 private:
-    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1 };
+    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_CONE = 2 };
     // Shared fan-out: world AABB -> touched chunks -> carve -> forced remesh.
     void _apply_brush(int p_shape, const Vector3 &p_center, const Vector3 &p_extents,
                       const Basis &p_basis);
@@ -239,6 +257,10 @@ public:
     void observe_edit_time(double p_time) { if (p_time > world_time) world_time = p_time; }
 private:
     double clock_save_accum = 0.0;
+    // Editor: notices that a game run saved this world, by its clock file.
+    double editor_poll = 0.0;
+    uint64_t editor_save_stamp = 0;
+    void _editor_follow_save(double delta);
     void _load_world_clock();
     void _save_world_clock();
 public:

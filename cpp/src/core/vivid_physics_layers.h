@@ -19,6 +19,8 @@ constexpr uint32_t PLAYER = 1u << 0;  // layer 1
 constexpr uint32_t TERRAIN = 1u << 1; // layer 2: heightmap + voxel colliders
 constexpr uint32_t ENEMY = 1u << 3;   // layer 4: enemy bodies; melee hitbox and beam look for it
 constexpr uint32_t BARRIER = 1u << 4; // layer 5: conjured walls; solid for bodies, optical for beams
+constexpr uint32_t DEBRIS = 1u << 5;  // layer 6: pieces that broke off the terrain
+constexpr uint32_t FAR_GROUND = 1u << 6; // layer 7: height maps under far debris; nothing else looks
 
 } // namespace vivid_layers
 } // namespace godot

@@ -85,7 +85,7 @@ void VividGroundTraces::stamp(const Vector3 &p_position, const Vector3 &p_direct
 
 void VividGroundTraces::on_footstep(const Vector3 &p_position, const Vector3 &p_direction, int p_side) {
     (void)p_side;
-    stamp(p_position, p_direction, 0.42f, 0.2f, 1.0f);
+    stamp(p_position, p_direction, 0.7f, 0.34f, 1.0f); // larger than a boot: snow gives way around it
 }
 
 float VividGroundTraces::sample(const Vector3 &p_position) const {

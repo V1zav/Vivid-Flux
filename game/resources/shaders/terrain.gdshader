@@ -29,6 +29,9 @@ uniform sampler2D chunk_mask : filter_nearest, repeat_disable, hint_default_blac
 // Погода (VividWeather) и следы (VividGroundTraces).
 uniform float wetness : hint_range(0.0, 1.0) = 0.0;
 uniform float snow_cover : hint_range(0.0, 1.0) = 0.0;
+uniform float snow_epoch = 0.0; // срезы, сделанные до этого времени мира, снег уже засыпал
+// Отколотый кусок: рисунок породы остаётся на нём, где бы он ни лежал (CUSTOM0 — место в мире до падения).
+uniform bool detached = false;
 uniform sampler2D trace_map : repeat_enable, filter_linear, hint_default_black;
 uniform vec3 trace_center = vec3(0.0); // xz — центр окна, y — есть ли следы вообще
 uniform float trace_window = 64.0;
@@ -36,11 +39,17 @@ uniform float trace_window = 64.0;
 varying vec3 world_pos;
 varying vec3 world_normal;
 varying vec4 cover;
+varying vec2 cut; // x — поверхность создана срезом, y — x * время среза
 
 void vertex() {
     world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
     world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
     cover = COLOR;
+    cut = far_shell ? vec2(0.0) : vec2(UV.x, UV.x * UV.y);
+    if (detached) {
+        world_pos = CUSTOM0.xyz;
+        world_normal = NORMAL;
+    }
     if (far_shell && texelFetch(chunk_mask, ivec2(round(UV)) & ivec2(63), 0).r > 0.5) {
         VERTEX = vec3(0.0);
     }
@@ -81,7 +90,9 @@ void fragment() {
     vec4 k = smoothstep(vec4(0.25), vec4(0.70), clamp(cover, 0.0, 1.0) + grain * 0.5);
     k *= step(vec4(0.02), cover);
 
-    float soil = smoothstep(0.66 + grain * 0.3, 0.82 + grain * 0.3, up);
+    float fresh = smoothstep(0.35, 0.65, cut.x + grain * 0.3);
+    // На срезе голая порода: трава не растёт мгновенно даже на ровном дне.
+    float soil = smoothstep(0.66 + grain * 0.3, 0.82 + grain * 0.3, up) * (1.0 - fresh);
     rock = mix(rock, rock * dust_rock_tint, k.a);
 
     vec3 ground = rock;
@@ -130,6 +141,8 @@ void fragment() {
     float snow = smoothstep(snow_level, snow_level + snow_band, world_pos.y + grain * 14.0);
     // Выпавший снег ложится пятнами: сперва в низинах рельефа породы, потом сплошь.
     snow = max(snow, smoothstep(0.0, 0.35, snow_cover * 1.35 - 0.35 - grain * 1.2)) * level;
+    // Снег, лежавший до удара, срезан вместе с землёй; новый ложится только с неба.
+    if (fresh > 0.0) snow *= 1.0 - fresh * (1.0 - smoothstep(-8.0, 0.0, snow_epoch - cut.y / max(cut.x, 0.01)));
     if (snow > 0.0) {
         ground = mix(ground, tri(snow_texture, world_pos, dx, dy, w, uv_scale * 0.5) * 0.85, snow);
         rough = mix(rough, 0.8, snow);
@@ -137,7 +150,7 @@ void fragment() {
     }
 
     // Следы: вмятина читается наклоном нормали и тоном. Мягкость решает материал под ногой.
-    if (trace_center.y > 0.5) {
+    if (trace_center.y > 0.5 && !detached) {
         float near_fade = 1.0 - smoothstep(24.0, 30.0, distance(world_pos.xz, trace_center.xz));
         float soft = max(snow, max(0.55 * k.a, 0.6 * wetness * soil * (1.0 - max(k.r, max(k.g, k.b)))));
         if (near_fade * soft > 0.01) {

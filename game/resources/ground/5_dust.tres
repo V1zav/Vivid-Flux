@@ -1,0 +1,8 @@
+[gd_resource type="VividGroundMaterial" format=3]
+
+[resource]
+material_name = "Dust"
+density = 1300.0
+repose_angle = 34.0
+friction = 0.9
+bounce = 0.0

@@ -77,7 +77,7 @@ Trace trace_beam(PhysicsDirectSpaceState3D *p_space, const RID &p_caster, const 
 
         for (int pierced = 0; pierced < MAX_PIERCE; pierced++) {
             Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(ray.from, to);
-            q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::ENEMY | vivid_layers::BARRIER);
+            q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::ENEMY | vivid_layers::BARRIER | vivid_layers::DEBRIS);
             q->set_exclude(exclude);
             const Dictionary hit = p_space->intersect_ray(q);
             if (hit.is_empty()) {

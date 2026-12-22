@@ -82,6 +82,9 @@ public:
 
     // Ground-cover weights per vertex for terrain.gdshader (vivid_landform::Cover as RGBA).
     // Worker-safe: math only.
+    // VividGroundMaterial::Kind at a point p_depth metres below the ground surface. The same
+    // cover weights colour the terrain, so what looks like dust is dust.
+    int ground_kind_at(float p_x, float p_z, float p_depth) const;
     PackedColorArray cover_colors(const PackedVector3Array &p_local, float p_origin_x, float p_origin_z) const;
 
     void set_base_noise(const Ref<FastNoiseLite> p_noise) { base_noise = p_noise; }

@@ -123,6 +123,7 @@ public:
         PackedVector3Array vertices;
         PackedVector3Array normals;
         PackedColorArray colors;
+        PackedVector2Array cut;
         PackedInt32Array indices;
         bool has_mesh;
         uint32_t edit_revision = 0; // EDIT-REV stamp of the edits this mesh was built from
@@ -139,6 +140,7 @@ public:
         PackedVector3Array vertices;
         PackedVector3Array normals;
         PackedColorArray colors;
+        PackedVector2Array cut;
         PackedInt32Array indices;
         bool has_mesh;
         uint32_t edit_revision = 0; // EDIT-REV stamp of the edits this mesh was built from

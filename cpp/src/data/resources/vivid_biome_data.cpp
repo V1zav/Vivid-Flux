@@ -1,4 +1,5 @@
 #include "vivid_biome_data.h"
+#include "vivid_ground_material.h"
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -50,6 +51,16 @@ float VividBiomeData::calculate_height(float x, float z) const {
     if (erosion_noise.is_valid()) h += erosion_noise->get_noise_2d(x * 0.005f, z * 0.005f) * erosion_weight;
     if (detail_noise.is_valid()) h += detail_noise->get_noise_2d(x * 0.15f, z * 0.15f) * detail_weight;
     return std::max(-128.0f, h); // bounded floor keeps the voxel grid / collision sane
+}
+
+int VividBiomeData::ground_kind_at(float p_x, float p_z, float p_depth) const {
+    constexpr float SOIL_DEPTH = 1.5f, DUST_DEPTH = 8.0f;
+    const vivid_landform::Cover k = vivid_landform::cover_at(landform, p_x, p_z);
+    if (k.basalt > 0.5f) return VividGroundMaterial::BASALT;
+    if (k.ice > 0.5f) return VividGroundMaterial::ICE;
+    if (k.crystal > 0.5f) return VividGroundMaterial::CRYSTAL;
+    if (k.dust > 0.5f && p_depth < DUST_DEPTH) return VividGroundMaterial::DUST;
+    return p_depth < SOIL_DEPTH ? VividGroundMaterial::SOIL : VividGroundMaterial::ROCK;
 }
 
 PackedColorArray VividBiomeData::cover_colors(const PackedVector3Array &p_local, float p_origin_x, float p_origin_z) const {

@@ -44,12 +44,15 @@
 //   into it (bounded apply cost: sum of brush volumes instead of an unbounded list).
 //   At scale 1 both representations give identical grids (unit test edits.bake_equivalent).
 
+#include <godot_cpp/variant/packed_vector3_array.hpp>
+#include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/basis.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector3i.hpp>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace godot {
@@ -91,6 +94,38 @@ public:
                               const Basis &p_basis = Basis(),
                               const VividEditBounds &p_clip = VividEditBounds(),
                               double p_time = 0.0);
+
+    // Slumped pit in loose ground: everything above a cone of the given slope opening upwards
+    // from p_apex, up to p_height above it (ground that cannot stand steeper slides in).
+    VividEditBounds carve_cone(const Vector3 &p_apex, float p_slope, float p_height,
+                               const VividEditBounds &p_clip = VividEditBounds(),
+                               double p_time = 0.0);
+    static VividEditBounds cone_bounds(const Vector3 &p_apex, float p_slope, float p_height);
+
+    // ===== DETACHED PIECES (ISLANDS, 2026-12-22) =====
+    // Solid lattice samples (x, y0..y1, z) that broke off and now live as a rigid body: air here
+    // from now on. Runs per column, because a cut-off hilltop is tens of thousands of samples
+    // but only a few thousand columns. Exact at any step (grids share the integer lattice) and
+    // consulted by carve_height, so a felled hill is gone from the far mesh too.
+    struct Run {
+        int32_t x = 0, z = 0, y0 = 0, y1 = 0; // inclusive
+    };
+    VividEditBounds remove_runs(const std::vector<Run> &p_runs,
+                                const VividEditBounds &p_clip = VividEditBounds());
+
+    // Takes everything removed in column (x, z) out of its solid runs [y0, y1], bottom first.
+    void cut_column(int p_x, int p_z, std::vector<std::pair<int, int>> &r_runs) const;
+
+    // World-clock time of the newest cut whose surface passes through this point, or -1.
+    // The shader keeps snow that fell earlier off such a surface.
+    float cut_time_at(const Vector3 &p_point) const;
+
+    // The same for a whole mesh, as a vertex attribute: (1, time) on a cut, (0, 0) elsewhere.
+    // Empty when there is nothing to mark. Vertices are chunk-local in X/Z, world in Y.
+    PackedVector2Array cut_marks(const PackedVector3Array &p_vertices, float p_origin_x, float p_origin_z) const;
+
+    // Replaces this store with a copy of another one (a worker's private snapshot).
+    void copy_from(const VividVoxelEdits &p_other);
 
     // ===== FOOTPRINT =====
     // The lattice AABB a brush WOULD write, without writing it. The manager needs a brush's
@@ -173,6 +208,8 @@ public:
     uint32_t revision() const;
 
     // ===== PERSISTENCE (EDIT-PERSIST) =====
+    // Version 4 ('VFE4') = version 3 + u32 run count after the sample count, and the runs
+    // (i32 x, z, y0, y1) at the end.
     // Flat little-endian blob, version 3: magic 'VFE3', u32 version, f32 floor_y,
     // f64 latest_time, u32 primitive count, u32 sample count, then primitives (u32 shape,
     // f32 centre[3], f32 half[3], f32 basis[9], i32 bounds[6], f64 time) and samples
@@ -197,22 +234,32 @@ private:
     // min() is what makes repeated overlapping brushes idempotent and order-independent.
     void carve_at(int x, int y, int z, float v);
 
-    enum PrimShape : uint32_t { PRIM_SPHERE = 0, PRIM_BOX = 1 };
+    enum PrimShape : uint32_t { PRIM_SPHERE = 0, PRIM_BOX = 1, PRIM_CONE = 2 };
     struct Primitive {
         uint32_t shape = PRIM_SPHERE;
         Vector3 center;
-        Vector3 half;          // sphere: x = radius
+        Vector3 half;          // sphere: x = radius; cone: x = slope, y = height, centre = apex
         Basis basis;           // box orientation
         Basis inv_basis;       // derived, not stored
         VividEditBounds bounds; // lattice AABB this primitive may write (already clipped)
         double time = 0.0;      // world-clock seconds (EDIT-TIME); not part of same_as()
         float sdf(const Vector3 &p) const;
+        // The density a brush leaves behind. SKIN: a sample exactly on the brush surface is air.
+        // At density 0 it meshed as a fin of no thickness: invisible, and it held up the very
+        // piece that had been cut free.
+        static constexpr float SKIN = 0.002f;
+        float cut(const Vector3 &p) const { return sdf(p) - SKIN; }
         bool same_as(const Primitive &o) const;
     };
     void add_primitive(Primitive &p_prim); // caller holds the lock
     void bake_locked();
     std::vector<Primitive> prims;
     double latest_time_ = 0.0;
+
+    static inline int64_t column_key(int x, int z) { return ((int64_t)x << 32) | (uint32_t)z; }
+    std::unordered_map<int64_t, std::vector<std::pair<int32_t, int32_t>>> removed; // column -> [y0, y1]
+    size_t removed_count = 0;
+    bool add_run(const Run &p_run); // caller holds the lock
 
     std::unordered_map<int64_t, float> overrides;
     // Tracked incrementally rather than scanned: apply_to_grid already walks the whole map, and
