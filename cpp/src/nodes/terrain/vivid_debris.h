@@ -95,6 +95,7 @@ private:
     static constexpr int CRUMB_SAMPLES = 4;      // m3; smaller than this is dust: no body at all
     static constexpr int SMALL_SAMPLES = 40;     // m3; smaller pieces are cleaned up once at rest and out of sight
     static constexpr float SMALL_LIFETIME = 45.0f;
+    static constexpr uint64_t GROUND_BUDGET_USEC = 2000;
     static constexpr uint64_t SPAWN_BUDGET_USEC = 2000; // bodies made per frame, at least one
     // SETTLE: a piece this slow for this long becomes static. Jolt keeps a whole heap awake while
     // any body in it twitches: 48 stacked pieces cost 5-20 ms per physics step, for good.
@@ -205,6 +206,8 @@ private:
         std::shared_ptr<const VividVoxelEdits> marks;
         std::vector<Hit> hits; // not worked on yet
         std::vector<uint64_t> hulls, exact; // CollisionShape3D
+        std::vector<PackedVector3Array> faces;
+        uint32_t mask = 0;
         size_t exact_on = 0;   // blocks of the exact collider switched on so far, one per frame
         uint64_t look_id = 0;  // its mesh, drawn between physics ticks
         Transform3D before, now;
@@ -221,7 +224,9 @@ private:
 
     void _dispatch();
     void _apply();
-    Piece *_spawn(Built &p_piece, const Transform3D &p_at);
+    Piece _make(Built &p_piece);
+    Piece *_place(Piece &&p_piece, const Transform3D &p_at);
+    void _drop_shards();
     void _snapshot(Task &r_task, const Vector2i &p_chunk) const;
     void _dispatch_strike(Piece &p_piece);
     void _dispatch_stamp(Piece &p_piece, const Transform3D &p_at, bool p_merge, float p_depth);
@@ -269,6 +274,8 @@ private:
     float gone_floor = 0.0f;
     bool result_ready = false;
     std::vector<Struck> struck;
+    Struck breaking;            // whose shards are being made
+    std::vector<Piece> shards;  // made, not in the world yet
     std::vector<Stamped> stamped;
 };
 

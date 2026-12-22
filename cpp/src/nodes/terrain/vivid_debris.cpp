@@ -1310,16 +1310,30 @@ void VividDebris::_wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &
 void VividDebris::_apply_struck() {
     const uint64_t t0 = vivid_prof::now_usec();
     while (vivid_prof::now_usec() - t0 < SPAWN_BUDGET_USEC) { // the rest waits for the next frame
-        Struck r;
-        {
+        if (breaking.body_id == 0) {
             std::lock_guard<std::mutex> lock(result_mutex);
             if (struck.empty()) break;
-            r = std::move(struck.front());
+            breaking = std::move(struck.front());
             struck.erase(struck.begin());
         }
+        // The shards are made a few per frame while the piece still flies whole, then all take its place at once.
+        if (breaking.changed && shards.size() < breaking.parts.size()) {
+            if (!ObjectDB::get_instance(breaking.body_id)) { _drop_shards(); continue; }
+            shards.push_back(_make(breaking.parts[shards.size()]));
+            continue;
+        }
+        const uint64_t swap0 = vivid_prof::now_usec();
+        const Struck r = std::move(breaking);
+        breaking = Struck();
+        std::vector<Piece> made;
+        made.swap(shards);
         const auto old = std::find_if(pieces.begin(), pieces.end(), [&](const Piece &p) { return p.body_id == r.body_id; });
         RigidBody3D *body = old == pieces.end() ? nullptr : Object::cast_to<RigidBody3D>(ObjectDB::get_instance(r.body_id));
-        if (!body) continue;
+        if (!body) {
+            shards.swap(made);
+            _drop_shards();
+            continue;
+        }
         old->striking = false;
         old->marks = r.marks;
         std::vector<VividBlow> blows;
@@ -1344,9 +1358,9 @@ void VividDebris::_apply_struck() {
         body->set_collision_layer(vivid_layers::NONE); // gone for physics at once
         body->set_collision_mask(vivid_layers::NONE);
         body->hide();
-        for (Built &part : r.parts) {
-            const Vector3 arm = xf.basis.xform(part.centre - was.centre);
-            Piece *p = _spawn(part, Transform3D(xf.basis, xf.origin + arm));
+        for (Piece &shard : made) {
+            const Vector3 arm = xf.basis.xform(shard.centre - was.centre);
+            Piece *p = _place(std::move(shard), Transform3D(xf.basis, xf.origin + arm));
             p->cut = was.cut;
             p->grounded = was.grounded;
             p->waiting = was.waiting;
@@ -1363,8 +1377,15 @@ void VividDebris::_apply_struck() {
         }
         const float reach = was.radius;
         _stir(Vector2i((int)(xf.origin.x - reach), (int)(xf.origin.z - reach)), Vector2i((int)(xf.origin.x + reach), (int)(xf.origin.z + reach)), xf.origin.y);
-        VIVID_LOG("[DEBRIS] a piece of ", was.samples, " m3 struck: ", (int)r.parts.size(), " left");
+        VIVID_LOG("[DEBRIS] a piece of ", was.samples, " m3 struck: ", (int)r.parts.size(), " left, swapped in ", (double)(vivid_prof::now_usec() - swap0) / 1000.0, " ms");
     }
+}
+
+void VividDebris::_drop_shards() {
+    for (const Piece &p : shards)
+        if (Node *n = Object::cast_to<Node>(ObjectDB::get_instance(p.body_id))) n->queue_free();
+    shards.clear();
+    breaking = Struck();
 }
 
 void VividDebris::_apply_stamped() {
@@ -1541,7 +1562,9 @@ void VividDebris::_finish_apply() {
     in_flight = false;
 }
 
-VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at) {
+// The costly half: the body with its mesh and hulls, in the world but unseen and touching nothing
+// (the physics engine builds the hulls when a body enters the world).
+VividDebris::Piece VividDebris::_make(Built &p_piece) {
     if (material.is_null()) {
         const Ref<ShaderMaterial> source = manager->terrain_material;
         if (source.is_valid()) {
@@ -1549,16 +1572,6 @@ VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at)
             material->set_shader_parameter("detached", true);
         }
     }
-    // Over the limit: the smallest piece at rest makes room, one nobody looks at if there is any.
-    while ((int)pieces.size() >= MAX_PIECES) {
-        size_t victim = 0;
-        const auto worth = [&](const Piece &p) { return std::make_tuple(p.samples > 400, !p.settled, _seen(p), p.samples); };
-        for (size_t i = 1; i < pieces.size(); i++) if (worth(pieces[i]) < worth(pieces[victim])) victim = i;
-        VIVID_LOG("[DEBRIS] more than ", MAX_PIECES, " pieces: one of ", pieces[victim].samples, " m3 makes room, seen: ", _seen(pieces[victim]));
-        if (Node *n = Object::cast_to<Node>(ObjectDB::get_instance(pieces[victim].body_id))) n->queue_free();
-        pieces.erase(pieces.begin() + (ptrdiff_t)victim);
-    }
-
     Array arrays;
     arrays.resize(Mesh::ARRAY_MAX);
     arrays[Mesh::ARRAY_VERTEX] = p_piece.vertices;
@@ -1601,7 +1614,7 @@ VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at)
     body->set_freeze_mode(RigidBody3D::FREEZE_MODE_STATIC);
     body->set_freeze_enabled(true);
     body->add_child(look);
-    std::vector<uint64_t> hulls, blocks;
+    std::vector<uint64_t> hulls;
     for (const PackedVector3Array &points : p_piece.hulls) {
         Ref<ConvexPolygonShape3D> hull;
         hull.instantiate();
@@ -1611,28 +1624,14 @@ VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at)
         body->add_child(shape);
         hulls.push_back(shape->get_instance_id());
     }
-    for (const PackedVector3Array &faces : p_piece.faces) {
-        Ref<ConcavePolygonShape3D> exact;
-        exact.instantiate();
-        exact->set_faces(faces);
-        CollisionShape3D *shape = memnew(CollisionShape3D);
-        shape->set_shape(exact);
-        shape->set_disabled(true);
-        body->add_child(shape);
-        blocks.push_back(shape->get_instance_id());
-    }
-    body->set_transform(p_at); // before entering the tree: never a step at the origin
-    manager->add_child(body);
-
     Piece piece;
     piece.body_id = body->get_instance_id();
     piece.samples = p_piece.samples;
     piece.radius = radius;
     piece.gravity_scale = p_piece.spec.gravity_scale;
     piece.look_id = look->get_instance_id();
-    piece.before = piece.now = p_at;
     piece.hulls = std::move(hulls);
-    piece.exact = std::move(blocks);
+    piece.faces = std::move(p_piece.faces);
     piece.centre = p_piece.centre;
     piece.spec = p_piece.spec;
     piece.unit_mass = p_piece.unit_mass;
@@ -1642,8 +1641,33 @@ VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at)
     piece.blows = p_piece.blows;
     piece.surface = surface;
     piece.slick = p_piece.clean;
-    piece.slick_from = p_at.origin;
-    pieces.push_back(std::move(piece));
+    piece.mask = body->get_collision_mask();
+    body->set_collision_layer(vivid_layers::NONE);
+    body->set_collision_mask(vivid_layers::NONE);
+    body->hide();
+    body->set_transform(Transform3D(Basis(), p_piece.centre));
+    manager->add_child(body);
+    return piece;
+}
+
+VividDebris::Piece *VividDebris::_place(Piece &&p_piece, const Transform3D &p_at) {
+    // Over the limit: the smallest piece at rest makes room, one nobody looks at if there is any.
+    while ((int)pieces.size() >= MAX_PIECES) {
+        size_t victim = 0;
+        const auto worth = [&](const Piece &p) { return std::make_tuple(p.samples > 400, !p.settled, _seen(p), p.samples); };
+        for (size_t i = 1; i < pieces.size(); i++) if (worth(pieces[i]) < worth(pieces[victim])) victim = i;
+        VIVID_LOG("[DEBRIS] more than ", MAX_PIECES, " pieces: one of ", pieces[victim].samples, " m3 makes room, seen: ", _seen(pieces[victim]));
+        if (Node *n = Object::cast_to<Node>(ObjectDB::get_instance(pieces[victim].body_id))) n->queue_free();
+        pieces.erase(pieces.begin() + (ptrdiff_t)victim);
+    }
+    p_piece.before = p_piece.now = p_at;
+    p_piece.slick_from = p_at.origin;
+    RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p_piece.body_id));
+    body->set_global_transform(p_at);
+    body->set_collision_layer(vivid_layers::DEBRIS);
+    body->set_collision_mask(p_piece.mask);
+    body->show();
+    pieces.push_back(std::move(p_piece));
     return &pieces.back();
 }
 
@@ -1671,14 +1695,15 @@ void VividDebris::_free_ground(Ground &p_ground) {
 void VividDebris::_update_ground() {
     const int cs = manager->chunk_size;
     for (Ground &g : grounds) g.used = false;
-    int built = 0; // patches per call
-    constexpr int PATCHES = 6;
+    const uint64_t t0 = vivid_prof::now_usec();
+    const auto late = [&] { return vivid_prof::now_usec() - t0 > GROUND_BUDGET_USEC; };
     for (Piece &piece : pieces) {
         RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(piece.body_id));
         if (!body || !piece.cut || piece.settled) continue;
         bool complete = true;
         const Vector3 at = body->get_global_position();
-        const float reach = piece.radius + 4.0f;
+        // Wide enough to have the ground ready before the piece gets there; only what is right under it cannot wait.
+        const float touch = piece.radius + 2.0f, reach = touch + 2.0f + 0.5f * body->get_linear_velocity().length();
         for (int z = (int)std::floor((at.z - reach) / cs); z <= (int)std::floor((at.z + reach) / cs); z++) {
             for (int x = (int)std::floor((at.x - reach) / cs); x <= (int)std::floor((at.x + reach) / cs); x++) {
                 const Vector2i coords(x, z);
@@ -1696,10 +1721,12 @@ void VividDebris::_update_ground() {
                         PhysicsServer3D::get_singleton()->body_set_collision_layer(have->body, vivid_layers::COARSE_GROUND | (far ? vivid_layers::FAR_GROUND : 0u));
                     have->far = far;
                     if (have->revision == revision) continue;
-                    if (++built > PATCHES) { ground_timer = 0.0f; continue; }
+                    if (late()) { ground_timer = 0.0f; continue; }
                     _free_ground(*have);
                 } else {
-                    if (++built > PATCHES && !piece.released) { complete = false; ground_timer = 0.0f; continue; }
+                    const bool under = piece.released && at.x + touch > (float)(x * cs) && at.x - touch < (float)((x + 1) * cs) &&
+                                       at.z + touch > (float)(z * cs) && at.z - touch < (float)((z + 1) * cs);
+                    if (late() && !under) { complete = false; ground_timer = 0.0f; continue; }
                     grounds.push_back(Ground());
                     have = &grounds.back();
                     have->coords = coords;
@@ -1781,7 +1808,7 @@ void VividDebris::process(double delta) {
         const uint64_t s0 = vivid_prof::now_usec();
         while (spawn_next < spawning.size() && spawn_next < (size_t)MAX_NEW_PIECES && spawning[spawn_next].vertices.size() > 0) {
             Built &next = spawning[spawn_next++];
-            fresh.push_back(_spawn(next, Transform3D(Basis(), next.centre))->body_id);
+            fresh.push_back(_place(_make(next), Transform3D(Basis(), next.centre))->body_id);
             if (vivid_prof::now_usec() - s0 > SPAWN_BUDGET_USEC) break;
         }
         if (!spawning.empty() && (spawn_next >= spawning.size() || spawn_next >= (size_t)MAX_NEW_PIECES || spawning[spawn_next].vertices.size() == 0)) _finish_apply();
@@ -1913,10 +1940,20 @@ void VividDebris::process(double delta) {
         if (p.settled && p.spec.merges && !p.no_merge && !p.stamping && !p.striking && p.hits.empty())
             _dispatch_stamp(p, body->get_global_transform(), true, 0.0f);
         // The physics engine builds a block of triangles when it is first switched on: one a frame.
-        if (p.settled && !p.stamping && !exact_built && p.exact_on < p.exact.size()) {
+        if (p.settled && !p.stamping && !exact_built && p.exact_on < p.faces.size()) {
             exact_built = true;
+            if (p.exact_on >= p.exact.size()) { // it lies for the first time
+                Ref<ConcavePolygonShape3D> exact;
+                exact.instantiate();
+                exact->set_faces(p.faces[p.exact_on]);
+                CollisionShape3D *shape = memnew(CollisionShape3D);
+                shape->set_shape(exact);
+                shape->set_disabled(true);
+                body->add_child(shape);
+                p.exact.push_back(shape->get_instance_id());
+            }
             Object::cast_to<CollisionShape3D>(ObjectDB::get_instance(p.exact[p.exact_on++]))->set_disabled(false);
-            if (p.exact_on == p.exact.size())
+            if (p.exact_on == p.faces.size())
                 for (const uint64_t id : p.hulls) Object::cast_to<CollisionShape3D>(ObjectDB::get_instance(id))->set_disabled(true);
         }
         const bool lost = p.lost;
@@ -1941,6 +1978,7 @@ void VividDebris::clear() {
     for (const Piece &p : pieces)
         if (Node *n = Object::cast_to<Node>(ObjectDB::get_instance(p.body_id))) n->queue_free();
     pieces.clear();
+    _drop_shards();
     if (!spawning.empty()) { spawning.clear(); fresh.clear(); in_flight = false; }
     for (Ground &g : grounds) _free_ground(g);
     grounds.clear();
