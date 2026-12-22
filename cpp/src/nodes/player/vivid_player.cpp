@@ -562,7 +562,7 @@ bool VividPlayer::_aim_terrain_point(Vector3 &r_point) const {
         if (World3D *w = get_world_3d().ptr()) {
             if (PhysicsDirectSpaceState3D *space = w->get_direct_space_state()) {
                 Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(from, to);
-                q->set_collision_mask(vivid_layers::TERRAIN); // ignore enemies and pickups
+                q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::DEBRIS); // ignore enemies and pickups
                 TypedArray<RID> exclude;
                 exclude.push_back(get_rid());
                 q->set_exclude(exclude);

@@ -23,4 +23,13 @@ void VividGroundMaterial::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_gravity_scale", "p_v"), &VividGroundMaterial::set_gravity_scale);
     ClassDB::bind_method(D_METHOD("get_gravity_scale"), &VividGroundMaterial::get_gravity_scale);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "gravity_scale", PROPERTY_HINT_RANGE, "-1,2,0.05"), "set_gravity_scale", "get_gravity_scale");
+    ClassDB::bind_method(D_METHOD("set_softness", "p_v"), &VividGroundMaterial::set_softness);
+    ClassDB::bind_method(D_METHOD("get_softness"), &VividGroundMaterial::get_softness);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "softness", PROPERTY_HINT_RANGE, "0,1,0.05"), "set_softness", "get_softness");
+    ClassDB::bind_method(D_METHOD("set_merges", "p_v"), &VividGroundMaterial::set_merges);
+    ClassDB::bind_method(D_METHOD("get_merges"), &VividGroundMaterial::get_merges);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "merges"), "set_merges", "get_merges");
+    ClassDB::bind_method(D_METHOD("set_shard_size", "p_v"), &VividGroundMaterial::set_shard_size);
+    ClassDB::bind_method(D_METHOD("get_shard_size"), &VividGroundMaterial::get_shard_size);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shard_size", PROPERTY_HINT_RANGE, "0,20,0.5,suffix:m"), "set_shard_size", "get_shard_size");
 }

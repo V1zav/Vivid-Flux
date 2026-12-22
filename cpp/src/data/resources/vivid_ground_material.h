@@ -25,6 +25,10 @@ private:
     // Share of gravity a broken piece feels: 0 floats, < 0 rises. Above 1 because a hill that
     // falls at 9.8 m/s2 looks slow: the eye judges by its size.
     float gravity_scale = 1.5f;
+    float softness = 0.0f;         // how deep a falling boulder presses into it; 0 = not at all
+    bool merges = false;           // a piece that came to rest becomes part of the land again
+    float shard_size = 0.0f;       // metres; a blow breaks a piece into shards this big. 0 = it does
+                                   // not break, only loses what the blow took. Blades never shatter.
 
 protected:
     static void _bind_methods();
@@ -44,6 +48,12 @@ public:
     float get_bounce() const { return bounce; }
     void set_gravity_scale(float p_v) { gravity_scale = p_v; }
     float get_gravity_scale() const { return gravity_scale; }
+    void set_softness(float p_v) { softness = p_v < 0.0f ? 0.0f : (p_v > 1.0f ? 1.0f : p_v); }
+    float get_softness() const { return softness; }
+    void set_merges(bool p_v) { merges = p_v; }
+    bool get_merges() const { return merges; }
+    void set_shard_size(float p_v) { shard_size = p_v < 0.0f ? 0.0f : p_v; }
+    float get_shard_size() const { return shard_size; }
 };
 
 } // namespace godot

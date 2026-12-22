@@ -70,7 +70,8 @@ if [ $SMOKE = 1 ]; then
   godot --fixed-fps 60 -s res://tests/spell_lab_smoke.gd >> "$OUT/smoke.txt" 2>&1 || fail "smoke spell lab (beam vs wall rules)" smoke
   godot --fixed-fps 60 -s res://tests/world_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke world (gravity, movement, weather, traces, settings)" smoke
   godot --fixed-fps 60 -s res://tests/debris_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke debris (cut-off ground falls, materials)" smoke
+  godot --fixed-fps 60 -s res://tests/pieces_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke pieces (cut, shatter, merge, press in, slide)" smoke
   grep -q "SCRIPT ERROR" "$OUT/smoke.txt" && fail "smoke: GDScript runtime error" smoke
-  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, farcarve, elements, burn, spell lab, world, debris)"
+  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, farcarve, elements, burn, spell lab, world, debris, pieces)"
 fi
 echo "ALL GREEN"

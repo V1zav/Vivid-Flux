@@ -62,6 +62,7 @@ public:
     static void compute_grid_bounds(const PackedFloat32Array &heightmap,
                                     int surface_depth,
                                     float p_required_floor_y,
+                                    float p_required_ceiling_y, // -FLT_MAX: no added ground
                                     float &out_origin_y,
                                     int &out_size_y);
 

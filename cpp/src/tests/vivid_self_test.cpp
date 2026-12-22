@@ -293,6 +293,46 @@ void test_edits_primitives() {
         }
     std::snprintf(buf, sizeof(buf), "%d samples differ", differ);
     check(differ == 0, "edits.cut_column_matches_grid", buf);
+    // EDIT-LAYER: a heap put into an old crater, cut again, a print pressed in, a piece taken out.
+    VividVoxelEdits heap;
+    heap.carve_sphere(Vector3(0, 18, 0), 4.0f, VividEditBounds(), 1.0);
+    std::vector<VividVoxelEdits::Layer> mound, print;
+    for (int z = -7; z <= 7; z++)
+        for (int x = -7; x <= 7; x++) mound.push_back({ x, z, 13.0f, 21.3f - 0.4f * (float)(std::abs(x) + std::abs(z)), true });
+    for (int z = 2; z <= 5; z++)
+        for (int x = 2; x <= 5; x++) print.push_back({ x, z, 16.6f, 30.0f, false });
+    heap.add_layers(mound, 2.0);
+    check(std::abs(heap.carve_height(0, 0, 18.4f) - 21.3f) < 1e-3f && heap.required_ceiling_y() == 21.3f, "edits.layer_fills_crater");
+    heap.carve_box(Vector3(-4, 19, 0), Vector3(2.2f, 2.3f, 2.2f), Basis(Vector3(0, 0, 1), 0.3f), VividEditBounds(), 3.0);
+    heap.add_layers(print, 4.0);
+    heap.remove_runs({ { 0, -3, 17, 21 } });
+    check(std::abs(heap.carve_height(3, 3, 18.4f) - 16.6f) < 1e-3f && heap.carve_height(-4, 0, 18.4f) < 17.5f, "edits.layer_order");
+    const auto agree = [&](const VividVoxelEdits &p_e) {
+        Grid hg = plane_grid(21, 30, 18.4f);
+        p_e.apply_to_grid(hg.d.data(), 21, 30, Vector3(-10, 0, -10), 1.0f);
+        int bad = 0;
+        for (int z = 0; z < 21; z++)
+            for (int x = 0; x < 21; x++) {
+                runs = { { INT_MIN, 18 } };
+                p_e.cut_column(x - 10, z - 10, runs);
+                for (int y = 0; y < 30; y++) {
+                    bool solid = false;
+                    for (const auto &r : runs) solid = solid || (y >= r.first && y <= r.second);
+                    bad += solid != (hg.at(x, y, z) >= 0.0f);
+                }
+            }
+        return bad;
+    };
+    differ = agree(heap);
+    std::snprintf(buf, sizeof(buf), "%d samples differ", differ);
+    check(differ == 0, "edits.layer_column_matches_grid", buf);
+    const std::vector<uint8_t> heap_file = heap.serialize();
+    VividVoxelEdits heap_back;
+    check(heap_back.deserialize(heap_file.data(), heap_file.size()) && heap_back.carve_height(1, 0, 18.4f) == heap.carve_height(1, 0, 18.4f) &&
+          std::abs(heap_back.carve_height(3, 3, 18.4f) - 16.6f) < 1e-3f && heap_back.required_ceiling_y() == 21.3f && agree(heap_back) == 0,
+          "edits.layer_roundtrip");
+    heap.bake_primitives();
+    check(std::abs(heap.carve_height(0, 0, 18.4f) - 21.3f) < 1e-3f && heap.carve_height(-4, 0, 18.4f) < 17.5f, "edits.layer_survives_bake");
     // A slumped pit: 45 degree cone, apex 4 below the surface.
     VividVoxelEdits pit;
     pit.carve_cone(Vector3(0, 6, 0), 1.0f, 6.0f);

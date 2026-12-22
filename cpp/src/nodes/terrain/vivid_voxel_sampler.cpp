@@ -15,6 +15,7 @@ using namespace godot;
 void VividVoxelSampler::compute_grid_bounds(const PackedFloat32Array &heightmap,
                                             int surface_depth,
                                             float p_required_floor_y,
+                                            float p_required_ceiling_y,
                                             float &out_origin_y,
                                             int &out_size_y) {
     const int n = heightmap.size();
@@ -50,6 +51,7 @@ void VividVoxelSampler::compute_grid_bounds(const PackedFloat32Array &heightmap,
     // project does not have. Digging to Y = -50 under a +10 surface takes the grid from ~30 to
     // ~70 planes, which is fine. There is deliberately no cap here: a cap is exactly the bug
     // this change removes, just at a different depth.
+    if (p_required_ceiling_y > max_h) max_h = p_required_ceiling_y;
     const int margin_top = 2;
     out_size_y = (int)std::ceil(max_h - out_origin_y) + margin_top + 1;
 }

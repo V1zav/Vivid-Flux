@@ -15,16 +15,19 @@
 #include <godot_cpp/variant/vector2i.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
 namespace godot {
 
 class VividTerrainManager;
+class VividBiomeData;
 
 // Physical numbers of one ground kind, copied out of the resources for a worker.
 struct VividGroundSpec {
-    float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.5f;
+    float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.5f, softness = 0.0f, shard_size = 0.0f;
+    bool merges = false;
     bool loose() const { return repose < VividGroundMaterial::LOOSE_BELOW; }
 };
 
@@ -43,7 +46,18 @@ struct VividGroundSpec {
 // Chunks away from the player have no voxel collider. Under a piece they get a height map in the
 // physics server on a layer only debris looks at (FAR_GROUND).
 //
-// A piece lives until the world is left: it is not saved, the hole is.
+// A piece stays made of voxels (PIECE-VOXELS): it keeps its density grid in the frame of the place
+// it broke off from, so a brush reaches it like it reaches the ground (`strike`): moved into that
+// frame, subtracted, and whatever is no longer in one piece becomes several bodies. A blow
+// (sphere) also cracks brittle ground into shards, a blade does not.
+//
+// At rest a piece of ground that `merges` (soil, dust) is poured back into the land as a heap and
+// its body goes; rock stays a body. A boulder that comes down hard presses soft ground in.
+//
+// Big pieces fall on a coarse copy of the land (COARSE_GROUND): the cost of a physics step is the
+// number of ground triangles under the bodies, not the number of bodies.
+//
+// A piece of rock lives until the world is left: it is not saved, the hole is.
 //
 // A plain member of VividTerrainManager, like VividFarTerrain: main thread only, except the task.
 class VividDebris {
@@ -51,6 +65,8 @@ public:
     void init(VividTerrainManager *p_manager) { manager = p_manager; }
     // Look for hanging pieces in these columns (world lattice, inclusive).
     void request_check(const Vector2i &p_min, const Vector2i &p_max);
+    // The same brush on the pieces (shape: VividTerrainManager's BRUSH_*).
+    void strike(int p_shape, const Vector3 &p_centre, const Vector3 &p_extents, const Basis &p_basis, double p_time);
     void process(double delta);
     void clear();
     int count() const { return (int)pieces.size(); }
@@ -58,7 +74,7 @@ public:
     Ref<ShaderMaterial> get_material() const { return material; }
 
 private:
-    static constexpr int MAX_PIECES = 32;        // alive at once
+    static constexpr int MAX_PIECES = 48;        // alive at once
     static constexpr int MAX_NEW_PIECES = 12;    // from one check; smaller ones just vanish
     static constexpr int CRUMB_SAMPLES = 4;      // m3; smaller than this is dust: no body at all
     static constexpr int SMALL_SAMPLES = 40;     // m3; smaller pieces are cleaned up once at rest
@@ -70,6 +86,23 @@ private:
     static constexpr double RELEASE_TIMEOUT = 4.0;
     static constexpr float STIR_SECONDS = 3.0f; // longer than an edit takes to reach the collider
 
+    static constexpr float BIG_RADIUS = 8.0f;    // m; from here on a piece uses the coarse ground
+    static constexpr int COARSE_CELLS = 8;       // per chunk side
+    static constexpr float DENT_SPEED = 4.0f;    // m/s lost at once that leaves a print
+
+    // Density of one piece on the 1 m lattice of the place it broke off from. Square in X/Z.
+    struct Solid {
+        int sx = 0, sy = 0, ox = 0, oy = 0, oz = 0; // samples; lattice position of sample 0
+        std::vector<float> d;
+        size_t at(int x, int y, int z) const { return ((size_t)z * sy + y) * sx + x; }
+    };
+    struct Hit { // a brush, in the frame of the piece
+        int shape = 0;
+        Vector3 centre, extents;
+        Basis basis;
+        double time = 0.0;
+    };
+
     struct Built { // one piece, from the worker
         std::vector<VividVoxelEdits::Run> runs;
         PackedVector3Array vertices, normals; // vertices are relative to `centre`
@@ -78,6 +111,11 @@ private:
         PackedFloat32Array rest;              // world position at rest, for the shader
         PackedInt32Array indices;
         std::vector<PackedVector3Array> hulls;
+        std::vector<PackedVector3Array> faces; // exact collider for a piece at rest, in blocks
+        std::shared_ptr<const Solid> solid;
+        std::shared_ptr<const VividVoxelEdits> marks; // the cuts that shaped it, for the shader
+        float unit_mass = 1000.0f;            // kg per sample
+        float drop = 0.0f;                    // metres of air under it at the moment of the cut
         Vector3 centre;
         int samples = 0;
         float mass = 1.0f;
@@ -87,6 +125,14 @@ private:
     struct Task;
     static void _search(void *p_userdata);
     static void _build_piece(const Task &p_task, Built &r_piece);
+    static void _finish_piece(const VividBiomeData *p_biome, float p_sharpness, Built &r_piece);
+    static void _keep_part(Solid &r_solid, const std::vector<uint8_t> &p_mine);
+    struct StrikeTask;
+    struct StampTask;
+    struct Struck { uint64_t body_id = 0; Vector3 centre; bool changed = false; std::vector<Built> parts; std::vector<Hit> hits; };
+    struct Stamped { uint64_t body_id = 0; bool merge = false; std::vector<VividVoxelEdits::Layer> layers; };
+    static void _strike(void *p_userdata);
+    static void _stamp(void *p_userdata);
 
     struct Piece {
         uint64_t body_id = 0;
@@ -103,6 +149,20 @@ private:
         bool released = false;
         bool settled = false;  // static until the ground under it is touched
         bool held = false;     // over land that is not loaded
+        bool striking = false; // a worker is cutting it
+        bool stamping = false; // a worker is working out its heap or its print
+        bool merging = false;  // the land has it; the body goes once the land shows it
+        bool no_merge = false;
+        float drop = 0.0f, sink = 0.0f; // air left to close under it, speed of doing so
+        float speed = 0.0f, dent_pause = 0.0f, wake_pause = 0.0f;
+        Vector3 centre;        // in the frame of the solid
+        VividGroundSpec spec;
+        float unit_mass = 1000.0f;
+        std::shared_ptr<const Solid> solid;
+        std::shared_ptr<const VividVoxelEdits> marks;
+        std::vector<Hit> hits; // not worked on yet
+        std::vector<uint64_t> hulls, exact; // CollisionShape3D
+        size_t exact_on = 0;   // blocks of the exact collider switched on so far, one per frame
         uint64_t look_id = 0;  // its mesh, drawn between physics ticks
         Transform3D before, now;
         std::vector<std::pair<Vector2i, uint32_t>> waiting; // chunk, edit revision to be applied
@@ -111,14 +171,21 @@ private:
         Vector2i coords;
         RID body, shape;
         uint32_t revision = 0;
-        bool used = false;
+        bool used = false, far = false;
     };
 
     void _dispatch();
     void _apply();
-    void _spawn(Built &p_piece);
+    Piece *_spawn(Built &p_piece, const Transform3D &p_at);
+    void _snapshot(Task &r_task, const Vector2i &p_chunk) const;
+    void _dispatch_strike(Piece &p_piece);
+    void _dispatch_stamp(Piece &p_piece, const Transform3D &p_at, bool p_merge, float p_depth);
+    void _apply_struck();
+    void _apply_stamped();
+    void _settle(Piece &p_piece, RigidBody3D *p_body, bool p_on);
+    void _wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &p_columns) const;
     void _finish_apply();
-    void _stir(const Vector2i &p_min, const Vector2i &p_max);
+    void _stir(const Vector2i &p_min, const Vector2i &p_max, float p_above = -1e9f);
     static void _smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, float p_fraction);
     bool _ready_to_fall(Piece &p_piece);
     void _update_ground();
@@ -141,6 +208,8 @@ private:
     std::mutex result_mutex;
     std::vector<Built> result;
     bool result_ready = false;
+    std::vector<Struck> struck;
+    std::vector<Stamped> stamped;
 };
 
 } // namespace godot

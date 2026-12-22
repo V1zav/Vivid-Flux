@@ -221,6 +221,8 @@ public:
     VividEditBounds carve_cone(const Vector3 &p_apex, float p_slope, float p_height, double p_time = 0.0);
     // ISLANDS: solid samples that broke off (VividDebris).
     void remove_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
+    // EDIT-LAYER: ground put down or pressed in.
+    void add_layers(const std::vector<VividVoxelEdits::Layer> &p_layers, double p_time);
     bool has_edits() const { return !edits.is_empty(); }
     // The edit revision the player sees and stands on: mesh, and collider where there is one.
     uint32_t applied_edit_revision() const;

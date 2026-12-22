@@ -201,6 +201,9 @@ public:
 
     // Takes broken-off samples out of every chunk that samples them, and remeshes those chunks.
     void remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
+    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_CONE = 2 };
+    // Ground put down or pressed in by a piece that landed (EDIT-LAYER).
+    void add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers);
     // Top of the ground with the player's edits, as a height field (no tunnels). Main thread.
     float ground_height(float p_x, float p_z) const;
     // Where a line of sight meets that surface. Reaches past the colliders, which exist only
@@ -231,7 +234,6 @@ public:
     void report_remesh_applied(const Vector2i &p_coords, int p_tri_count, int p_render_mode);
 
 private:
-    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_CONE = 2 };
     // Shared fan-out: world AABB -> touched chunks -> carve -> forced remesh.
     void _apply_brush(int p_shape, const Vector3 &p_center, const Vector3 &p_extents,
                       const Basis &p_basis);

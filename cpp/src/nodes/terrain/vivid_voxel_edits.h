@@ -49,6 +49,7 @@
 #include <godot_cpp/variant/basis.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector3i.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -114,7 +115,23 @@ public:
     VividEditBounds remove_runs(const std::vector<Run> &p_runs,
                                 const VividEditBounds &p_clip = VividEditBounds());
 
-    // Takes everything removed in column (x, z) out of its solid runs [y0, y1], bottom first.
+    // ===== LAYERS (EDIT-LAYER, 2026-12-22) =====
+    // Ground that was put down (a heap of dirt that merged with the land) or pressed in (the print
+    // of a boulder): one vertical span per lattice column, with fractional ends so the surface
+    // stays smooth. Unlike every other edit a layer can ADD ground, so order matters: a cut takes
+    // away only the layers that are older than it. Same lattice rule as Run.
+    struct Layer {
+        int32_t x = 0, z = 0;
+        float y0 = 0.0f, y1 = 0.0f;
+        bool solid = false; // true: ground is added in the span, false: it is taken out
+    };
+    VividEditBounds add_layers(const std::vector<Layer> &p_layers, double p_time,
+                               const VividEditBounds &p_clip = VividEditBounds());
+    // The highest world Y the density grid must reach because of added ground, or -FLT_MAX.
+    float required_ceiling_y() const;
+
+    // Takes everything removed in column (x, z) out of its solid runs [y0, y1], bottom first, and
+    // adds what was put down there.
     void cut_column(int p_x, int p_z, std::vector<std::pair<int, int>> &r_runs) const;
 
     // World-clock time of the newest cut whose surface passes through this point, or -1.
@@ -127,6 +144,10 @@ public:
 
     // Replaces this store with a copy of another one (a worker's private snapshot).
     void copy_from(const VividVoxelEdits &p_other);
+
+    // Adds the other store's brushes that reach this box: they shaped the surface there, and
+    // cut_time_at has to know them.
+    void add_brushes_from(const VividVoxelEdits &p_other, const VividEditBounds &p_box);
 
     // ===== FOOTPRINT =====
     // The lattice AABB a brush WOULD write, without writing it. The manager needs a brush's
@@ -209,6 +230,8 @@ public:
     uint32_t revision() const;
 
     // ===== PERSISTENCE (EDIT-PERSIST) =====
+    // Version 5 ('VFE5') = version 4 + u32 layer count after the run count, and the layers
+    // (i32 x, z, f32 y0, y1, time, u32 solid) at the end.
     // Version 4 ('VFE4') = version 3 + u32 run count after the sample count, and the runs
     // (i32 x, z, y0, y1) at the end.
     // Flat little-endian blob, version 3: magic 'VFE3', u32 version, f32 floor_y,
@@ -265,6 +288,26 @@ private:
     const Removed &removed() const { return *removed_; }
     size_t removed_count = 0;
     bool add_run(const Run &p_run); // caller holds the lock
+
+    struct Span {
+        float y0, y1, time;
+        bool solid;
+        // Density of the span alone: what a solid adds (max), what a hollow leaves (min).
+        float density(float y) const {
+            return solid ? std::min(y1 - y, y - y0) : std::max(y0 - y, y - y1) - Primitive::SKIN;
+        }
+    };
+    // Oldest first within a column. Shared between copies like Removed.
+    using Layers = std::unordered_map<int64_t, std::vector<Span>>;
+    std::shared_ptr<Layers> layers_ = std::make_shared<Layers>();
+    size_t layer_count = 0;
+    float ceiling_y = -3.4028235e38f;
+    static constexpr size_t MAX_SPANS = 24; // per column; past it the oldest go
+    std::vector<Span> &spans_for_write(int64_t p_key); // caller holds the lock
+    void push_span(int64_t p_key, const Span &p_span); // keeps the order of time
+    // Density at a point where everything but the layers left p_base.
+    static float with_layers(const std::vector<Span> &p_spans, const std::vector<Primitive> &p_prims,
+                             const Vector3 &p_at, float p_base);
 
     std::unordered_map<int64_t, float> overrides;
     // Tracked incrementally rather than scanned: apply_to_grid already walks the whole map, and

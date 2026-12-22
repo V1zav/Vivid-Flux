@@ -1070,6 +1070,7 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
         }
     }
 
+    debris.strike(p_shape, p_center, p_extents, p_basis, world_time); // pieces already broken off
     if (touched > 0) {
         debris.request_check(Vector2i(brush.min_voxel.x, brush.min_voxel.z), Vector2i(brush.max_voxel.x, brush.max_voxel.z));
     }
@@ -1117,6 +1118,29 @@ void VividTerrainManager::remove_terrain_runs(const std::vector<VividVoxelEdits:
     }
 }
 
+void VividTerrainManager::add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers) {
+    if (p_layers.empty()) return;
+    int lo_x = INT_MAX, hi_x = INT_MIN, lo_z = INT_MAX, hi_z = INT_MIN;
+    float lo_y = 1e9f;
+    for (const VividVoxelEdits::Layer &l : p_layers) {
+        lo_x = MIN(lo_x, l.x); hi_x = MAX(hi_x, l.x);
+        lo_z = MIN(lo_z, l.z); hi_z = MAX(hi_z, l.z);
+        if (!l.solid) lo_y = MIN(lo_y, l.y0);
+    }
+    const float halo = VividSparseVoxelChunk::max_grid_halo_world(chunk_size);
+    for (int cz = (int)std::floor(((float)lo_z - halo) / chunk_size); cz <= (int)std::floor(((float)hi_z + halo) / chunk_size); cz++) {
+        for (int cx = (int)std::floor(((float)lo_x - halo) / chunk_size); cx <= (int)std::floor(((float)hi_x + halo) / chunk_size); cx++) {
+            const Vector2i coords(cx, cz);
+            if (!active_chunks.has(coords) || !active_chunks[coords]) continue;
+            VividSparseVoxelChunk *sv = active_chunks[coords]->get_or_create_sparse_voxel_chunk();
+            const uint32_t before = sv->get_edit_revision();
+            if (lo_y < 1e8f) sv->require_floor_y(std::floor(lo_y) - 1.0f);
+            sv->add_layers(p_layers, world_time);
+            if (sv->get_edit_revision() != before) queue_voxelize_chunk(coords, true);
+        }
+    }
+}
+
 float VividTerrainManager::ground_height(float p_x, float p_z) const {
     if (biome_data.is_null()) return 0.0f;
     const float h = biome_data->calculate_height(p_x, p_z);
@@ -1152,6 +1176,9 @@ VividGroundSpec VividTerrainManager::ground_spec(int p_kind) const {
     s.friction = m->get_friction();
     s.bounce = m->get_bounce();
     s.gravity_scale = m->get_gravity_scale();
+    s.softness = m->get_softness();
+    s.merges = m->get_merges();
+    s.shard_size = m->get_shard_size();
     return s;
 }
 
