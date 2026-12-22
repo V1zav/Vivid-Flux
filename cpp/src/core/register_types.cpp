@@ -22,6 +22,7 @@
 #include "../nodes/poi/vivid_extraction_point.h"
 #include "../nodes/enemy/vivid_enemy.h"
 #include "../nodes/magic/vivid_magic_wall.h"
+#include "../nodes/magic/vivid_workbench.h"
 #include "../tests/vivid_self_test.h"
 
 
@@ -72,6 +73,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
 
     // Magic forms
     ClassDB::register_class<VividMagicWall>();
+    ClassDB::register_class<VividWorkbench>();
 #ifdef VIVID_VERBOSE
     ClassDB::register_class<VividSelfTest>(); // debug-only unit tests (tests/unit_tests.gd)
 #endif

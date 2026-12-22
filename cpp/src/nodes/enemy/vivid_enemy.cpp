@@ -7,10 +7,12 @@
 #include <godot_cpp/classes/capsule_mesh.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
+#include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/classes/physics_direct_space_state3d.hpp>
+#include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
-#include <cmath>
 #include "../../core/vivid_log.h"
 
 using namespace godot;
@@ -96,23 +98,19 @@ void VividEnemy::_notification(int p_what) {
     }
 }
 
-void VividEnemy::_ensure_player() {
-    if (player && player->is_inside_tree()) return;
-    player = nullptr;
-    SceneTree *tree = Object::cast_to<SceneTree>(get_tree());
-    Node *scene = tree ? tree->get_current_scene() : nullptr;
-    if (scene) {
-        TypedArray<Node> found = scene->find_children("*", "VividPlayer", true, false);
-        if (found.size() > 0) player = Object::cast_to<Node3D>(found[0]);
-    }
+Node3D *VividEnemy::_find_player() const {
+    return Object::cast_to<Node3D>(get_tree()->get_first_node_in_group("player"));
 }
 
-float VividEnemy::_planar_dist_to_player() const {
-    if (!player) return 1e9f;
-    Vector3 a = get_global_position();
-    Vector3 b = player->get_global_position();
-    float dx = a.x - b.x, dz = a.z - b.z;
-    return std::sqrt(dx * dx + dz * dz);
+bool VividEnemy::_can_reach(const Node3D *p_player, float p_range) const {
+    // Body centres: an enemy's origin is at its feet, the player's at the capsule centre.
+    const Vector3 from = get_global_position() + Vector3(0.0f, 0.9f, 0.0f);
+    const Vector3 to = p_player->get_global_position();
+    if (from.distance_to(to) > p_range) return false;
+    PhysicsDirectSpaceState3D *space = get_world_3d()->get_direct_space_state();
+    if (!space) return false;
+    return space->intersect_ray(PhysicsRayQueryParameters3D::create(from, to,
+            vivid_layers::TERRAIN | vivid_layers::BARRIER)).is_empty();
 }
 
 void VividEnemy::_physics_process(double delta) {
@@ -126,20 +124,15 @@ void VividEnemy::_physics_process(double delta) {
     // XZ if within aggro range and outside attack range. No navmesh — physics (terrain + magic
     // walls) blocks the path, which is exactly where the wall form earns its keep.
     float hx = 0.0f, hz = 0.0f;
-    if (enable_attack) {
-        _ensure_player();
-        if (player) {
-            float dist = _planar_dist_to_player();
-            bool committed = (state == E_TELEGRAPH || state == E_ACTIVE);
-            if (!committed && dist <= aggro_range && dist > attack_range * 0.9f) {
-                Vector3 to = player->get_global_position() - get_global_position();
-                to.y = 0.0f;
-                if (to.length() > 0.01f) {
-                    to = to.normalized();
-                    hx = to.x * move_speed;
-                    hz = to.z * move_speed;
-                }
-            }
+    Node3D *player = enable_attack ? _find_player() : nullptr;
+    if (player) {
+        Vector3 to = player->get_global_position() - get_global_position();
+        to.y = 0.0f;
+        const float dist = to.length();
+        const bool committed = (state == E_TELEGRAPH || state == E_ACTIVE);
+        if (!committed && dist <= aggro_range && dist > attack_range * 0.9f) {
+            hx = to.x / dist * move_speed;
+            hz = to.z / dist * move_speed;
         }
     }
     v.x = hx;
@@ -147,13 +140,13 @@ void VividEnemy::_physics_process(double delta) {
     set_velocity(v);
     move_and_slide();
 
-    if (!enable_attack || !player) return;
+    if (!player) return;
 
     if (state_timer > 0.0f) state_timer -= (float)delta;
 
     switch (state) {
         case E_IDLE:
-            if (_planar_dist_to_player() <= attack_range) {
+            if (_can_reach(player, attack_range)) {
                 state = E_TELEGRAPH; state_timer = telegraph_time;
                 VIVID_LOG("[ENEMY] Telegraph — winding up.");
             }
@@ -165,10 +158,10 @@ void VividEnemy::_physics_process(double delta) {
             if (!did_hit) {
                 did_hit = true;
                 bool invuln = player->has_method("is_invulnerable") ? (bool)player->call("is_invulnerable") : false;
-                if (!invuln && _planar_dist_to_player() <= attack_range * 1.25f && player->has_method("take_damage")) {
+                if (!invuln && _can_reach(player, attack_range * 1.25f) && player->has_method("take_damage")) {
                     player->call("take_damage", attack_damage, this);
                 } else {
-                    VIVID_LOG("[ENEMY] Attack whiffed (dodged / out of range).");
+                    VIVID_LOG("[ENEMY] Attack whiffed (dodged / out of reach).");
                 }
             }
             if (state_timer <= 0.0f) { state = E_COOLDOWN; state_timer = cooldown_time; }

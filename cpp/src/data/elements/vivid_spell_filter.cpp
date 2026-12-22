@@ -3,6 +3,35 @@
 
 using namespace godot;
 
+Ref<VividSpellFilter> VividSpellFilter::combine(const TypedArray<VividSpellFilter> &p_parts) {
+    Ref<VividSpellFilter> out;
+    out.instantiate();
+    PackedStringArray names;
+    for (int64_t i = 0; i < p_parts.size(); i++) {
+        const Ref<VividSpellFilter> part = p_parts[i];
+        if (part.is_null()) continue;
+        names.push_back(part->filter_name);
+        out->set_beam_count(out->beam_count * part->beam_count);
+        out->beam_spread = MAX(out->beam_spread, part->beam_spread);
+        out->damage_scale *= part->damage_scale;
+        out->range_scale *= part->range_scale;
+        out->overload_scale *= part->overload_scale;
+        out->burn_radius += part->burn_radius;
+    }
+    out->filter_name = names.is_empty() ? String("Plain") : String(" + ").join(names);
+    return out;
+}
+
+String VividSpellFilter::describe() const {
+    PackedStringArray t;
+    if (beam_count > 1) t.push_back(String::num_int64(beam_count) + " beams");
+    if (damage_scale != 1.0f) t.push_back("damage x" + String::num(damage_scale, 2));
+    if (range_scale != 1.0f) t.push_back("range x" + String::num(range_scale, 2));
+    if (burn_radius > 0.0f) t.push_back("carves " + String::num(burn_radius, 1) + " m");
+    if (overload_scale != 1.0f) t.push_back("overload x" + String::num(overload_scale, 2));
+    return String(", ").join(t);
+}
+
 void VividSpellFilter::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_filter_name", "p_value"), &VividSpellFilter::set_filter_name);
     ClassDB::bind_method(D_METHOD("get_filter_name"), &VividSpellFilter::get_filter_name);

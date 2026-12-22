@@ -11,6 +11,7 @@
 
 #include "../core/vivid_log.h"
 #include "../nodes/magic/vivid_beam_optics.h"
+#include "../data/elements/vivid_spell_filter.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
 #include "../nodes/terrain/vivid_voxel_edits.h"
@@ -444,6 +445,29 @@ void test_beam_optics() {
           "optics.fan_centred");
 }
 
+void test_filter_scheme() {
+    TypedArray<VividSpellFilter> parts;
+    Ref<VividSpellFilter> s = VividSpellFilter::combine(parts);
+    check(s->get_beam_count() == 1 && s->get_damage_scale() == 1.0f && s->describe().is_empty(), "scheme.empty_is_plain");
+
+    Ref<VividSpellFilter> a, b;
+    a.instantiate();
+    a->set_beam_count(3);
+    a->set_beam_spread(9.0f);
+    a->set_damage_scale(0.5f);
+    b.instantiate();
+    b->set_damage_scale(1.8f);
+    b->set_burn_radius(2.5f);
+    b->set_overload_scale(1.6f);
+    parts.push_back(a);
+    parts.push_back(Ref<VividSpellFilter>()); // an empty slot is skipped
+    parts.push_back(b);
+    s = VividSpellFilter::combine(parts);
+    check(s->get_beam_count() == 3 && s->get_beam_spread() == 9.0f && std::abs(s->get_damage_scale() - 0.9f) < 1e-5f &&
+              s->get_burn_radius() == 2.5f && s->get_overload_scale() == 1.6f && a->get_damage_scale() == 0.5f,
+          "scheme.parts_combine");
+}
+
 } // namespace
 
 int VividSelfTest::run() {
@@ -458,6 +482,7 @@ int VividSelfTest::run() {
     test_surface_nets_skirts();
     test_input_bindings();
     test_beam_optics();
+    test_filter_scheme();
     test_marching_cubes_plane();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);

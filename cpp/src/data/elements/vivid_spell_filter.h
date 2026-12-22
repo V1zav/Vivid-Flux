@@ -3,6 +3,7 @@
 
 #include <godot_cpp/classes/resource.hpp>
 #include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 
 namespace godot {
 
@@ -24,6 +25,11 @@ protected:
     static void _bind_methods();
 
 public:
+    // One filter that acts like all of p_parts together: beams and factors multiply, burn radii add
+    // up, the widest spread wins. The order of the parts does not matter; no parts = the plain beam.
+    static Ref<VividSpellFilter> combine(const TypedArray<VividSpellFilter> &p_parts);
+    String describe() const; // what differs from the plain beam: "3 beams, damage x0.5"
+
     void set_filter_name(const String &p_name) { filter_name = p_name; }
     String get_filter_name() const { return filter_name; }
     void set_beam_count(int p_count) { beam_count = CLAMP(p_count, 1, 9); }

@@ -37,10 +37,9 @@ private:
     float state_timer = 0.0f;
     bool did_hit = false;
 
-    Node3D *player = nullptr; // resolved lazily by class
-
-    void _ensure_player();
-    float _planar_dist_to_player() const;
+    Node3D *_find_player() const; // by group; looked up every tick, never cached (it may be freed)
+    // Close enough in 3D and nothing solid (terrain, conjured wall) between the two bodies.
+    bool _can_reach(const Node3D *p_player, float p_range) const;
 
 protected:
     static void _bind_methods();

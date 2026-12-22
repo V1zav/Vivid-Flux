@@ -5,9 +5,10 @@
 #include "../terrain/vivid_terrain_manager.h"
 #include "../magic/vivid_magic_wall.h"
 #include "../magic/vivid_beam_optics.h"
+#include "../magic/vivid_workbench.h"
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
-#include <godot_cpp/classes/input_event_key.hpp>
+#include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/label.hpp>
@@ -42,6 +43,9 @@ static const float CAMERA_PROBE_BASE = 0.3f;
 static const float CAMERA_CEILING_MARGIN = 0.25f;
 static const float CAMERA_MIN_EYE_HEIGHT = 0.45f;
 static const float CAMERA_CLEARANCE_SPEED = 12.0f;
+
+static const float INPUT_BUFFER_TIME = 0.2f; // 12 frames at 60 (VISION §3.6: 10-15)
+static const float HUD_PERIOD = 0.1f;
 
 VividPlayer::VividPlayer() {
     // Дефолтные настройки
@@ -98,9 +102,15 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_elements", "p_elements"), &VividPlayer::set_elements);
     ClassDB::bind_method(D_METHOD("get_elements"), &VividPlayer::get_elements);
     ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "elements", PROPERTY_HINT_ARRAY_TYPE, "VividElementData"), "set_elements", "get_elements");
-    ClassDB::bind_method(D_METHOD("set_cast_filter", "p_index"), &VividPlayer::set_cast_filter);
-    ClassDB::bind_method(D_METHOD("get_cast_filter"), &VividPlayer::get_cast_filter);
-    ADD_PROPERTY(PropertyInfo(Variant::INT, "cast_filter"), "set_cast_filter", "get_cast_filter");
+    ClassDB::bind_method(D_METHOD("set_scheme_capacity", "p_capacity"), &VividPlayer::set_scheme_capacity);
+    ClassDB::bind_method(D_METHOD("get_scheme_capacity"), &VividPlayer::get_scheme_capacity);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "scheme_capacity", PROPERTY_HINT_RANGE, "0,8,1"), "set_scheme_capacity", "get_scheme_capacity");
+    ClassDB::bind_method(D_METHOD("set_equipped_filters", "p_filters"), &VividPlayer::set_equipped_filters);
+    ClassDB::bind_method(D_METHOD("get_equipped_filters"), &VividPlayer::get_equipped_filters);
+    ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "equipped_filters", PROPERTY_HINT_ARRAY_TYPE, "VividSpellFilter"), "set_equipped_filters", "get_equipped_filters");
+    ClassDB::bind_method(D_METHOD("equip_filter", "p_filter"), &VividPlayer::equip_filter);
+    ClassDB::bind_method(D_METHOD("unequip_filter", "p_filter"), &VividPlayer::unequip_filter);
+    ClassDB::bind_method(D_METHOD("get_scheme"), &VividPlayer::get_scheme);
     ClassDB::bind_method(D_METHOD("set_filters", "p_filters"), &VividPlayer::set_filters);
     ClassDB::bind_method(D_METHOD("get_filters"), &VividPlayer::get_filters);
     ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "filters", PROPERTY_HINT_ARRAY_TYPE, "VividSpellFilter"), "set_filters", "get_filters");
@@ -165,7 +175,6 @@ void VividPlayer::_ready() {
 
     if (filters.is_empty()) {
         static const char *const DEFAULT_FILTERS[] = {
-            "res://resources/filters/0_none.tres",
             "res://resources/filters/1_shatter.tres",
             "res://resources/filters/2_focus.tres",
             "res://resources/filters/3_burn.tres",
@@ -176,6 +185,8 @@ void VividPlayer::_ready() {
             else VIVID_ERR("[PLAYER] missing filter resource ", path);
         }
     }
+
+    add_to_group("player"); // how enemies and VFX find the player
 
     camera = memnew(Camera3D);
     camera->set_name("PlayerCamera");
@@ -214,6 +225,10 @@ void VividPlayer::_ready() {
         hitbox->add_child(cs);
     }
 
+    workbench = memnew(VividWorkbench);
+    workbench->set_name("Workbench");
+    add_child(workbench);
+
     Input::get_singleton()->set_mouse_mode(Input::MOUSE_MODE_CAPTURED);
 }
 
@@ -222,9 +237,26 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
 
     namespace act = vivid_input;
 
+    // The workbench takes over the input: the world goes on, the character stands still. The key
+    // is consumed, or Tab would also move the UI focus.
+    if (event->is_action_pressed(act::WORKBENCH) || (workbench->is_visible() && event->is_action_pressed(act::TOGGLE_MOUSE))) {
+        buffered_command = CMD_NONE;
+        workbench->toggle();
+        get_viewport()->set_input_as_handled();
+        return;
+    }
+    if (workbench->is_visible()) return;
+
+    // A click on a released mouse takes it back; it is not an attack.
+    Input *i = Input::get_singleton();
+    const Ref<InputEventMouseButton> click = event;
+    if (click.is_valid() && click->is_pressed() && i->get_mouse_mode() == Input::MOUSE_MODE_VISIBLE) {
+        i->set_mouse_mode(Input::MOUSE_MODE_CAPTURED);
+        return;
+    }
+
     // Toggle mouse capture (Esc / Start).
     if (event->is_action_pressed(act::TOGGLE_MOUSE)) {
-        Input *i = Input::get_singleton();
         i->set_mouse_mode(i->get_mouse_mode() == Input::MOUSE_MODE_CAPTURED ? 
                           Input::MOUSE_MODE_VISIBLE : Input::MOUSE_MODE_CAPTURED);
     }
@@ -241,15 +273,13 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     }
 
     // Edge-triggered actions (is_action_pressed without echo: one fire per press).
-    if (event->is_action_pressed(act::ATTACK)) start_attack();
-    else if (event->is_action_pressed(act::CAST)) cast_magic();
+    if (event->is_action_pressed(act::ATTACK)) _press_command(CMD_ATTACK);
+    else if (event->is_action_pressed(act::CAST)) _press_command(CMD_CAST);
     else if (event->is_action_pressed(act::INTERACT)) _try_interact();          // pick up loot / POI
-    else if (event->is_action_pressed(act::CAST_WALL)) cast_wall();             // magic form 2
+    else if (event->is_action_pressed(act::CAST_WALL)) _press_command(CMD_WALL); // magic form 2
     else if (event->is_action_pressed(act::CYCLE_ELEMENT) && !elements.is_empty())
         cast_element = (cast_element + 1) % (int)elements.size();
-    else if (event->is_action_pressed(act::CYCLE_FILTER) && !filters.is_empty())
-        cast_filter = (cast_filter + 1) % (int)filters.size();
-    else if (event->is_action_pressed(act::DASH)) start_dash();                 // i-frames while dashing
+    else if (event->is_action_pressed(act::DASH)) _press_command(CMD_DASH);      // i-frames while dashing
     else if (event->is_action_pressed(act::EXTRACT)) extract_run();             // TEMP stub (no Hub yet)
     else if (event->is_action_pressed(act::ABORT_RUN)) abort_run();             // TEMP fail-run stub
     else if (event->is_action_pressed(act::DEBUG_HUD)) show_debug_hud = !show_debug_hud;
@@ -284,8 +314,12 @@ void VividPlayer::_physics_process(double delta) {
     
     // Movement / look through gameplay actions (INPUT-ACTIONS), never ui_* or raw keys.
     namespace act = vivid_input;
-    Vector2 input_dir = input->get_vector(act::MOVE_LEFT, act::MOVE_RIGHT, act::MOVE_FORWARD, act::MOVE_BACK);
-    const Vector2 look = input->get_vector(act::LOOK_LEFT, act::LOOK_RIGHT, act::LOOK_UP, act::LOOK_DOWN);
+    const bool busy = workbench->is_visible();
+    Vector2 input_dir, look;
+    if (!busy) {
+        input_dir = input->get_vector(act::MOVE_LEFT, act::MOVE_RIGHT, act::MOVE_FORWARD, act::MOVE_BACK);
+        look = input->get_vector(act::LOOK_LEFT, act::LOOK_RIGHT, act::LOOK_UP, act::LOOK_DOWN);
+    }
     if (look.length_squared() > 0.0f) {
         rotate_y(-look.x * look_stick_speed * (float)delta);
         camera_rotation_x = CLAMP(camera_rotation_x - look.y * look_stick_speed * (float)delta,
@@ -297,7 +331,7 @@ void VividPlayer::_physics_process(double delta) {
     if (!is_on_floor()) {
         velocity.y -= gravity * (float)delta;
     } else {
-        if (input->is_action_just_pressed(act::JUMP)) {
+        if (!busy && input->is_action_just_pressed(act::JUMP)) {
             velocity.y = jump_velocity;
         } else {
             velocity.y = -0.1f; // Прижим к полу
@@ -333,9 +367,10 @@ void VividPlayer::_physics_process(double delta) {
 
     _update_attack(delta);
     _update_magic(delta);
+    _update_buffer(delta); // after the timers it waits for
 
     // Debug HUD (FPS + world/chunk/biome readout) on the existing FPSLabel/Display.
-    _update_debug_hud();
+    _update_debug_hud(delta);
 
     update_camera(delta);
 }
@@ -412,17 +447,7 @@ void VividPlayer::_debug_deform(bool p_box) {
 }
 
 void VividPlayer::_ensure_terrain_manager() {
-    if (terrain_manager && terrain_manager->is_inside_tree()) return;
-    // Common layout: TerrainManager is a sibling of the "Player" node under the scene root.
-    terrain_manager = Object::cast_to<VividTerrainManager>(get_node_or_null(NodePath("../../VividTerrainManager")));
-    if (terrain_manager) return;
-    // Fallback: search the current scene for the first VividTerrainManager.
-    SceneTree *tree = Object::cast_to<SceneTree>(get_tree());
-    Node *scene = tree ? tree->get_current_scene() : nullptr;
-    if (scene) {
-        TypedArray<Node> found = scene->find_children("*", "VividTerrainManager", true, false);
-        if (found.size() > 0) terrain_manager = Object::cast_to<VividTerrainManager>(found[0]);
-    }
+    terrain_manager = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"));
 }
 
 String VividPlayer::_key_label(const char *p_action) { return vivid_input::key_label(p_action); }
@@ -433,8 +458,12 @@ Ref<VividElementData> VividPlayer::get_element_data(int p_index) const {
     return elements[((p_index % n) + n) % n];
 }
 
-void VividPlayer::_update_debug_hud() {
+void VividPlayer::_update_debug_hud(double delta) {
     if (!fps_label) return;
+    // Building and shaping the text every tick costs more than anyone can read.
+    hud_timer -= (float)delta;
+    if (hud_timer > 0.0f) return;
+    hud_timer = HUD_PERIOD;
 
     int fps = (int)Engine::get_singleton()->get_frames_per_second();
     String text = "FPS: " + String::num_int64(fps);
@@ -466,10 +495,7 @@ void VividPlayer::_update_debug_hud() {
               + (overheat_timer > 0.0f ? "  [OVERHEAT]" : "")
               + "   Element: " + (el.is_valid() ? el->get_element_name() : String("-"))
               + " [" + _key_label(vivid_input::CYCLE_ELEMENT) + "]";
-        if (!filters.is_empty()) {
-            const Ref<VividSpellFilter> f = filters[cast_filter % (int)filters.size()];
-            if (f.is_valid()) text += "   Filter: " + f->get_filter_name() + " [" + _key_label(vivid_input::CYCLE_FILTER) + "]";
-        }
+        text += "   Beam: " + get_scheme()->get_filter_name() + " [" + _key_label(vivid_input::WORKBENCH) + "]";
         text += "\nCarrying: " + String::num_int64(run_loot.size()) + " (run loot)";
         // Key hints follow the current bindings (INPUT-ACTIONS), not literals.
         namespace act = vivid_input;
@@ -574,8 +600,8 @@ float VividPlayer::get_gravity() const { return gravity; }
 void VividPlayer::set_sprint_multiplier(float v) { sprint_multiplier = v < 1.0f ? 1.0f : v; }
 float VividPlayer::get_sprint_multiplier() const { return sprint_multiplier; }
 
-void VividPlayer::start_dash() {
-    if (dash_cd_timer > 0.0f || dash_timer > 0.0f) return; // on cooldown / already dashing
+bool VividPlayer::start_dash() {
+    if (dash_cd_timer > 0.0f || dash_timer > 0.0f) return false; // on cooldown / already dashing
     Input *input = Input::get_singleton();
     Vector2 idir = input->get_vector(vivid_input::MOVE_LEFT, vivid_input::MOVE_RIGHT,
                                      vivid_input::MOVE_FORWARD, vivid_input::MOVE_BACK);
@@ -584,21 +610,48 @@ void VividPlayer::start_dash() {
         d = -get_transform().basis.get_column(2); // no input → dash where we face (forward, -Z)
     }
     d.y = 0.0f;
-    if (d.length() < 0.01f) return;
+    if (d.length() < 0.01f) return false;
     dash_dir = d.normalized();
     dash_timer = dash_time;
     dash_cd_timer = dash_cooldown;
     is_dashing = true;
+    return true;
+}
+
+// ========================================================================
+// INPUT BUFFER
+// ========================================================================
+
+bool VividPlayer::_try_command(int p_command) {
+    switch (p_command) {
+        case CMD_ATTACK: return start_attack();
+        case CMD_CAST: return cast_magic();
+        case CMD_WALL: return cast_wall();
+        case CMD_DASH: return start_dash();
+        default: return true;
+    }
+}
+
+void VividPlayer::_press_command(int p_command) {
+    buffered_command = _try_command(p_command) ? CMD_NONE : p_command;
+    buffer_timer = INPUT_BUFFER_TIME;
+}
+
+void VividPlayer::_update_buffer(double delta) {
+    if (buffered_command == CMD_NONE) return;
+    buffer_timer -= (float)delta;
+    if (_try_command(buffered_command) || buffer_timer <= 0.0f) buffered_command = CMD_NONE;
 }
 
 // ========================================================================
 // COMBAT (primitives): one melee swing with startup → active → recovery windows.
 // ========================================================================
 
-void VividPlayer::start_attack() {
-    if (attack_state != ATK_IDLE) return; // no cancel/queue for now
+bool VividPlayer::start_attack() {
+    if (attack_state != ATK_IDLE) return false; // no cancels for now; the input buffer queues it
     attack_state = ATK_STARTUP;
     attack_timer = attack_startup;
+    return true;
 }
 
 void VividPlayer::_apply_hitbox_damage() {
@@ -652,6 +705,7 @@ void VividPlayer::_die() {
     abort_run();
     hp = max_hp;
     attack_state = ATK_IDLE;
+    buffered_command = CMD_NONE;
     _ensure_terrain_manager();
     Vector3 p = get_global_position();
     if (terrain_manager && terrain_manager->get_biome_data().is_valid()) {
@@ -668,18 +722,38 @@ void VividPlayer::_die() {
 // from the magic_beam signal endpoints).
 // ========================================================================
 
-void VividPlayer::cast_magic() {
-    if (overheat_timer > 0.0f) return;   // overheated → locked out
-    if (cast_cd_timer > 0.0f) return;    // per-cast cadence
-    if (!camera) return;
-    Ref<World3D> world = get_world_3d();
-    if (world.is_null()) return;
-    PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
-    if (!space) return;
+bool VividPlayer::equip_filter(const Ref<VividSpellFilter> &p_filter) {
+    if (p_filter.is_null()) return false;
+    if (equipped_filters.has(p_filter)) return true;
+    if (equipped_filters.size() >= scheme_capacity) return false;
+    equipped_filters.push_back(p_filter);
+    return true;
+}
 
-    Ref<VividSpellFilter> filter;
-    if (!filters.is_empty()) filter = filters[cast_filter % (int)filters.size()];
-    if (filter.is_null()) filter.instantiate(); // defaults = the plain beam
+void VividPlayer::unequip_filter(const Ref<VividSpellFilter> &p_filter) {
+    equipped_filters.erase(p_filter);
+}
+
+void VividPlayer::set_equipped_filters(const TypedArray<VividSpellFilter> &p_filters) {
+    equipped_filters = TypedArray<VividSpellFilter>(); // not clear(): the array may be shared
+    for (int64_t i = 0; i < p_filters.size(); i++) equip_filter(p_filters[i]);
+}
+
+void VividPlayer::set_scheme_capacity(int p_capacity) {
+    scheme_capacity = MAX(p_capacity, 0);
+    if (equipped_filters.size() > scheme_capacity) equipped_filters.resize(scheme_capacity);
+}
+
+bool VividPlayer::cast_magic() {
+    if (overheat_timer > 0.0f) return false;   // overheated → locked out
+    if (cast_cd_timer > 0.0f) return false;    // per-cast cadence
+    if (!camera) return false;
+    Ref<World3D> world = get_world_3d();
+    if (world.is_null()) return false;
+    PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
+    if (!space) return false;
+
+    const Ref<VividSpellFilter> filter = get_scheme();
 
     const Basis view = camera->get_global_transform().basis;
     const Vector3 from = camera->get_global_position();
@@ -709,6 +783,7 @@ void VividPlayer::cast_magic() {
     _add_overload(overload_per_cast * filter->get_overload_scale());
     VIVID_LOG("[MAGIC] ", filter->get_filter_name(), " beam: ", segments, " segment(s), ",
         targets, " hit(s). Overload ", (int)overload, "/", (int)overload_max);
+    return true;
 }
 
 // "Cutting mountains" as a property of the build (SPELLCRAFT §2): the hotter the caster already is,
@@ -741,18 +816,18 @@ void VividPlayer::_update_magic(double delta) {
 
 // Magic form 2: conjure a short-lived wall ahead of the player (space control). Same OVERLOAD
 // resource, higher cost. The wall takes the current element, which decides what it does to beams.
-void VividPlayer::cast_wall() {
-    if (overheat_timer > 0.0f) return;
-    if (cast_cd_timer > 0.0f) return;
-    if (!camera) return;
+bool VividPlayer::cast_wall() {
+    if (overheat_timer > 0.0f) return false;
+    if (cast_cd_timer > 0.0f) return false;
+    if (!camera) return false;
     Ref<World3D> world = get_world_3d();
-    if (world.is_null()) return;
+    if (world.is_null()) return false;
     PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
-    if (!space) return;
+    if (!space) return false;
 
     Vector3 fwd = -camera->get_global_transform().basis.get_column(2);
     fwd.y = 0.0f;
-    if (fwd.length() < 0.01f) return;
+    if (fwd.length() < 0.01f) return false;
     fwd = fwd.normalized();
 
     Vector3 base = get_global_position() + fwd * wall_distance;
@@ -768,7 +843,7 @@ void VividPlayer::cast_wall() {
 
     SceneTree *st = Object::cast_to<SceneTree>(get_tree());
     Node *scene = st ? st->get_current_scene() : nullptr;
-    if (!scene) return;
+    if (!scene) return false;
 
     VividMagicWall *wall = memnew(VividMagicWall);
     wall->set_wall_size(wall_size);
@@ -784,6 +859,7 @@ void VividPlayer::cast_wall() {
 
     _add_overload(wall_overload_cost);
     VIVID_LOG("[MAGIC] Conjured wall. Overload ", (int)overload, "/", (int)overload_max);
+    return true;
 }
 
 // ========================================================================

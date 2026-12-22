@@ -94,6 +94,7 @@ VividTerrainManager::~VividTerrainManager() {
 // ========================================================================
 
 void VividTerrainManager::_ready() {
+    add_to_group("terrain_manager"); // how gameplay nodes find it
     VIVID_LOG("[TERRAIN] _ready() called");
 
     is_editor_mode = Engine::get_singleton()->is_editor_hint();

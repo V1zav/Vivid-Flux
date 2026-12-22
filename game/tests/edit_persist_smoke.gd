@@ -173,7 +173,7 @@ func _process(delta: float) -> bool:
 	elif _mode == "burn":
 		# Burn-through filter: a beam into the ground must carve it (mesh and collider follow).
 		if _frame == WARMUP_FRAMES and _player:
-			_player.set("cast_filter", 3)
+			_player.set("equipped_filters", [load("res://resources/filters/3_burn.tres")])
 			var cam := _player.get_node("PlayerCamera") as Camera3D
 			cam.look_at(cam.global_position + Vector3(0, -1, -1), Vector3.UP)
 			_player.connect("magic_beam", func(_from, to, _e, _s, impact): _probe = to if impact else Vector3.ZERO)

@@ -1,7 +1,7 @@
 extends SceneTree
 ## SPELL-OPTICS end to end, in scenes/levels/spell_lab.tscn: conjure a wall of each element, fire
-## the Light beam into it, check the path (magic_beam segments) and who was hit. Then each filter
-## without a wall.
+## the Light beam into it, check the path (magic_beam segments) and who was hit. Then filter schemes
+## without a wall, the workbench and the input buffer, and an enemy swinging at a wall.
 ##   Godot_console.exe --headless --fixed-fps 60 --path . -s res://tests/spell_lab_smoke.gd
 ##   ... -- shot   (rendered, no --headless) also saves logs/lab_<element>.png
 ## Exit code = number of failed checks.
@@ -42,6 +42,12 @@ func _physics_process(_delta: float) -> bool:
 	if element == NAMES.size():
 		_filters(t % PERIOD)
 		return false
+	if element == NAMES.size() + 1:
+		_workbench_and_buffer(t % PERIOD)
+		return false
+	if element == NAMES.size() + 2:
+		_enemy_and_wall(t % PERIOD)
+		return false
 	if element > NAMES.size():
 		print("SPELL LAB: %d failed" % _failed)
 		quit(_failed)
@@ -65,19 +71,77 @@ func _physics_process(_delta: float) -> bool:
 				root.get_viewport().get_texture().get_image().save_png("res://logs/lab_%s.png" % NAMES[element])
 	return false
 
-# None, Shatter, Focus: one shot each, far enough apart for the overload to vent.
+# Plain, Shatter, Focus, Shatter + Focus: one shot each, far enough apart to stay under the cap.
 func _filters(t: int) -> void:
-	if t % 150 != 0 or t / 150 >= 3:
+	if t % 110 != 0 or t / 110 >= 4:
 		return
-	var i := t / 150
+	var i := t / 110
+	var shatter: Resource = _player.get("filters")[0]
+	var focus: Resource = _player.get("filters")[1]
+	var burn: Resource = _player.get("filters")[2]
 	_segments.clear()
 	for d in _lab.find_children("Dummy*", "VividEnemy", false):
 		_hp[d.name] = d.get_hp()
-	_player.set("cast_filter", i)
+	_player.set("equipped_filters", [[], [shatter], [focus], [shatter, focus]][i])
 	(_player.get_node("PlayerCamera") as Camera3D).look_at(Vector3(0.0, 0.9, -12.0), Vector3.UP)
 	_player.call("cast_magic")
-	_check(_segments.size() == [1, 3, 1][i] and is_equal_approx(_lost("DummyCentre"), [18.0, 9.0, 32.4][i]),
-		"filter %s (segments %d, lost %.1f)" % [_player.get("filters")[i].filter_name, _segments.size(), _lost("DummyCentre")])
+	_check(_segments.size() == [1, 3, 1, 3][i] and is_equal_approx(_lost("DummyCentre"), [18.0, 9.0, 32.4, 16.2][i]),
+		"scheme %s (segments %d, lost %.1f)" % [_player.call("get_scheme").filter_name, _segments.size(), _lost("DummyCentre")])
+	if i == 3:
+		_check(not _player.call("equip_filter", burn) and _player.get("equipped_filters").size() == 2, "a full scheme refuses a third part")
+
+func _press(action: String) -> void:
+	for down in [true, false]:
+		var e := InputEventAction.new()
+		e.action = action
+		e.pressed = down
+		Input.parse_input_event(e)
+
+func _workbench_and_buffer(t: int) -> void:
+	var bench := _player.get_node("Workbench") as CanvasLayer
+	match t:
+		0:
+			_player.set("equipped_filters", [])
+			_segments.clear()
+			_press("workbench")
+		5:
+			_check(bench.visible, "workbench opens")
+			var button: Button = bench.find_children("*", "Button", true, false).filter(func(b): return b.text.begins_with("Shatter"))[0]
+			button.button_pressed = true
+			_press("cast")
+		8:
+			if _shot:
+				root.get_viewport().get_texture().get_image().save_png("res://logs/lab_workbench.png")
+		10:
+			_check(_player.call("get_scheme").filter_name == "Shatter" and _segments.is_empty(), "a part goes in, the click is not a cast")
+			_press("toggle_mouse")
+		15:
+			_check(not bench.visible, "workbench closes")
+			_player.set("equipped_filters", [])
+			_press("cast")
+		21: # 0.1 s after the first beam, the cadence is 0.25 s
+			_press("cast")
+		24:
+			_check(_segments.size() == 1, "second cast waits for the cadence (%d)" % _segments.size())
+		40:
+			_check(_segments.size() == 2, "input buffer fires it once (%d)" % _segments.size())
+
+func _enemy_and_wall(t: int) -> void:
+	match t:
+		0:
+			_hp.player = _player.call("get_hp")
+			var wall := ClassDB.instantiate("VividMagicWall") as Node3D
+			wall.set("lifetime", 1.5)
+			wall.position = Vector3(0, 1.5, -1.2)
+			_lab.add_child(wall)
+			var enemy := ClassDB.instantiate("VividEnemy") as Node3D
+			enemy.set("move_speed", 0.0)
+			enemy.position = Vector3(0, 0.05, -2.3)
+			_lab.add_child(enemy)
+		88:
+			_check(_player.call("get_hp") == _hp.player, "enemy cannot hit through a wall")
+		160:
+			_check(_player.call("get_hp") < _hp.player, "enemy hits once the wall is gone")
 
 func _lost(dummy: String) -> float:
 	return _hp[dummy] - _lab.get_node(dummy).get_hp()

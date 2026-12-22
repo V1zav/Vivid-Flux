@@ -7,7 +7,7 @@ extends Node3D
 ## it hits (magic_beam.gdshader, BEAM-RIBBON). Colour and the drift of the fading light come from the
 ## element's data. Nodes and materials are created once: no instancing in combat (VISION §3.6).
 
-@export var player_path: NodePath          # optional; empty → auto-find first VividPlayer
+@export var player_path: NodePath          # optional; empty → the "player" group
 @export var flash_time: float = 0.35        # the beam's visible duration, seconds
 @export var beam_radius: float = 0.16       # half-width of the glow; the white core is ~1/8 of it
 @export var muzzle_offset := Vector3(0.35, -0.35, 0.9) # right, up, forward from the eye (a hand cast)
@@ -87,11 +87,7 @@ func _resolve_player() -> void:
 	if player_path != NodePath(""):
 		_player = get_node_or_null(player_path)
 	if _player == null:
-		var scene := get_tree().current_scene
-		if scene:
-			var found := scene.find_children("*", "VividPlayer", true, false)
-			if found.size() > 0:
-				_player = found[0]
+		_player = get_tree().get_first_node_in_group("player")
 	if _player and not _player.is_connected("magic_beam", _on_magic_beam):
 		_player.connect("magic_beam", _on_magic_beam)
 		if debug_log:

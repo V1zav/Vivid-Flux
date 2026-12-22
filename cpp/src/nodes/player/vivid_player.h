@@ -21,6 +21,7 @@ class VividBiomeData;
 class VividWorldSaveSystem;
 class VividTerrainManager;
 class Area3D;
+class VividWorkbench;
 
 class VividPlayer : public CharacterBody3D {
     GDCLASS(VividPlayer, CharacterBody3D)
@@ -84,9 +85,11 @@ private:
     // / attunement can set it later. 0=Light 1=Inferno(fire) 2=Tide(ice) 3=Squall(storm) 4=Monolith(earth).
     int cast_element = 0;                       // index into `elements`
     TypedArray<VividElementData> elements;      // ELEMENT-DATA; empty → DEFAULT_ELEMENTS loaded in _ready
-    // Filter part of the beam spell (SPELLCRAFT §2). One slot, cycled by a key until the workbench.
-    int cast_filter = 0;                        // index into `filters`
-    TypedArray<VividSpellFilter> filters;       // empty → DEFAULT_FILTERS loaded in _ready
+    // Filter parts of the beam spell (SPELLCRAFT §2), put together in the workbench.
+    TypedArray<VividSpellFilter> filters;          // parts the player has; empty → DEFAULT_FILTERS in _ready
+    TypedArray<VividSpellFilter> equipped_filters; // parts in the scheme: distinct, at most scheme_capacity
+    int scheme_capacity = 2;                       // later: from the Prism's purity (SPELLCRAFT §5)
+    VividWorkbench *workbench = nullptr;           // child UI, created in _ready
     void _update_magic(double delta);
     void _add_overload(float p_cost);
     void _burn_terrain(const Vector3 &p_at, float p_radius);
@@ -97,13 +100,16 @@ private:
     Vector3 wall_size = Vector3(4.0f, 3.0f, 0.5f);
     float wall_lifetime = 6.0f;
 
-    // Input state
-    Vector2 input_move;
-    Vector2 input_look;
-    bool is_jumping = false;
+    // INPUT-BUFFER (VISION §3.6): a command pressed a moment too early (recovery, cooldown) fires on
+    // the first tick it can. One slot: the newest press wins.
+    enum Command { CMD_NONE, CMD_ATTACK, CMD_CAST, CMD_WALL, CMD_DASH };
+    int buffered_command = CMD_NONE;
+    float buffer_timer = 0.0f;
+    bool _try_command(int p_command);    // true = it happened
+    void _press_command(int p_command);  // do it now or remember it
+    void _update_buffer(double delta);
 
     // Internal state
-    Vector3 camera_offset;
     float camera_rotation_x = 0.0f;
     Label* fps_label = nullptr;
 
@@ -135,29 +141,39 @@ public:
     float get_sprint_multiplier() const;
 
     // Dash / dodge. is_invulnerable() is the i-frame window combat will read.
-    void start_dash();
+    // Actions return false when they cannot happen right now (cooldown, recovery, overheat).
+    bool start_dash();
     bool get_is_dashing() const { return is_dashing; }
     bool is_invulnerable() const { return is_dashing; }
 
     // Combat
-    void start_attack();
+    bool start_attack();
     void take_damage(float amount, Object *source);
     float get_hp() const { return hp; }
     float get_max_hp() const { return max_hp; }
 
     // Magic (refraction beam + wall)
-    void cast_magic();
-    void cast_wall();
+    bool cast_magic();
+    bool cast_wall();
     void set_cast_element(int e) { cast_element = e < 0 ? 0 : e; }
     void set_elements(const TypedArray<VividElementData> &p_elements) { elements = p_elements; }
     TypedArray<VividElementData> get_elements() const { return elements; }
     // Element at index (wraps); null if the list is empty. The VFX reads colour/form from it.
     Ref<VividElementData> get_element_data(int p_index) const;
     int get_cast_element() const { return cast_element; }
-    void set_cast_filter(int p_index) { cast_filter = p_index < 0 ? 0 : p_index; }
-    int get_cast_filter() const { return cast_filter; }
     void set_filters(const TypedArray<VividSpellFilter> &p_filters) { filters = p_filters; }
     TypedArray<VividSpellFilter> get_filters() const { return filters; }
+    // False if the scheme is full (or the part is null); equipping twice is a no-op.
+    bool equip_filter(const Ref<VividSpellFilter> &p_filter);
+    void unequip_filter(const Ref<VividSpellFilter> &p_filter);
+    void set_equipped_filters(const TypedArray<VividSpellFilter> &p_filters);
+    TypedArray<VividSpellFilter> get_equipped_filters() const { return equipped_filters; }
+    void set_scheme_capacity(int p_capacity);
+    int get_scheme_capacity() const { return scheme_capacity; }
+    Ref<VividSpellFilter> get_scheme() const { return VividSpellFilter::combine(equipped_filters); }
+    float get_beam_damage() const { return magic_damage; }
+    float get_beam_range() const { return magic_range; }
+    float get_beam_overload() const { return overload_per_cast; }
     float get_overload() const { return overload; }
     float get_overload_max() const { return overload_max; }
     bool is_overheated() const { return overheat_timer > 0.0f; }
@@ -196,7 +212,7 @@ private:
     VividWorldSaveSystem *save_system = nullptr;
 
     // ===== DEBUG HUD + TELEPORT (extends the existing FPSLabel/Display) =====
-    VividTerrainManager *terrain_manager = nullptr; // cached, resolved lazily
+    VividTerrainManager *terrain_manager = nullptr; // valid only right after _ensure_terrain_manager()
     bool show_debug_hud = true;
     void _ensure_terrain_manager();
 
@@ -209,7 +225,8 @@ private:
     // Camera ray against terrain collision; falls back to the analytic surface under the feet
     // when the ray misses (terrain far from the player carries no collider at all).
     bool _aim_terrain_point(Vector3 &r_point) const;
-    void _update_debug_hud();
+    float hud_timer = 0.0f;
+    void _update_debug_hud(double delta);
     static String _key_label(const char *p_action);
     void _teleport_to_nearest_biome(int target_biome); // 0=Plains 1=Hills 2=Mountains
 
