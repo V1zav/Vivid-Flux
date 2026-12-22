@@ -206,7 +206,7 @@ public:
 
     // Takes broken-off samples out of every chunk that samples them, and remeshes those chunks.
     void remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
-    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_CONE = 2, BRUSH_BLADE = 3 };
+    enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_BLADE = 2 };
     // Ground put down or pressed in by a piece that landed (EDIT-LAYER).
     void add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers);
     // Top of the ground with the player's edits, as a height field (no tunnels). Main thread.

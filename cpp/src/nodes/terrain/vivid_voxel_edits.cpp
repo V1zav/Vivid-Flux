@@ -904,6 +904,15 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
     return cut < 1e8f ? (top == natural ? std::min(h, cut) : cut) : h;
 }
 
+float VividVoxelEdits::heap_base(int p_x, int p_z, float p_top) const {
+    const auto put_down = layers_->find(column_key(p_x, p_z));
+    if (put_down == layers_->end()) return p_top;
+    float base = p_top; // layers begin a metre inside what they lie on
+    for (auto s = put_down->second.rbegin(); s != put_down->second.rend(); ++s)
+        if (s->solid && s->y1 > base - 0.6f && s->y0 + 1.0f < base) base = s->y0 + 1.0f;
+    return base;
+}
+
 void VividVoxelEdits::cut_column(int p_x, int p_z, std::vector<std::pair<int, int>> &r_runs) const {
     auto take = [&](int a, int b) { // air in [a, b]
         for (size_t i = 0; i < r_runs.size() && a <= b;) {

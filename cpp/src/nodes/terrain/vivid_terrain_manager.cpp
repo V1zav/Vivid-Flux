@@ -1055,8 +1055,7 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
     // that reach is not something you can read off the half-extents.
     const VividEditBounds brush = p_shape == BRUSH_BLADE ? VividVoxelEdits::blade_bounds(p_center, Vector2(p_extents.x, p_extents.z), p_basis) : (p_shape == BRUSH_BOX)
         ? VividVoxelEdits::box_bounds(p_center, p_extents, p_basis)
-        : (p_shape == BRUSH_CONE ? VividVoxelEdits::cone_bounds(p_center, p_extents.x, p_extents.y)
-                                 : VividVoxelEdits::sphere_bounds(p_center, p_extents.x));
+        : VividVoxelEdits::sphere_bounds(p_center, p_extents.x);
     if (!brush.valid) return;
 
     // ===== CROSS-CHUNK FLOOR =====
@@ -1071,7 +1070,6 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
     const int touched = _edit_chunks(Vector2i(brush.min_voxel.x, brush.min_voxel.z), Vector2i(brush.max_voxel.x, brush.max_voxel.z), required_floor,
         [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) {
             if (p_shape == BRUSH_BOX) return r_edits.carve_box(p_center, p_extents, p_basis, p_region, world_time);
-            if (p_shape == BRUSH_CONE) return r_edits.carve_cone(p_center, p_extents.x, p_extents.y, p_region, world_time);
             if (p_shape == BRUSH_BLADE) return r_edits.part(p_center, Vector2(p_extents.x, p_extents.z), p_basis, p_region, world_time);
             return r_edits.carve_sphere(p_center, p_extents.x, p_region, world_time);
         }, p_shape != BRUSH_BLADE);
@@ -1085,24 +1083,11 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
 
 void VividTerrainManager::deform_sphere(const Vector3 &p_world_center, float p_radius) {
     if (p_radius <= 0.0f) return;
-    // Loose ground cannot hold a pit steeper than its angle of repose: the walls come down to a
-    // cone. Measured before the cut, applied after it.
-    float slope = 0.0f, height = 0.0f;
-    const Vector3 apex = p_world_center - Vector3(0.0f, p_radius, 0.0f);
-    if (biome_data.is_valid()) {
-        const float top = ground_height(p_world_center.x, p_world_center.z);
-        const VividGroundSpec spec = ground_spec(biome_data->ground_kind_at(p_world_center.x, p_world_center.z, top - p_world_center.y));
-        if (spec.loose() && top > apex.y + 0.5f) {
-            slope = std::tan(Math::deg_to_rad(spec.repose));
-            height = MIN(top - apex.y + 2.0f, 3.0f * p_radius);
-        }
-    }
     VividBlow blow;
     blow.at = p_world_center;
     blow.burst = 9000.0f * p_radius * p_radius * p_radius; // 3 m/s to ten tonnes at r = 1.5
     blow.reach = 1.2f * p_radius;
     _apply_brush(BRUSH_SPHERE, p_world_center, Vector3(p_radius, p_radius, p_radius), Basis(), blow);
-    if (height > 0.0f) _apply_brush(BRUSH_CONE, apex, Vector3(slope, height, 0.0f), Basis());
 }
 
 void VividTerrainManager::remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs) {
@@ -1209,7 +1194,7 @@ VividGroundSpec VividTerrainManager::ground_spec(int p_kind) const {
     s.softness = m->get_softness();
     s.merges = m->get_merges();
     s.shard_size = m->get_shard_size();
-    s.span = m->get_span();
+    s.strength = m->get_strength();
     return s;
 }
 

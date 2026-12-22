@@ -167,6 +167,8 @@ public:
     };
     VividEditBounds add_layers(const std::vector<Layer> &p_layers, double p_time,
                                const VividEditBounds &p_clip = VividEditBounds());
+    // Where the ground put down on column (x, z) begins, if what lies at p_top is such; else p_top.
+    float heap_base(int p_x, int p_z, float p_top) const;
     // The highest world Y the density grid must reach because of added ground, or -FLT_MAX.
     float required_ceiling_y() const;
 
@@ -345,7 +347,7 @@ private:
     std::shared_ptr<Layers> layers_ = std::make_shared<Layers>();
     size_t layer_count = 0;
     float ceiling_y = -3.4028235e38f;
-    static constexpr size_t MAX_SPANS = 24; // per column; past it the oldest go
+    static constexpr size_t MAX_SPANS = 64; // per column; past it the oldest go
     std::vector<Span> &spans_for_write(int64_t p_key); // caller holds the lock
     void push_span(int64_t p_key, const Span &p_span); // keeps the order of time
     // Density at a point where everything but the layers left p_base.

@@ -32,7 +32,7 @@ void VividGroundMaterial::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_shard_size", "p_v"), &VividGroundMaterial::set_shard_size);
     ClassDB::bind_method(D_METHOD("get_shard_size"), &VividGroundMaterial::get_shard_size);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "shard_size", PROPERTY_HINT_RANGE, "0,20,0.5,suffix:m"), "set_shard_size", "get_shard_size");
-    ClassDB::bind_method(D_METHOD("set_span", "p_v"), &VividGroundMaterial::set_span);
-    ClassDB::bind_method(D_METHOD("get_span"), &VividGroundMaterial::get_span);
-    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "span", PROPERTY_HINT_RANGE, "0,60,0.5,suffix:m"), "set_span", "get_span");
+    ClassDB::bind_method(D_METHOD("set_strength", "p_v"), &VividGroundMaterial::set_strength);
+    ClassDB::bind_method(D_METHOD("get_strength"), &VividGroundMaterial::get_strength);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "strength", PROPERTY_HINT_RANGE, "0,20,0.01,or_greater,suffix:MPa"), "set_strength", "get_strength");
 }

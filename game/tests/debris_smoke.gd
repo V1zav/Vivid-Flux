@@ -98,6 +98,9 @@ func _physics_process(_delta: float) -> bool:
 	match _t:
 		200:
 			_p.call("set_observer", true) # the ground may go from under the player
+			for m in _m.get("ground_materials"):
+				m.repose_angle = 90.0 # one block, not a heap of soil
+				m.merges = false
 			_at = _p.global_position + Vector3(0, 0, -14)
 			_cut_block(_at, 3.0, 5.0)
 		300:

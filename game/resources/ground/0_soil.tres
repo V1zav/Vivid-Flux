@@ -3,9 +3,9 @@
 [resource]
 material_name = "Soil"
 density = 1600.0
-repose_angle = 90.0
+repose_angle = 42.0
 friction = 0.8
 bounce = 0.0
 softness = 0.5
 merges = true
-span = 3.0
+strength = 0.03

@@ -85,6 +85,8 @@ public:
     // VividGroundMaterial::Kind at a point p_depth metres below the ground surface. The same
     // cover weights colour the terrain, so what looks like dust is dust.
     int ground_kind_at(float p_x, float p_z, float p_depth) const;
+    // Metres of soil over the rock: deep in the flat, next to nothing on a cliff.
+    float soil_depth_at(float p_x, float p_z) const;
     PackedColorArray cover_colors(const PackedVector3Array &p_local, float p_origin_x, float p_origin_z) const;
 
     void set_base_noise(const Ref<FastNoiseLite> p_noise) { base_noise = p_noise; }

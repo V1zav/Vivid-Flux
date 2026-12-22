@@ -46,7 +46,7 @@ func _new() -> Array:
 func _next(offset: Vector3, values: Dictionary) -> void:
 	_seen = _m.get_children().filter(func(n): return n is RigidBody3D).map(func(n): return n.get_instance_id())
 	_at = _home + offset
-	var all := {"merges": false, "softness": 0.0, "shard_size": 0.0, "friction": 0.65, "span": 14.0}
+	var all := {"merges": false, "softness": 0.0, "shard_size": 0.0, "friction": 0.65, "strength": 4.0, "repose_angle": 90.0}
 	all.merge(values, true)
 	for m in _m.get("ground_materials"):
 		for k in all: m.set(k, all[k])
@@ -140,11 +140,11 @@ func _physics_process(_delta: float) -> bool:
 			var off: Vector3 = _new()[0].global_position - _at
 			_check(Vector2(off.x, off.z).length() > 1.6, "it slides off: %.2f" % Vector2(off.x, off.z).length())
 			_shot("slid")
-			_next(Vector3(0, 0, 30), {"span": 30.0})
+			_next(Vector3(0, 0, 30), {"strength": 20.0})
 			_undercut(_at)
 		1360:
 			_check(_new().is_empty(), "strong ground hangs out 12 m: %d" % _new().size())
-			for m in _m.get("ground_materials"): m.span = 4.0
+			for m in _m.get("ground_materials"): m.strength = 0.3
 			_m.call("deform_box", Vector3(_at.x + 11, _ground(_at.x, _at.z), _at.z), Vector3(0.6, 0.6, 0.6))
 		1480:
 			_check(_new().size() >= 1 and _new()[0].mass > 100000.0, "weak ground breaks off: %d" % _new().size())

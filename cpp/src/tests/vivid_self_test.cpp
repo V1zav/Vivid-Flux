@@ -1,3 +1,4 @@
+#include "../nodes/terrain/vivid_ground_statics.h"
 #include "vivid_self_test.h"
 #include "../core/vivid_input.h"
 #include "../core/vivid_settings.h"
@@ -327,6 +328,47 @@ void test_edits_primitives() {
               !back.blades()[0].parts(Vector3(8, 6, 8), Vector3(8, 7, 8)), "edits.blade_roundtrip");
         back.bake_primitives();
         check(back.blades().size() == 1, "edits.blade_survives_bake");
+    }
+    // STATICS: a shelf `length` m out of a wall, `thick` m thick; a bridge is held at both ends.
+    {
+        using namespace vivid_statics;
+        const auto falls = [](int length, int wide, float thick, float mpa, bool bridge, float block = 0.0f) {
+            std::vector<Slab> s;
+            std::vector<Joint> j;
+            for (int x = 0; x < length; x++)
+                for (int z = 0; z < wide; z++) {
+                    const int i = (int)s.size();
+                    s.push_back({ x, z, 0, (int)thick - 1, thick * 2600.0f * 9.8f + (x == length - 1 ? block : 0.0f), false });
+                    if (x == 0 || (bridge && x == length - 1)) j.push_back({ i, -1, thick, mpa * 1e6f });
+                    if (x > 0) j.push_back({ i, i - wide, thick, mpa * 1e6f });
+                    if (z > 0) j.push_back({ i, i - 1, thick, mpa * 1e6f });
+                }
+            int n = 0;
+            for (const int p : broken_parts(s, j, [] { return false; })) n += p >= 0;
+            return n;
+        };
+        check(falls(8, 5, 2.0f, 1.0f, false) > 30 && falls(8, 5, 8.0f, 1.0f, false) == 0, "statics.thin_shelf_breaks_thick_holds");
+        check(falls(3, 5, 2.0f, 0.03f, false) > 0 && falls(3, 5, 2.0f, 1.0f, false) == 0, "statics.soil_is_weaker");
+        check(falls(9, 5, 3.0f, 1.0f, false) > 0 && falls(9, 5, 3.0f, 1.0f, true) == 0, "statics.bridge_outlasts_shelf");
+        check(falls(4, 1, 3.0f, 1.0f, false) == 0 && falls(4, 1, 3.0f, 1.0f, false, 2.0e6f) > 0, "statics.weight_on_a_neck");
+
+        // SLUMP: a wall of soil 6 m high runs down to its slope; rock under it stays, nothing is lost.
+        const auto column = [](int x, int z) { Soil c; if (z < 0 || z > 23) { c.natural = c.top = c.hard = 9.0f; return c; } c.natural = 6.0f; c.top = x < 0 ? 6.0f : 0.0f; c.hard = x < 0 ? 2.0f : 0.0f; c.slope = 0.9f; return c; };
+        SoilMap soil;
+        std::vector<int64_t> open;
+        for (int z = 0; z < 24; z++) open.push_back(soil_key(-1, z));
+        const bool moving = slump(soil, open, 400, column);
+        double sum = 0.0;
+        float steep = 0.0f, low = 1e9f;
+        for (const auto &c : soil) {
+            sum += (double)c.second.top - c.second.was;
+            const int x = (int)(c.first >> 32), z = (int)(int32_t)(uint32_t)c.first;
+            if (x < 0) low = std::min(low, c.second.top);
+            const auto next = soil.find(soil_key(x + 1, z));
+            if (next != soil.end() && c.second.top > c.second.hard + 0.05f) steep = std::max(steep, c.second.top - next->second.top);
+        }
+        std::snprintf(buf, sizeof(buf), "lost %.3f, steepest %.2f, lowest %.2f", sum, steep, low);
+        check(!moving && std::abs(sum) < 0.01 && steep < 1.1f && low >= 1.99f && low < 5.0f, "statics.slump", buf);
     }
     // SEAM-HEAL: a brush that only the neighbour has recorded.
     VividEditBounds left, right, left_own;

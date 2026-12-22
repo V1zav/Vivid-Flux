@@ -16,6 +16,7 @@ static constexpr float CAVE_SURFACE_FADE = 3.0f;
 // adjacent surface-height delta — PLUS the reach of the Surface Nets gradient window (1 more
 // sample). 6 covers a 5:1 slope between adjacent samples. Deliberately a constant: making it
 // terrain-dependent is what made neighbouring chunks disagree.
+static constexpr float SOIL_DEEP = 4.0f, SOIL_THIN = 0.6f; // metres of soil: flat ground, a cliff
 static constexpr float CARVE_SKIP_SLACK = 6.0f;
 
 using namespace godot;
@@ -54,13 +55,21 @@ float VividBiomeData::calculate_height(float x, float z) const {
 }
 
 int VividBiomeData::ground_kind_at(float p_x, float p_z, float p_depth) const {
-    constexpr float SOIL_DEPTH = 1.5f, DUST_DEPTH = 8.0f;
+    constexpr float DUST_DEPTH = 8.0f;
     const vivid_landform::Cover k = vivid_landform::cover_at(landform, p_x, p_z);
     if (k.basalt > 0.5f) return VividGroundMaterial::BASALT;
     if (k.ice > 0.5f) return VividGroundMaterial::ICE;
     if (k.crystal > 0.5f) return VividGroundMaterial::CRYSTAL;
     if (k.dust > 0.5f && p_depth < DUST_DEPTH) return VividGroundMaterial::DUST;
-    return p_depth < SOIL_DEPTH ? VividGroundMaterial::SOIL : VividGroundMaterial::ROCK;
+    if (p_depth >= SOIL_DEEP) return VividGroundMaterial::ROCK;
+    return p_depth < SOIL_THIN || p_depth < soil_depth_at(p_x, p_z) ? VividGroundMaterial::SOIL : VividGroundMaterial::ROCK;
+}
+
+float VividBiomeData::soil_depth_at(float p_x, float p_z) const {
+    const float dx = calculate_height(p_x + 2.0f, p_z) - calculate_height(p_x - 2.0f, p_z);
+    const float dz = calculate_height(p_x, p_z + 2.0f) - calculate_height(p_x, p_z - 2.0f);
+    const float steep = std::sqrt(dx * dx + dz * dz) * 0.25f;
+    return SOIL_DEEP + (SOIL_THIN - SOIL_DEEP) * std::clamp((steep - 0.3f) / 0.5f, 0.0f, 1.0f);
 }
 
 PackedColorArray VividBiomeData::cover_colors(const PackedVector3Array &p_local, float p_origin_x, float p_origin_z) const {

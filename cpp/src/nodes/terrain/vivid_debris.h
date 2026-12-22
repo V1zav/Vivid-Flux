@@ -28,7 +28,7 @@ class VividBiomeData;
 
 // Physical numbers of one ground kind, copied out of the resources for a worker.
 struct VividGroundSpec {
-    float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.5f, softness = 0.0f, shard_size = 0.0f, span = 14.0f;
+    float density = 2600.0f, repose = 90.0f, friction = 0.7f, bounce = 0.05f, gravity_scale = 1.5f, softness = 0.0f, shard_size = 0.0f, strength = 1.0f;
     bool merges = false;
     bool loose() const { return repose < VividGroundMaterial::LOOSE_BELOW; }
 };
@@ -50,8 +50,9 @@ struct VividBlow {
 // same mesh, a convex hull per part and the mass of what it is made of. Loose ground comes down
 // in clumps.
 //
-// Ground that still holds on by one side falls too when it reaches out further than its material
-// can carry (SUPPORT, VividGroundMaterial::span); so does a pillar too thin for its height.
+// Ground that still holds on by a side breaks off when it is too heavy for the joint it hangs on
+// (STATICS, vivid_ground_statics.h); so does a pillar too thin for its height. Soil that has been dug
+// steeper than it can stand runs down in a few visible steps (SLUMP).
 //
 // Order matters: the body is shown frozen where the piece was and let go only when every chunk
 // it was cut from has its new mesh and collider, or it would be born inside the old one.
@@ -97,7 +98,8 @@ private:
     // any body in it twitches: 48 stacked pieces cost 5-20 ms per physics step, for good.
     static constexpr float SETTLE_SPEED = 0.25f, SETTLE_SPIN = 0.1f, SETTLE_SECONDS = 0.6f;
     static constexpr double RELEASE_TIMEOUT = 4.0;
-    static constexpr float STIR_SECONDS = 3.0f; // longer than an edit takes to reach the collider
+    static constexpr float STIR_SECONDS = 3.0f; // at most, if the edit does not reach the collider
+    static constexpr float STIR_NOTICE = 0.25f;
 
     static constexpr float BIG_RADIUS = 8.0f;    // m; from here on a piece uses the coarse ground
     static constexpr int COARSE_CELLS = 8;       // per chunk side
@@ -176,7 +178,9 @@ private:
         bool striking = false; // a worker is cutting it
         bool stamping = false; // a worker is working out its heap or its print
         bool merging = false;  // the land has it; the body goes once the land shows it
-        bool no_merge = false;
+        bool no_merge = false, fell = false; // fell: it has hit something hard
+        float merge_wait = 0.0f;
+        int merge_tries = 0;
         Vector3 spin;
         std::vector<VividBlow> blows; // to be felt when it is let go
         Ref<PhysicsMaterial> surface;
@@ -215,7 +219,7 @@ private:
     void _apply_stamped();
     void _settle(Piece &p_piece, RigidBody3D *p_body, bool p_on);
     // What the blows do to a body here: velocity and spin. False if it is not worth waking it.
-    static bool _thrown(const std::vector<VividBlow> &p_blows, const Vector3 &p_at, float p_mass, float p_radius, Vector3 &r_velocity, Vector3 &r_spin);
+    static bool _thrown(const std::vector<VividBlow> &p_blows, const Vector3 &p_at, float p_mass, float p_radius, float p_softness, Vector3 &r_velocity, Vector3 &r_spin);
     bool _seen(const Piece &p_piece) const; // could the player see it go?
     bool _in_ground(const RigidBody3D *p_body) const;
     void _let_go(Piece &p_piece, RigidBody3D *p_body);
@@ -230,6 +234,9 @@ private:
     VividTerrainManager *manager = nullptr;
     Ref<ShaderMaterial> material;
     std::vector<Region> pending;
+    std::vector<std::vector<VividVoxelEdits::Layer>> slides; // steps of a slump still to be shown
+    float slide_wait = 0.0f;
+    static constexpr float SLIDE_STEP = 0.12f; // seconds
     std::vector<Piece> pieces;
     std::vector<Built> spawning; // found, not all in the world yet; the ground keeps them till then
     size_t spawn_next = 0;
@@ -243,6 +250,7 @@ private:
 
     std::mutex result_mutex;
     std::vector<Built> result;
+    std::vector<std::vector<VividVoxelEdits::Layer>> result_slides;
     bool result_ready = false;
     std::vector<Struck> struck;
     std::vector<Stamped> stamped;

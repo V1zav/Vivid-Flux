@@ -29,8 +29,8 @@ private:
     bool merges = false;           // a piece that came to rest becomes part of the land again
     float shard_size = 0.0f;       // metres; a blow breaks a piece into shards this big. 0 = it does
                                    // not break, only loses what the blow took. Blades never shatter.
-    float span = 14.0f;            // metres it can hang out from its support, a quarter of that thick.
-                                   // Thinner holds less, thicker more. 0 = any length.
+    float strength = 1.0f;         // MPa it bears in bending (vivid_statics). Rock with its cracks: about 1,
+                                   // a plate 3 m thick then hangs out 6 m. Moist soil: 0.03. 0 = any load.
 
 protected:
     static void _bind_methods();
@@ -56,8 +56,8 @@ public:
     bool get_merges() const { return merges; }
     void set_shard_size(float p_v) { shard_size = p_v < 0.0f ? 0.0f : p_v; }
     float get_shard_size() const { return shard_size; }
-    void set_span(float p_v) { span = p_v < 0.0f ? 0.0f : p_v; }
-    float get_span() const { return span; }
+    void set_strength(float p_v) { strength = p_v < 0.0f ? 0.0f : p_v; }
+    float get_strength() const { return strength; }
 };
 
 } // namespace godot
