@@ -23,12 +23,15 @@
 #include <godot_cpp/classes/world3d.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <functional>
 #include <memory>
 #include <queue>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 
@@ -37,10 +40,23 @@ using namespace godot;
 namespace {
 
 constexpr int64_t MAX_GRID = 24000000;  // samples of one piece's mesh grid (~100 MB)
-constexpr size_t MAX_COLUMNS = 40000;   // a "piece" wider than this is the world itself
+constexpr size_t MAX_COLUMNS = 600000;  // a "piece" wider than this is the world itself
 constexpr int MAX_SNAPSHOT_CHUNKS = 2048;
 
 int64_t key_of(int x, int z) { return ((int64_t)x << 32) | (uint32_t)z; }
+// A search that waits for tasks of its own pool can take the last worker from itself: these are
+// threads of its own, for the second or less that a blow through a mountain takes.
+void in_parallel(int p_count, const std::function<void(int)> &p_do) {
+    const int threads = std::min(p_count, std::clamp((int)std::thread::hardware_concurrency() / 2 - 1, 1, 7));
+    if (threads < 2) { for (int i = 0; i < p_count; i++) p_do(i); return; }
+    std::atomic<int> next{ 0 };
+    const auto work = [&] { for (int i = next++; i < p_count; i = next++) p_do(i); };
+    std::vector<std::thread> crew;
+    for (int i = 1; i < threads; i++) crew.emplace_back(work);
+    work();
+    for (std::thread &t : crew) t.join();
+}
+
 constexpr int CLEAR = 3; // samples of air kept around a piece in its grid
 
 int floor_div(int a, int b) { return (int)std::floor((double)a / (double)b); }
@@ -141,6 +157,7 @@ struct VividDebris::Task {
             const auto upper = [&](int y) { return (b.side(Vector3((float)x, (float)y, (float)z)) >= 0.0f) == (b.normal.y > 0.0f); };
             if (upper(under)) under--; // the sample in the plane itself belongs to one side only
             else if (!upper(under + 1)) under++;
+            if (std::max(c->edits.laid_at(x, under, z), c->edits.laid_at(x, under + 1, z)) > (float)b.time) continue; // ground heaped over the slit is whole
             for (size_t k = 0; k < r_out.size(); k++) {
                 const std::pair<int, int> r = r_out[k];
                 if (r.first > under || r.second <= under) continue;
@@ -156,7 +173,7 @@ struct VividDebris::Task {
         if (!c || c->blades.empty()) return true;
         for (int y = y0; y <= y1; y++) {
             const Vector3 a((float)ax, (float)y, (float)az), b((float)bx, (float)y, (float)bz);
-            if (std::none_of(c->blades.begin(), c->blades.end(), [&](const VividVoxelEdits::Blade &q) { return q.parts(a, b); })) return true;
+            if (std::none_of(c->blades.begin(), c->blades.end(), [&](const VividVoxelEdits::Blade &q) { return q.parts(a, b) && std::max(c->edits.laid_at(ax, y, az), c->edits.laid_at(bx, y, bz)) <= (float)q.time; })) return true;
         }
         return false;
     }
@@ -235,9 +252,28 @@ void VividDebris::_build_piece(const Task &p_task, Built &r_piece) {
     }
     marks->keep_newest(MAX_MARKS);
     std::vector<uint8_t> mine(d.size(), 0);
-    for (const VividVoxelEdits::Run &r : r_piece.runs)
-        for (int y = r.y0; y <= r.y1; y++) mine[solid->at(r.x - ox, y - oy, r.z - oz)] = 1;
+    for (const VividVoxelEdits::Run &r : r_piece.whole ? *r_piece.whole : r_piece.runs) {
+        if (r.x < ox || r.x >= ox + sx || r.z < oz || r.z >= oz + sx) continue;
+        for (int y = std::max(r.y0, oy); y <= std::min(r.y1, oy + sy - 1); y++) mine[solid->at(r.x - ox, y - oy, r.z - oz)] = 1;
+    }
     _keep_part(*solid, mine);
+    if (r_piece.whole) { // its share of a giant: flat faces half way to the neighbours' middles
+        const Vector3 own = r_piece.seeds[r_piece.share], first((float)ox, (float)oy, (float)oz);
+        std::vector<std::pair<Vector3, float>> planes; // towards the neighbour, how far the face is
+        for (size_t k = 0; k < r_piece.seeds.size(); k++) {
+            if (k == r_piece.share) continue;
+            const Vector3 to = r_piece.seeds[k] - own;
+            planes.emplace_back(to.normalized(), 0.5f * to.length());
+        }
+        for (int z = 0; z < sx; z++)
+            for (int y = 0; y < sy; y++)
+                for (int x = 0; x < sx; x++) {
+                    float &v = d[solid->at(x, y, z)];
+                    if (v < 0.0f) continue;
+                    const Vector3 q = first + Vector3((float)x, (float)y, (float)z) - own;
+                    for (const auto &face : planes) v = std::min(v, face.second - q.dot(face.first));
+                }
+    }
     for (const VividVoxelEdits::Blade &b : marks->blades()) {
         b.flatten(d.data(), sx, sy, Vector3((float)ox, (float)oy, (float)oz), 1.0f);
         r_piece.clean = true;
@@ -245,6 +281,65 @@ void VividDebris::_build_piece(const Task &p_task, Built &r_piece) {
     r_piece.solid = solid;
     r_piece.marks = marks;
     _finish_piece(p_task.biome.ptr(), p_task.sharpness, r_piece);
+}
+
+// GIANT: hundreds of metres do not hold together as one block, nor fit one grid. Parted into big
+// cells that move as one until they land; the faces between them are planes.
+void VividDebris::_part_giant(Built &p_piece, std::vector<Built> &r_out) {
+    int lo[3] = { INT_MAX, INT_MAX, INT_MAX }, hi[3] = { INT_MIN, INT_MIN, INT_MIN };
+    int64_t samples = 0;
+    for (const auto &r : p_piece.runs) {
+        lo[0] = std::min(lo[0], r.x); hi[0] = std::max(hi[0], r.x);
+        lo[1] = std::min(lo[1], r.y0); hi[1] = std::max(hi[1], r.y1);
+        lo[2] = std::min(lo[2], r.z); hi[2] = std::max(hi[2], r.z);
+        samples += r.y1 - r.y0 + 1;
+    }
+    const int64_t wide = std::max(hi[0] - lo[0], hi[2] - lo[2]) + 1, tall = hi[1] - lo[1] + 1;
+    const int want = std::min(MAX_NEW_PIECES - 2, (int)(wide * wide * tall / GIANT_GRID));
+    if (want < 2) { r_out.push_back(std::move(p_piece)); return; }
+    // Middles spread through the piece itself: each new one as far as can be from the others.
+    std::vector<Vector3> seeds, some;
+    uint32_t dice = (uint32_t)(p_piece.runs[0].x * 73856093) ^ (uint32_t)(p_piece.runs[0].z * 19349663);
+    const auto roll = [&](int64_t n) { dice = dice * 1664525u + 1013904223u; return (int64_t)((uint64_t)dice * (uint64_t)n >> 32); };
+    for (int i = 0; i < 160; i++) {
+        const auto &r = p_piece.runs[(size_t)roll((int64_t)p_piece.runs.size())];
+        some.push_back(Vector3((float)r.x, (float)(r.y0 + roll(r.y1 - r.y0 + 1)), (float)r.z));
+    }
+    seeds.push_back(some[0]);
+    while ((int)seeds.size() < want) {
+        float best = -1.0f;
+        Vector3 at;
+        for (size_t i = seeds.size(); i < some.size(); i += 2) { // not the very farthest: cells of all sizes
+            float near = 1e18f;
+            for (const Vector3 &s : seeds) near = std::min(near, s.distance_squared_to(some[i]));
+            if (near > best) { best = near; at = some[i]; }
+        }
+        seeds.push_back(at);
+    }
+    auto whole = std::make_shared<std::vector<VividVoxelEdits::Run>>(std::move(p_piece.runs));
+    std::vector<Built> shares(seeds.size());
+    for (const auto &r : *whole)
+        for (size_t s = 0; s < seeds.size(); s++) { // the stretch of the column nearer to s than to any other
+            float a = (float)r.y0, b = (float)r.y1;
+            for (size_t k = 0; k < seeds.size() && a <= b; k++) {
+                if (k == s) continue;
+                const Vector3 to = seeds[k] - seeds[s], mid = (seeds[k] + seeds[s]) * 0.5f;
+                const float flat = (mid.x - (float)r.x) * to.x + (mid.z - (float)r.z) * to.z; // y * to.y <= flat + mid.y * to.y
+                if (std::abs(to.y) < 1e-3f) { if (flat < 0.0f) b = a - 1.0f; continue; }
+                const float y = mid.y + flat / to.y;
+                if (to.y > 0.0f) b = std::min(b, y); else a = std::max(a, y);
+            }
+            const int y0 = (int)std::ceil(a), y1 = (int)std::floor(b);
+            if (y0 <= y1) { shares[s].runs.push_back({ r.x, r.z, y0, y1 }); shares[s].samples += y1 - y0 + 1; }
+        }
+    for (size_t s = 0; s < shares.size(); s++) {
+        if (shares[s].runs.empty()) continue;
+        shares[s].whole = whole;
+        shares[s].seeds = seeds;
+        shares[s].share = s;
+        shares[s].spin = p_piece.spin;
+        r_out.push_back(std::move(shares[s]));
+    }
 }
 
 // Mesh, colliders and mass of a piece out of its grid.
@@ -659,16 +754,47 @@ void VividDebris::_search(void *p_userdata) {
         std::vector<std::pair<int, int>> runs;
         std::vector<int> mark; // 0 = unseen, else the id of the fill that reached it
     };
-    std::unordered_map<int64_t, Column> columns;
-    auto column = [&](int x, int z) -> Column & {
-        const auto at = columns.try_emplace(key_of(x, z));
-        Column &c = at.first->second;
-        if (at.second) {
-            t->solids(x, z, c.runs);
-            c.mark.assign(c.runs.size(), 0);
-        }
-        return c;
+    // In tiles: a cut through a mountain reads hundreds of thousands of columns.
+    constexpr int TILE = 32;
+    struct Tile { Column c[TILE * TILE]; bool read[TILE * TILE] = {}; };
+    std::unordered_map<int64_t, std::unique_ptr<Tile>> tiles;
+    int columns_read = 0;
+    const auto tile_at = [&](int x, int z) -> Tile & {
+        std::unique_ptr<Tile> &tile = tiles[key_of(floor_div(x, TILE), floor_div(z, TILE))];
+        if (!tile) tile = std::make_unique<Tile>();
+        return *tile;
     };
+    const auto read = [&](Tile &tile, int x, int z) {
+        const size_t i = (size_t)((z & (TILE - 1)) * TILE + (x & (TILE - 1)));
+        Column &c = tile.c[i];
+        t->solids(x, z, c.runs);
+        c.mark.assign(c.runs.size(), 0);
+        tile.read[i] = true;
+    };
+    Tile *last_tile = nullptr;
+    int last_x = INT_MIN, last_z = INT_MIN;
+    auto column = [&](int x, int z) -> Column & {
+        const int tx = x >> 5, tz = z >> 5;
+        if (!last_tile || tx != last_x || tz != last_z) { last_tile = &tile_at(x, z); last_x = tx; last_z = tz; }
+        const size_t i = (size_t)((z & (TILE - 1)) * TILE + (x & (TILE - 1)));
+        if (!last_tile->read[i]) { read(*last_tile, x, z); columns_read++; }
+        return last_tile->c[i];
+    };
+    for (const Region &region : t->regions) { // wide ones by several threads
+        const int64_t area = (int64_t)(region.hi.x - region.lo.x + 1) * (region.hi.y - region.lo.y + 1);
+        if (area < 8000) continue;
+        std::vector<std::pair<Vector2i, Tile *>> todo;
+        for (int z = region.lo.y >> 5; z <= region.hi.y >> 5; z++)
+            for (int x = region.lo.x >> 5; x <= region.hi.x >> 5; x++) todo.push_back({ Vector2i(x * TILE, z * TILE), &tile_at(x * TILE, z * TILE) });
+        in_parallel((int)todo.size(), [&](int i) {
+            if (mgr->shutting_down.load()) return;
+            const Vector2i at = todo[(size_t)i].first;
+            for (int z = std::max(at.y, region.lo.y); z <= std::min(at.y + TILE - 1, region.hi.y); z++)
+                for (int x = std::max(at.x, region.lo.x); x <= std::min(at.x + TILE - 1, region.hi.x); x++)
+                    if (!todo[(size_t)i].second->read[(size_t)((z & (TILE - 1)) * TILE + (x & (TILE - 1)))]) read(*todo[(size_t)i].second, x, z);
+        });
+        columns_read += (int)area;
+    }
 
     std::vector<Built> found;
     int broke = 0; // columns that broke off under their own weight
@@ -705,6 +831,19 @@ void VividDebris::_search(void *p_userdata) {
                             }
                         }
                     }
+                    // Loose ground lying on a slit stays where it lies: there is nothing for it to fall off.
+                    if (!tied[(size_t)id] && !piece.runs.empty()) {
+                        const auto &m = piece.runs[piece.runs.size() / 2];
+                        const VividGroundSpec &spec = t->specs[t->biome->ground_kind_at((float)m.x, (float)m.z, t->height(m.x, m.z) - 0.5f * (float)(m.y0 + m.y1))];
+                        if (spec.loose()) {
+                            size_t lies = 0;
+                            for (const auto &r : piece.runs) {
+                                const std::vector<std::pair<int, int>> &runs = column(r.x, r.z).runs;
+                                for (size_t j = 1; j < runs.size(); j++) lies += runs[j].first == r.y0 && runs[j - 1].second == r.y0 - 1;
+                            }
+                            if (lies * 10 >= piece.runs.size() * 7) tied[(size_t)id] = 1;
+                        }
+                    }
                     if (!tied[(size_t)id]) found.push_back(std::move(piece));
                 }
             }
@@ -713,7 +852,7 @@ void VividDebris::_search(void *p_userdata) {
 
     // Gone from the picture before the rest is judged.
     const auto drop_run = [&](const VividVoxelEdits::Run &r) {
-        Column &c = columns[key_of(r.x, r.z)];
+        Column &c = column(r.x, r.z);
         for (size_t k = 0; k < c.runs.size(); k++) {
             if (c.runs[k].first != r.y0 || c.runs[k].second != r.y1) continue;
             c.runs.erase(c.runs.begin() + (ptrdiff_t)k);
@@ -828,7 +967,7 @@ void VividDebris::_search(void *p_userdata) {
             Built piece;
             for (const int k : part) piece.runs.push_back({ beams[(size_t)k].x, beams[(size_t)k].z, beams[(size_t)k].y0, beams[(size_t)k].y1 });
             for (const auto &r : piece.runs) { // a pillar is the top of the bedrock run
-                Column &c = columns[key_of(r.x, r.z)];
+                Column &c = column(r.x, r.z);
                 if (c.runs[0].second == r.y1) c.runs[0].second = r.y0 - 1;
                 else drop_run(r);
             }
@@ -857,7 +996,7 @@ void VividDebris::_search(void *p_userdata) {
         piece.samples = (int)std::min<int64_t>(samples, INT_MAX);
         const auto &r0 = piece.runs[piece.runs.size() / 2];
         const int kind = t->biome->ground_kind_at((float)r0.x, (float)r0.z, t->height(r0.x, r0.z) - 0.5f * (float)(r0.y0 + r0.y1));
-        if (!t->specs[kind].loose() || samples <= 27) { parts.push_back(std::move(piece)); continue; }
+        if (!t->specs[kind].loose() || samples <= 27) { _part_giant(piece, parts); continue; }
         const int cell = std::max(3, (int)std::ceil(std::cbrt((double)samples / (double)MAX_NEW_PIECES)));
         std::map<std::tuple<int, int, int>, Built> clumps;
         for (const auto &r : piece.runs) {
@@ -874,7 +1013,12 @@ void VividDebris::_search(void *p_userdata) {
 
     // Everything found leaves the terrain; only the largest ones get a body.
     std::sort(parts.begin(), parts.end(), [](const Built &a, const Built &b) { return a.samples > b.samples; });
-    for (size_t i = 0; i < parts.size() && i < (size_t)MAX_NEW_PIECES && parts[i].samples >= CRUMB_SAMPLES && !mgr->shutting_down.load(); i++) _build_piece(*t, parts[i]);
+    int bodies = 0;
+    while (bodies < std::min((int)parts.size(), MAX_NEW_PIECES) && parts[(size_t)bodies].samples >= CRUMB_SAMPLES) bodies++;
+    const uint64_t t1 = vivid_prof::now_usec();
+    in_parallel(bodies, [&](int i) { if (!mgr->shutting_down.load()) _build_piece(*t, parts[(size_t)i]); });
+    if (vivid_prof::now_usec() - t1 > 100000)
+        vivid_log::write_fmt(vivid_log::LEVEL_INFO, "[DEBRIS] found in %.0f ms, %d bodies built in %.0f ms", (double)(t1 - t0) / 1000.0, bodies, (double)(vivid_prof::now_usec() - t1) / 1000.0);
     for (Built &part : parts) // whose blow it was
         for (const Region &r : t->regions) {
             const Vector3 away = (r.blow.at - part.centre).abs();
@@ -971,15 +1115,25 @@ void VividDebris::_search(void *p_userdata) {
     if (!steps.empty())
         vivid_log::write_fmt(vivid_log::LEVEL_INFO, "[DEBRIS] soil runs down: %d column(s) in %d step(s), %.1f ms on a worker",
                              (int)steps.back().size(), (int)steps.size(), (double)(vivid_prof::now_usec() - t0) / 1000.0);
+    // What each chunk loses, sorted here: the main thread only hands it over.
+    std::map<std::pair<int, int>, std::vector<VividVoxelEdits::Run>> gone_from;
+    {
+        const int cs = t->chunk_size, halo = (int)std::ceil(VividSparseVoxelChunk::max_grid_halo_world(cs));
+        for (const Built &part : parts)
+            for (const VividVoxelEdits::Run &r : part.runs)
+                for (int cz = floor_div(r.z - halo, cs); cz <= floor_div(r.z + halo, cs); cz++)
+                    for (int cx = floor_div(r.x - halo, cs); cx <= floor_div(r.x + halo, cs); cx++) gone_from[{ cx, cz }].push_back(r);
+    }
     if (!parts.empty()) {
         vivid_log::write_fmt(vivid_log::LEVEL_INFO, "[DEBRIS] %d piece(s), largest %d m3, %d column(s) broke off by weight, %d columns read, %.1f ms on a worker",
-                             (int)parts.size(), parts[0].samples, broke, (int)columns.size(), (double)(vivid_prof::now_usec() - t0) / 1000.0);
+                             (int)parts.size(), parts[0].samples, broke, columns_read, (double)(vivid_prof::now_usec() - t0) / 1000.0);
     }
 
     {
         std::lock_guard<std::mutex> lock(mgr->debris.result_mutex);
         mgr->debris.result = std::move(parts);
         mgr->debris.result_slides = std::move(steps);
+        mgr->debris.result_gone.assign(gone_from.begin(), gone_from.end());
         mgr->debris.result_ready = true;
     }
     t.reset(); // drops the biome reference before the barrier opens
@@ -1321,6 +1475,9 @@ void VividDebris::_apply() {
         std::lock_guard<std::mutex> lock(result_mutex);
         if (!result_ready) return;
         parts.swap(result);
+        gone.swap(result_gone);
+        result_gone.clear();
+        gone_next = 0;
         result_ready = false;
         if (task_seed == manager->seed) for (auto &step : result_slides) slides.push_back(std::move(step));
         result_slides.clear();
@@ -1339,10 +1496,16 @@ void VividDebris::_apply() {
 
 // Every body exists (a few per frame): now the ground may lose them.
 void VividDebris::_finish_apply() {
-    std::vector<VividVoxelEdits::Run> all;
-    for (const Built &p : spawning) all.insert(all.end(), p.runs.begin(), p.runs.end());
     const uint64_t t0 = vivid_prof::now_usec();
-    if (!all.empty()) manager->remove_terrain_runs(all);
+    if (gone_next == 0) {
+        gone_floor = 1e9f;
+        for (const Built &p : spawning) for (const auto &r : p.runs) gone_floor = MIN(gone_floor, (float)(r.y0 - 1));
+    }
+    while (gone_next < gone.size()) { // a hillside is dozens of chunks: a few per frame
+        const auto &g = gone[gone_next++];
+        manager->remove_runs_from(Vector2i(g.first.first, g.first.second), g.second, gone_floor);
+        if (vivid_prof::now_usec() - t0 > SPAWN_BUDGET_USEC && gone_next < gone.size()) return;
+    }
     std::vector<VividVoxelEdits::Layer> rubble;
     for (const Built &p : spawning) rubble.insert(rubble.end(), p.rubble.begin(), p.rubble.end());
     manager->add_terrain_layers(rubble);
@@ -1358,12 +1521,21 @@ void VividDebris::_finish_apply() {
         piece->cut = true;
         ground_timer = 0.0f;
     }
-    // What is left may be too steep, or have lost what held it: looked at once more.
-    if (!all.empty()) {
+    // What is left may be too steep, or have lost what held it: looked at once more, piece by piece.
+    for (const Built &p : spawning) {
         Region r{ Vector2i(INT_MAX, INT_MAX), Vector2i(INT_MIN, INT_MIN), VividBlow() };
-        for (const VividVoxelEdits::Run &c : all) { r.lo = r.lo.min(Vector2i(c.x - 1, c.z - 1)); r.hi = r.hi.max(Vector2i(c.x + 1, c.z + 1)); }
-        pending.push_back(r);
+        for (const VividVoxelEdits::Run &c : p.runs) { r.lo = r.lo.min(Vector2i(c.x - 1, c.z - 1)); r.hi = r.hi.max(Vector2i(c.x + 1, c.z + 1)); }
+        if (p.runs.empty()) continue;
+        bool within = false;
+        for (Region &q : pending) { // neighbours are looked at together
+            if (q.blow.half.x > 0.0f || r.lo.x > q.hi.x || r.hi.x < q.lo.x || r.lo.y > q.hi.y || r.hi.y < q.lo.y) continue;
+            q.lo = q.lo.min(r.lo); q.hi = q.hi.max(r.hi);
+            within = true;
+            break;
+        }
+        if (!within) pending.push_back(r);
     }
+    gone.clear();
     spawning.clear();
     fresh.clear();
     in_flight = false;
@@ -1380,7 +1552,7 @@ VividDebris::Piece *VividDebris::_spawn(Built &p_piece, const Transform3D &p_at)
     // Over the limit: the smallest piece at rest makes room, one nobody looks at if there is any.
     while ((int)pieces.size() >= MAX_PIECES) {
         size_t victim = 0;
-        const auto worth = [&](const Piece &p) { return std::make_tuple(!p.settled, _seen(p), p.samples); };
+        const auto worth = [&](const Piece &p) { return std::make_tuple(p.samples > 400, !p.settled, _seen(p), p.samples); };
         for (size_t i = 1; i < pieces.size(); i++) if (worth(pieces[i]) < worth(pieces[victim])) victim = i;
         VIVID_LOG("[DEBRIS] more than ", MAX_PIECES, " pieces: one of ", pieces[victim].samples, " m3 makes room, seen: ", _seen(pieces[victim]));
         if (Node *n = Object::cast_to<Node>(ObjectDB::get_instance(pieces[victim].body_id))) n->queue_free();
@@ -1583,7 +1755,7 @@ bool VividDebris::_seen(const Piece &p_piece) const {
     const Node3D *body = Object::cast_to<Node3D>(ObjectDB::get_instance(p_piece.body_id));
     if (!eye || !body) return false;
     const Vector3 to = body->get_global_position() - eye->get_global_position();
-    return to.length() < 250.0f && to.dot(-eye->get_global_transform().basis.get_column(2)) > -p_piece.radius;
+    return to.length() < MAX(120.0f, 200.0f * p_piece.radius) && to.dot(-eye->get_global_transform().basis.get_column(2)) > -p_piece.radius;
 }
 
 // The body moves 60 times a second, the screen refreshes more often: draw it in between.

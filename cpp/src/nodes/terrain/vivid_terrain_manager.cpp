@@ -997,8 +997,33 @@ std::shared_ptr<VividVoxelEdits> VividTerrainManager::edits_of(const Vector2i &c
     return e;
 }
 
+bool VividTerrainManager::_edit_chunk(const Vector2i &coords, float p_floor, const Edit &p_edit, bool p_seen) {
+    VividTerrainChunk *chunk = active_chunks.has(coords) ? active_chunks[coords] : nullptr;
+    // Creating the sparse layer is a main-thread scene-tree operation; this is the main thread.
+    VividSparseVoxelChunk *sv = chunk ? chunk->get_or_create_sparse_voxel_chunk() : nullptr;
+    const std::shared_ptr<VividVoxelEdits> edits = edits_of(coords, true);
+    const uint32_t before = edits->revision();
+    // Floor first, and unconditionally. A chunk at the edge of the coupling radius can
+    // receive no lattice point of this brush at all once the carve is clipped to what
+    // it can sample -- and it is precisely that chunk which would otherwise keep the
+    // shallow slab and re-open the seam.
+    if (p_floor < 1e8f) edits->require_floor_y(p_floor);
+    const VividEditBounds wrote = p_edit(*edits, VividSparseVoxelChunk::sampled_region(coords, chunk_size));
+    if (edits->revision() == before) return false;
+    persistence.mark_edited(seed, coords);
+    if (p_seen) far_terrain.edited(coords);
+    if (!sv || !p_seen) return true; // the far shell shows it
+    sv->mark_dirty_bricks(wrote);
+    // Timestamp for the latency read-out. Overwrites any earlier pending entry, so
+    // rapid repeat hits on one chunk measure the most recent brush, not the first.
+    deform_pending_usec[coords] = Time::get_singleton()->get_ticks_usec();
+    // Forced: the chunk is still at its target LOD and render mode, so the normal
+    // convergence early-out would drop this.
+    queue_voxelize_chunk(coords, true);
+    return true;
+}
+
 int VividTerrainManager::_edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi, float p_floor, const Edit &p_edit, bool p_seen) {
-    const uint64_t t0 = Time::get_singleton()->get_ticks_usec();
     // ===== COUPLING RADIUS =====
     // A chunk is affected by this brush when the brush's lattice AABB reaches into the region
     // that chunk SAMPLES: its own footprint widened by the halo, 2*step cells on each X/Z side.
@@ -1018,30 +1043,7 @@ int VividTerrainManager::_edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi
     int touched = 0;
     for (int cz = (int)std::floor(((float)p_lo.y - halo) / cs); cz <= (int)std::floor(((float)p_hi.y + halo) / cs); cz++) {
         for (int cx = (int)std::floor(((float)p_lo.x - halo) / cs); cx <= (int)std::floor(((float)p_hi.x + halo) / cs); cx++) {
-            const Vector2i coords(cx, cz);
-            VividTerrainChunk *chunk = active_chunks.has(coords) ? active_chunks[coords] : nullptr;
-            // Creating the sparse layer is a main-thread scene-tree operation; this is the main thread.
-            VividSparseVoxelChunk *sv = chunk ? chunk->get_or_create_sparse_voxel_chunk() : nullptr;
-            const std::shared_ptr<VividVoxelEdits> edits = edits_of(coords, true);
-            const uint32_t before = edits->revision();
-            // Floor first, and unconditionally. A chunk at the edge of the coupling radius can
-            // receive no lattice point of this brush at all once the carve is clipped to what
-            // it can sample -- and it is precisely that chunk which would otherwise keep the
-            // shallow slab and re-open the seam.
-            if (p_floor < 1e8f) edits->require_floor_y(p_floor);
-            const VividEditBounds wrote = p_edit(*edits, VividSparseVoxelChunk::sampled_region(coords, chunk_size));
-            if (edits->revision() == before) continue;
-            touched++;
-            persistence.mark_edited(seed, coords);
-            if (p_seen) far_terrain.edited(coords);
-            if (!sv || !p_seen) continue; // the far shell shows it
-            sv->mark_dirty_bricks(wrote);
-            // Timestamp for the latency read-out. Overwrites any earlier pending entry, so
-            // rapid repeat hits on one chunk measure the most recent brush, not the first.
-            deform_pending_usec[coords] = t0;
-            // Forced: the chunk is still at its target LOD and render mode, so the normal
-            // convergence early-out would drop this.
-            queue_voxelize_chunk(coords, true);
+            touched += _edit_chunk(Vector2i(cx, cz), p_floor, p_edit, p_seen);
         }
     }
     return touched;
@@ -1095,16 +1097,8 @@ void VividTerrainManager::deform_sphere(const Vector3 &p_world_center, float p_r
     _apply_brush(BRUSH_SPHERE, p_world_center, Vector3(p_radius, p_radius, p_radius), Basis(), blow);
 }
 
-void VividTerrainManager::remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs) {
-    if (p_runs.empty()) return;
-    Vector2i lo(INT_MAX, INT_MAX), hi(INT_MIN, INT_MIN);
-    int lo_y = INT_MAX;
-    for (const VividVoxelEdits::Run &r : p_runs) {
-        lo = lo.min(Vector2i(r.x, r.z));
-        hi = hi.max(Vector2i(r.x, r.z));
-        lo_y = MIN(lo_y, r.y0);
-    }
-    _edit_chunks(lo, hi, (float)(lo_y - 1), [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.remove_runs(p_runs, world_time, p_region); });
+void VividTerrainManager::remove_runs_from(const Vector2i &p_chunk, const std::vector<VividVoxelEdits::Run> &p_runs, float p_floor) {
+    _edit_chunk(p_chunk, p_floor, [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.remove_runs(p_runs, world_time, p_region); });
 }
 
 void VividTerrainManager::add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers) {

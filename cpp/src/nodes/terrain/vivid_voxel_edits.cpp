@@ -951,6 +951,15 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
     return cut < 1e8f ? (top == natural ? std::min(h, cut) : cut) : h;
 }
 
+float VividVoxelEdits::laid_at(int p_x, int p_y, int p_z) const {
+    const auto put_down = layers_->find(column_key(p_x, p_z));
+    if (put_down == layers_->end()) return -1.0f;
+    float time = -1.0f;
+    for (const Span &s : put_down->second)
+        if (s.solid && (float)p_y >= s.y0 && (float)p_y <= s.y1) time = std::max(time, s.time);
+    return time;
+}
+
 float VividVoxelEdits::heap_base(int p_x, int p_z, float p_top) const {
     const auto put_down = layers_->find(column_key(p_x, p_z));
     if (put_down == layers_->end()) return p_top;

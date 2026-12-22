@@ -33,8 +33,20 @@ void VividFissures::open(const VividBlow &p_blow) {
         const uint32_t n = ((uint32_t)i * 2654435761u) ^ (uint32_t)std::lround(p_blow.at.x * 7.0f + p_blow.at.z * 13.0f);
         const float off = ((float)((n >> 8) & 255) / 255.0f - 0.5f) * (steep ? std::min(2.4f, 0.12f * length) : 0.0f);
         const Vector3 p = p_blow.at + along * (length * s * -from * -1.0f) + normal * off;
-        Vector3 hit;
-        found.push_back(manager->aim_ground(p - down * deep, down, 2.0f * deep, hit));
+        // Where the blade enters the ground, or nowhere.
+        Vector3 hit = p;
+        const auto above = [&](float far) { const Vector3 q = p + down * far; return q.y > manager->ground_height(q.x, q.z); };
+        bool enters = false;
+        if (above(-deep)) {
+            const float step = std::max(2.0f, deep / 40.0f);
+            float t = -deep;
+            while (t < deep && above(t)) t += step;
+            enters = t < deep;
+            float lo = t - step, hi = t;
+            for (int k = 0; k < 8; k++) { const float mid = 0.5f * (lo + hi); (above(mid) ? lo : hi) = mid; }
+            hit = p + down * hi;
+        }
+        found.push_back(enters);
         corners.push_back(hit);
     }
     for (int i = 0; i < count; i++) {

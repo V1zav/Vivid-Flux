@@ -144,6 +144,9 @@ private:
         std::vector<VividBlow> blows;         // what set it free
         bool clean = false;                   // a blade parted it: its faces are slick (SLICK)
         std::vector<VividVoxelEdits::Layer> rubble; // no body: its ground, dropped straight down
+        std::shared_ptr<const std::vector<VividVoxelEdits::Run>> whole; // GIANT: what it is a share of
+        std::vector<Vector3> seeds;
+        size_t share = 0;
         Vector3 centre;
         int samples = 0;
         float mass = 1.0f;
@@ -152,6 +155,8 @@ private:
     struct Region { Vector2i lo, hi; VividBlow blow; };
     struct Task;
     static void _search(void *p_userdata);
+    static void _part_giant(Built &p_piece, std::vector<Built> &r_out);
+    static constexpr int64_t GIANT_GRID = 1200000; // samples of a grid past which a piece is parted
     static void _build_piece(const Task &p_task, Built &r_piece);
     static void _finish_piece(const VividBiomeData *p_biome, float p_sharpness, Built &r_piece);
     static void _keep_part(Solid &r_solid, const std::vector<uint8_t> &p_mine);
@@ -258,6 +263,10 @@ private:
     std::mutex result_mutex;
     std::vector<Built> result;
     std::vector<std::vector<VividVoxelEdits::Layer>> result_slides;
+    using Gone = std::vector<std::pair<std::pair<int, int>, std::vector<VividVoxelEdits::Run>>>;
+    Gone result_gone, gone; // what each chunk loses
+    size_t gone_next = 0;
+    float gone_floor = 0.0f;
     bool result_ready = false;
     std::vector<Struck> struck;
     std::vector<Stamped> stamped;

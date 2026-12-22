@@ -177,6 +177,8 @@ public:
                                const VividEditBounds &p_clip = VividEditBounds());
     // Where the ground put down on column (x, z) begins, if what lies at p_top is such; else p_top.
     float heap_base(int p_x, int p_z, float p_top) const;
+    // World time at which the ground at this lattice point was put down, or -1 if it always was there.
+    float laid_at(int p_x, int p_y, int p_z) const;
     // The highest world Y the density grid must reach because of added ground, or -FLT_MAX.
     float required_ceiling_y() const;
 

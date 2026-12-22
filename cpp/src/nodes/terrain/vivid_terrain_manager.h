@@ -209,7 +209,7 @@ public:
     void deform_wedge(const Vector3 &p_at, const Vector3 &p_half, const Basis &p_basis) { _apply_brush(BRUSH_WEDGE, p_at, p_half, p_basis); }
 
     // Takes broken-off samples out of every chunk that samples them, and remeshes those chunks.
-    void remove_terrain_runs(const std::vector<VividVoxelEdits::Run> &p_runs);
+    void remove_runs_from(const Vector2i &p_chunk, const std::vector<VividVoxelEdits::Run> &p_runs, float p_floor); // ISLANDS
     enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_BLADE = 2, BRUSH_WEDGE = 3 };
     // Ground put down or pressed in by a piece that landed (EDIT-LAYER).
     void add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers);
@@ -256,6 +256,7 @@ private:
     // p_seen false: nothing to look at yet (a slit that parted nothing).
     using Edit = std::function<VividEditBounds(VividVoxelEdits &, const VividEditBounds &)>;
     int _edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi, float p_floor, const Edit &p_edit, bool p_seen = true);
+    bool _edit_chunk(const Vector2i &coords, float p_floor, const Edit &p_edit, bool p_seen = true);
 
     // Chunks whose post-deformation remesh has not landed yet, and when the brush fired.
     HashMap<Vector2i, uint64_t> deform_pending_usec;

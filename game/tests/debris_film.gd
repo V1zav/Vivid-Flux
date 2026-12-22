@@ -77,7 +77,7 @@ func _run() -> void:
 	if _args.has("at"):
 		var at: PackedStringArray = String(_args["at"]).split(",")
 		_hill = Vector3(float(at[0]), 0, float(at[1]))
-	elif _args.get("scene", "") == "peak": _hill = Vector3(1176, 0, -1068) # steep on all sides
+	elif _args.get("scene", "") in ["peak", "giant"]: _hill = Vector3(1176, 0, -1068) # steep on all sides
 	else: _find_hill()
 	_materials()
 	_hill.y = _ground(_hill.x, _hill.z)
@@ -215,6 +215,14 @@ func _plan(what: String) -> void:
 			_high = 30.0
 			_blade(0.3, _hill - Vector3(0, 15, 0), Vector2(75, 75), Basis(Vector3(0, 0, 1), deg_to_rad(-24.0)), _toward * 3e8)
 			_limit = 20.0
+		"giant": # one blow through a whole mountain, hundreds of metres
+			_toward = Vector3.RIGHT
+			var r := float(_args.get("r", 250.0))
+			_focus = _hill - Vector3(0, 40, 0) + _toward * 20.0
+			_dist = 230.0
+			_high = 70.0
+			_blade(0.3, _hill - Vector3(0, float(_args.get("deep", 45.0)), 0), Vector2(r, r), Basis(Vector3(0, 0, 1), deg_to_rad(float(_args.get("tilt", -20.0)))), _toward * 3e9)
+			_limit = 22.0
 		"crack": # a blade straight down into solid ground, away from the viewer
 			_focus = _on(38.0)
 			_dist = 34.0
