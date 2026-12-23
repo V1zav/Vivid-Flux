@@ -8,10 +8,10 @@
 #include <godot_cpp/classes/capsule_shape3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/core/binder_common.hpp>
-#include <godot_cpp/classes/label.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include "../magic/vivid_spellcaster.h"
 #include "vivid_melee.h"
+#include "vivid_player_debug.h"
 #include <cstdint>
 
 namespace godot {
@@ -86,8 +86,7 @@ private:
     float eye_height = 0.0f;
     Vector3 eye_before, eye_now;
     uint64_t eye_tick = 0;
-    class VividMinimap *minimap = nullptr;
-    Label* fps_label = nullptr;
+    VividPlayerDebug debug{ *this }; // HUD and developer tools
 
 protected:
     static void _bind_methods();
@@ -120,15 +119,16 @@ public:
     // Observer: noclip flight, untouchable, leaves no footsteps.
     void set_observer(bool p_on);
     bool is_observer() const { return observer; }
+    float get_observer_speed() const { return observer_speed; }
+    const Camera3D *get_camera() const { return camera; } // null before _ready
 
     // User preferences (settings file over the inspector defaults); called again on every change.
     void apply_user_settings();
     float get_look_stick_speed() const { return look_stick_speed; }
     bool get_invert_y() const { return invert_y; }
     float get_fov() const { return fov; }
-    enum HudMode { HUD_PLAY = 0, HUD_DEBUG = 1, HUD_OFF = 2, HUD_MODE_COUNT = 3 };
-    void set_hud_mode(int p_mode);
-    int get_hud_mode() const { return hud_mode; }
+    void set_hud_mode(int p_mode) { debug.set_hud_mode(p_mode); }
+    int get_hud_mode() const { return debug.get_hud_mode(); }
 
     void set_sprint_multiplier(float v);
     float get_sprint_multiplier() const;
@@ -141,6 +141,7 @@ public:
 
     // Combat
     bool start_attack() { return melee.start(); }
+    VividMelee::Phase get_attack_phase() const { return melee.get_phase(); }
     void take_damage(float amount, Object *source);
     float get_hp() const { return hp; }
     float get_max_hp() const { return max_hp; }
@@ -199,28 +200,6 @@ public:
 
 private:
     VividWorldSaveSystem *save_system = nullptr;
-
-    // ===== DEBUG HUD + TELEPORT (extends the existing FPSLabel/Display) =====
-    VividTerrainManager *terrain_manager = nullptr; // valid only right after _ensure_terrain_manager()
-    int hud_mode = HUD_PLAY;
-    void _debug_gravity_zone();
-    void _debug_next_weather();
-    void _ensure_terrain_manager();
-
-    // ===== TERRAFORM DEBUG (hotkeys G / J) =====
-    // Aims a CSG brush at whatever the camera is looking at and fires it. Debug-only: it lives
-    // on the player because the player already owns the camera, the input handler and a resolved
-    // terrain_manager, so the tool needs no scene wiring of its own — it is live the moment the
-    // scene runs. p_box selects the blade slab over the explosion sphere.
-    enum DebugCut { CUT_SPHERE, CUT_BLADE, CUT_FLAT, CUT_SLANT };
-    void _debug_deform(DebugCut p_cut);
-    // Camera ray against terrain collision; falls back to the analytic surface under the feet
-    // when the ray misses (terrain far from the player carries no collider at all).
-    bool _aim_terrain_point(Vector3 &r_point) const;
-    float hud_timer = 0.0f;
-    void _update_debug_hud(double delta);
-    static String _key_label(const char *p_action);
-    void _teleport_to_nearest_biome(int target_biome); // 0=Plains 1=Hills 2=Mountains
 
     // ===== RUN LAYER state / interact =====
     PackedStringArray run_loot;  // temporary carry for the current run
