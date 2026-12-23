@@ -12,7 +12,11 @@
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 
 using namespace godot;
 
@@ -1020,24 +1024,35 @@ void VividWorldSaveSystem::clear_current_world() {
 // PROFESSIONAL NOTE: VOXEL DELTAS — сохранение сжатых модификаций
 // ========================================================================
 
-bool VividWorldSaveSystem::save_voxel_deltas(int64_t seed, const Vector2i &coords, const PackedByteArray &compressed_deltas) {
-    std::lock_guard<std::mutex> lock(io_mutex);
-    
-    String deltas_dir = get_world_dir(seed) + String("voxel_deltas/");
-    if (!_ensure_directory(deltas_dir)) return false;
-    
-    String file_path = deltas_dir + String("chunk_") +
-                       String::num_int64(coords.x) + String("_") +
-                       String::num_int64(coords.y) + String(".delta");
-    
-    Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::WRITE);
-    if (file.is_null()) return false;
-    
-    file->store_buffer(compressed_deltas);
-    file->close();
-    
-    VIVID_LOG("[VOXEL-SAVE] voxel deltas saved: ", file_path, " (", compressed_deltas.size(), " bytes)");
-    return true;
+String VividWorldSaveSystem::voxel_deltas_path(int64_t seed, const Vector2i &coords) const {
+    return ProjectSettings::get_singleton()->globalize_path(get_world_dir(seed) + String("voxel_deltas/chunk_") +
+                                                            String::num_int64(coords.x) + String("_") +
+                                                            String::num_int64(coords.y) + String(".delta"));
+}
+
+bool VividWorldSaveSystem::replace_file(const String &p_path, const PackedByteArray &p_data) {
+    namespace fs = std::filesystem;
+    const fs::path target = fs::u8path(p_path.utf8().get_data());
+    fs::path part = target;
+    part += ".tmp";
+    std::error_code err;
+    fs::create_directories(target.parent_path(), err);
+    {
+        std::ofstream out(part, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(p_data.ptr()), (std::streamsize)p_data.size());
+        out.close();
+        if (!out) { // the disk is full: what was there before stays
+            fs::remove(part, err);
+            return false;
+        }
+    }
+    for (int attempt = 0; attempt < 5; attempt++) { // Windows: a scanner or the editor may hold the old one for a moment
+        if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        fs::rename(part, target, err);
+        if (!err) return true;
+    }
+    fs::remove(part, err);
+    return false;
 }
 
 bool VividWorldSaveSystem::save_world_clock(int64_t seed, double p_world_time) {
@@ -1090,10 +1105,7 @@ std::vector<Vector2i> VividWorldSaveSystem::list_voxel_delta_chunks(int64_t seed
 PackedByteArray VividWorldSaveSystem::load_voxel_deltas(int64_t seed, const Vector2i &coords) {
     std::lock_guard<std::mutex> lock(io_mutex);
     
-    String file_path = get_world_dir(seed) + String("voxel_deltas/chunk_") +
-                       String::num_int64(coords.x) + String("_") +
-                       String::num_int64(coords.y) + String(".delta");
-    
+    const String file_path = voxel_deltas_path(seed, coords);
     if (!FileAccess::file_exists(file_path)) {
         return PackedByteArray();
     }
@@ -1123,7 +1135,5 @@ void VividWorldSaveSystem::_bind_methods() {
     ClassDB::bind_method(D_METHOD("clear_caches_for_seed", "seed"), &VividWorldSaveSystem::clear_caches_for_seed);
     ClassDB::bind_method(D_METHOD("clear_current_world"), &VividWorldSaveSystem::clear_current_world);
     
-    // PROFESSIONAL NOTE: Voxel save/load bindings
-    ClassDB::bind_method(D_METHOD("save_voxel_deltas", "seed", "coords", "compressed_deltas"), &VividWorldSaveSystem::save_voxel_deltas);
     ClassDB::bind_method(D_METHOD("load_voxel_deltas", "seed", "coords"), &VividWorldSaveSystem::load_voxel_deltas);
 }

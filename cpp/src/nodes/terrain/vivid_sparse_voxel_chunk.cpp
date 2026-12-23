@@ -79,7 +79,6 @@ void VividSparseVoxelChunk::_notification(int p_what) {
                 terrain_manager->jobs.wait_for_workers();
             }
         }
-        if (terrain_manager) terrain_manager->persistence.save_edits(terrain_manager->seed, chunk_coords); // EDIT-PERSIST
         cleanup_voxel_data();
     }
 }

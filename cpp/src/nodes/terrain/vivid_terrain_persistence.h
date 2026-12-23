@@ -24,6 +24,7 @@ class VividWorldSaveSystem;
 class VividTerrainPersistence {
 public:
     VividTerrainPersistence();
+    ~VividTerrainPersistence();
 
     void init(VividWorldSaveSystem *p_save_system);
 
@@ -71,12 +72,21 @@ public:
     std::shared_ptr<VividVoxelEdits> edits_of(int seed, const Vector2i &coords, bool p_create, int chunk_size);
     // Already in memory, or null.
     std::shared_ptr<VividVoxelEdits> loaded_edits_of(int seed, const Vector2i &coords) const;
-    // Writes the store if it changed since it was last saved or loaded.
-    void save_edits(int seed, const Vector2i &coords);
-    void save_all_edits(int seed);
-    // At most one changed store of a chunk nobody unloads: a cut far away must not wait for the exit.
+    // SAVE-WORKER: one write at a time, on a worker, from a snapshot. One writer is what keeps the
+    // order: an older state of a chunk cannot land on top of a newer one. The write carries its own
+    // path, so it belongs to its world whatever happens to the seed meanwhile; and nothing below
+    // drops the stores before the write is over, so its result always finds the store it came from.
+    // Unloading a chunk writes nothing: the store stays here and its turn comes.
+    //
+    // Takes in the finished write and starts the next one: of the changed stores, the one written
+    // longest ago, and none more often than REWRITE_PERIOD (rolling stones change a chunk several
+    // times a second, and every write is the whole chunk).
     void save_some_edits(int seed);
-    void forget_edits(); // the world is another one, or its folder changed behind us
+    void save_all_edits(int seed); // everything that changed, before it returns: exit, change of seed
+    // The world is another one, or its folder changed behind us. What was not written is dropped;
+    // no write is running afterwards, so a folder deleted after this call stays deleted.
+    void forget_edits();
+    static constexpr uint64_t REWRITE_PERIOD_USEC = 10000000; // as often as the world clock is saved
     // Coordinates of every chunk with edits, on disk or in memory. One folder listing per seed.
     const HashSet<Vector2i> &edited_chunks_of(int seed);
     void mark_edited(int seed, const Vector2i &coords) { if (!has_voxel_edits(seed, coords)) edited_chunks.insert(coords); }
@@ -89,11 +99,25 @@ private:
     struct Store {
         std::shared_ptr<VividVoxelEdits> edits;
         uint32_t saved_revision = 0;
+        uint64_t written_usec = 0; // when it was last tried, 0 = never
     };
     HashMap<Vector2i, Store> stores;
     int stores_seed = 0;
     std::shared_ptr<VividVoxelEdits> _read(int seed, const Vector2i &coords, uint32_t &r_version);
-    bool _write(int seed, const Vector2i &coords, Store &r_store);
+
+    struct Write {
+        Vector2i coords;
+        String path;
+        VividVoxelEdits edits; // snapshot
+        uint32_t revision = 0;
+        bool ok = false;
+    };
+    std::unique_ptr<Write> writing; // the worker's until its task is over
+    int64_t writing_task = 0;
+    std::unique_ptr<Write> _snapshot(int seed, const Vector2i &coords, Store &r_store) const;
+    static void _run_write(void *p_write); // on a worker, or right here
+    void _finish_write(bool p_wait);
+    void _accept_write(const Write &p_write);
 
     HashSet<Vector2i> edited_chunks;
     int edited_chunks_seed = 0;

@@ -94,12 +94,18 @@ bool column_span(const Vector3 &c, const Vector3 &half, uint32_t shape, const Ba
 }
 } // namespace
 
+VividVoxelEdits::Overrides &VividVoxelEdits::overrides_for_write() {
+    if (overrides_.use_count() > 1) overrides_ = std::make_shared<Overrides>(*overrides_);
+    return *overrides_;
+}
+
 void VividVoxelEdits::carve_at(int x, int y, int z, float v) {
     if ((float)y < floor_y) floor_y = (float)y;
     const int64_t key = pack(x, y, z);
-    auto it = overrides.find(key);
-    if (it == overrides.end()) {
-        overrides.emplace(key, v);
+    Overrides &samples = overrides_for_write();
+    auto it = samples.find(key);
+    if (it == samples.end()) {
+        samples.emplace(key, v);
     } else if (v < it->second) {
         // Deeper carve wins. min() keeps overlapping brushes order-independent and idempotent:
         // firing the same spell twice at the same spot must not deepen the crater.
@@ -437,10 +443,10 @@ void VividVoxelEdits::adopt(const VividVoxelEdits &p_owner, const VividEditBound
     removed_count = layer_count = 0;
     for (const auto &kv : *runs) removed_count += kv.second.size();
     for (const auto &kv : *spans) layer_count += kv.second.size();
-    for (const auto &kv : p_owner.overrides) {
+    for (const auto &kv : p_owner.overrides()) {
         const int x = (int)((kv.first >> 42) & 0x1FFFFF) - (1 << 20), z = (int)(kv.first & 0x1FFFFF) - (1 << 20);
         if (x < p_clip.min_voxel.x || x > p_clip.max_voxel.x || z < p_clip.min_voxel.z || z > p_clip.max_voxel.z) continue;
-        const auto at = overrides.emplace(kv.first, kv.second);
+        const auto at = overrides_for_write().emplace(kv.first, kv.second);
         if (!at.second) at.first->second = std::min(at.first->second, kv.second);
     }
     floor_y = std::min(floor_y, p_owner.floor_y);
@@ -576,7 +582,7 @@ void VividVoxelEdits::keep_newest(int p_count) {
 void VividVoxelEdits::copy_from(const VividVoxelEdits &p_other) {
     std::scoped_lock lock(mutex, p_other.mutex);
     prims = p_other.prims;
-    overrides = p_other.overrides;
+    overrides_ = p_other.overrides_;
     removed_ = p_other.removed_;
     removed_count = p_other.removed_count;
     layers_ = p_other.layers_;
@@ -683,17 +689,17 @@ int VividVoxelEdits::primitive_count() const {
 
 bool VividVoxelEdits::is_empty() const {
     std::lock_guard<std::mutex> lock(mutex);
-    return overrides.empty() && prims.empty() && removed().empty() && layers_->empty();
+    return overrides().empty() && prims.empty() && removed().empty() && layers_->empty();
 }
 
 int VividVoxelEdits::edit_count() const {
     std::lock_guard<std::mutex> lock(mutex);
-    return (int)(overrides.size() + prims.size() + removed_count + layer_count);
+    return (int)(overrides().size() + prims.size() + removed_count + layer_count);
 }
 
 void VividVoxelEdits::clear() {
     std::lock_guard<std::mutex> lock(mutex);
-    overrides.clear();
+    overrides_ = std::make_shared<Overrides>();
     prims.clear();
     removed_ = std::make_shared<Removed>();
     removed_count = 0;
@@ -749,14 +755,14 @@ inline bool finite3(const Vector3 &v) {
 std::vector<uint8_t> VividVoxelEdits::serialize() const {
     std::lock_guard<std::mutex> lock(mutex);
     std::vector<uint8_t> out(EDITS_HEADER_V5 + layer_count * EDITS_LAYER_RECORD + prims.size() * EDITS_PRIM_RECORD_V3 +
-                             overrides.size() * EDITS_RECORD + removed_count * EDITS_RUN_RECORD);
+                             overrides().size() * EDITS_RECORD + removed_count * EDITS_RUN_RECORD);
     uint8_t *p = out.data();
     put<uint32_t>(p, EDITS_MAGIC_V6);
     put<uint32_t>(p, 6u);
     put<float>(p, floor_y);
     put<double>(p, latest_time_);
     put<uint32_t>(p, (uint32_t)prims.size());
-    put<uint32_t>(p, (uint32_t)overrides.size());
+    put<uint32_t>(p, (uint32_t)overrides().size());
     put<uint32_t>(p, (uint32_t)removed_count);
     put<uint32_t>(p, (uint32_t)layer_count);
     for (const Primitive &q : prims) {
@@ -769,7 +775,7 @@ std::vector<uint8_t> VividVoxelEdits::serialize() const {
         put<int32_t>(p, q.bounds.max_voxel.x); put<int32_t>(p, q.bounds.max_voxel.y); put<int32_t>(p, q.bounds.max_voxel.z);
         put<double>(p, q.time);
     }
-    for (const auto &kv : overrides) {
+    for (const auto &kv : overrides()) {
         put<int64_t>(p, kv.first);
         put<float>(p, kv.second);
     }
@@ -861,13 +867,13 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
         loaded_prims.push_back(q);
     }
 
-    std::unordered_map<int64_t, float> loaded;
-    loaded.reserve(count);
+    const auto loaded = std::make_shared<Overrides>();
+    loaded->reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         const int64_t key = get<int64_t>(p);
         const float v = get<float>(p);
         if (!std::isfinite(v)) return false;
-        loaded[key] = v;
+        (*loaded)[key] = v;
     }
 
     std::vector<Run> runs(run_count);
@@ -898,7 +904,7 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
         push_span(s.first, s.second);
         if (s.second.solid) ceiling_y = std::max(ceiling_y, s.second.y1);
     }
-    overrides.swap(loaded);
+    overrides_ = loaded;
     prims.swap(loaded_prims);
     latest_time_ = latest;
     for (const Primitive &q : prims) latest_time_ = std::max(latest_time_, q.time);
@@ -1008,10 +1014,10 @@ void VividVoxelEdits::cut_column(int p_x, int p_z, std::vector<std::pair<int, in
     }
     const auto it = removed().find(column_key(p_x, p_z));
     if (it != removed().end()) for (const auto &r : it->second) take(r.y0, r.y1);
-    if (!overrides.empty() && r_runs.size() > 0) {
+    if (!overrides().empty() && r_runs.size() > 0) {
         for (int y = r_runs.back().second; y >= (int)std::floor(std::min(floor_y, 1e6f)); y--) {
-            const auto o = overrides.find(pack(p_x, y, p_z));
-            if (o != overrides.end() && o->second < 0.0f) take(y, y);
+            const auto o = overrides().find(pack(p_x, y, p_z));
+            if (o != overrides().end() && o->second < 0.0f) take(y, y);
         }
     }
     const auto put_down = layers_->find(column_key(p_x, p_z));
@@ -1061,11 +1067,12 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
     // Work on a snapshot: evaluating the brushes takes milliseconds, and the main thread waits on
     // this lock for every height it asks about.
     std::unique_lock<std::mutex> lock(mutex);
-    if (overrides.empty() && prims.empty() && removed().empty() && layers_->empty()) return;
+    if (overrides().empty() && prims.empty() && removed().empty() && layers_->empty()) return;
     const std::shared_ptr<const Layers> my_layers = layers_;
     const std::vector<Primitive> my_prims = prims;
     const std::shared_ptr<const Removed> my_removed = removed_;
-    if (overrides.empty()) lock.unlock();
+    const std::shared_ptr<const Overrides> my_overrides = overrides_;
+    lock.unlock();
 
     // Primitives: evaluate the SDF at every grid sample inside the primitive's lattice AABB, at
     // the grid's own resolution (any scale_xz — a coarse LOD grid gets exact values, not just
@@ -1122,12 +1129,11 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
         for (const Primitive &q : my_prims) if (q.shape == PRIM_BLADE) q.blade().flatten(p_density, p_size_xz, p_size_y, p_grid_origin, p_scale_xz);
     }
 
-    // Empty when the lock was let go above.
     // Iterating the SPARSE SET and projecting each edit into the grid, rather than walking the
     // grid and querying the map per sample. A chunk grid is ~200k samples; a crater is a few
     // hundred edits. Walking the grid would be three orders of magnitude more hash lookups for
     // the same result.
-    if (lock.owns_lock()) for (const auto &kv : overrides) {
+    for (const auto &kv : *my_overrides) {
         // Unpack. Must mirror pack() exactly.
         const int64_t k = kv.first;
         const int wx = (int)((k >> 42) & 0x1FFFFF) - (1 << 20);

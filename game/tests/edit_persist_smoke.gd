@@ -24,6 +24,12 @@ extends SceneTree
 ##          (voxel layer or heightmap) has its lowest vertex near the crater floor. Third arg
 ##          "hm" lowers depth_aware_distance so that chunk renders as HEIGHTMAP_ONLY. Fourth arg
 ##          "reload": no carve, the crater must come back from the saved edits.
+## dig:     the walk away from dug-up ground (SAVE-HITCH). Cuts 20 chunks behind the player full of
+##          holes, then walks along +X while it keeps digging underfoot, so each border crossed evicts
+##          a row of heavily edited chunks. Prints frame times of the walk; the cost of a pass is in [SLOW-STREAM], of
+##          one save in "[EDIT-PERSIST] saved". Run it with "quiet", on a clean world (cleanup).
+## seedhop: cuts, changes the seed in the same frame, cuts there, comes back: the first cut must be
+##          on the ground of its own world and nowhere else.
 ## shot:    rendered only. Lifts the camera above the player, looks out across the LOD
 ##          bands and saves logs/shot.png (visual check for cracks). Third arg: camera height.
 ## elements: the player's element list comes from data (5 spectrum .tres); casts one beam per
@@ -37,6 +43,10 @@ const WARMUP_FRAMES := 240
 const SETTLE_FRAMES := 120
 const WALK_SPEED := 12.0
 const WALK_SECONDS := 25.0
+const DIG_BRUSHES := 8500       # over 4 x 5 chunks: past MAX_PRIMITIVES in each, so they get baked
+const DIG_SETTLE := 3.0
+const DIG_SPEED := 24.0
+const DIG_WALK_SECONDS := 13.0  # ~9 borders
 
 var _mode := "carve"
 var _frame := 0
@@ -45,6 +55,12 @@ var _player: Node3D = null
 var _brushes_left := 0
 var _walk_time := 0.0
 var _floor_before := INF
+var _rng := RandomNumberGenerator.new()
+var _dug := 0
+var _dig_from := Vector3.ZERO
+var _dig_time := 0.0
+var _last_usec := 0
+var _frame_ms := PackedFloat32Array()
 var _probe := Vector3.ZERO  # first brush centre; the floor is probed here before and after
 
 # Terrain-layer (2) ray straight down at (x, z).
@@ -64,7 +80,7 @@ func _initialize() -> void:
 	if args.size() > 0:
 		_mode = args[0]
 	if _mode == "cleanup":
-		var removed := _remove_tree("user://saves/worlds/world_%d" % TEST_SEED)
+		var removed := _remove_tree("user://saves/worlds/world_%d" % TEST_SEED) + _remove_tree("user://saves/worlds/world_%d" % (TEST_SEED + 1))
 		print("SMOKE cleanup: removed %d file(s)" % removed)
 		quit(0)
 		return
@@ -184,6 +200,10 @@ func _process(delta: float) -> bool:
 			var ok := _probe != Vector3.ZERO and absf(after - (_probe.y - 2.5)) < 1.0
 			print("SMOKE burn %s floor %.2f -> %.2f" % ["PASS" if ok else "FAIL", _floor_before, after])
 			quit(0 if ok else 3)
+	elif _mode == "dig":
+		_dig(delta)
+	elif _mode == "seedhop":
+		_seedhop()
 	elif _mode == "walk":
 		if _frame >= WARMUP_FRAMES and _player:
 			_walk_time += delta
@@ -207,6 +227,67 @@ func _process(delta: float) -> bool:
 	elif _frame == WARMUP_FRAMES:
 		quit(0)
 	return false
+
+func _surface(x: float, z: float) -> float:
+	return float(_manager.call("get_biome_data").call("get_terrain_info", x, z)["height"])
+
+func _dig(delta: float) -> void:
+	if _frame < WARMUP_FRAMES: return
+	if _frame == WARMUP_FRAMES:
+		Engine.max_fps = 144 # headless frames would go by faster than the workers think
+		_rng.seed = 7
+		var cs := float(_manager.get("chunk_size"))
+		_dig_from = Vector3(floorf(_player.global_position.x / cs) + 0.5, 0.0, floorf(_player.global_position.z / cs) + 0.5) * cs
+	if _dug < DIG_BRUSHES:
+		var cs := float(_manager.get("chunk_size"))
+		var until := Time.get_ticks_usec() + 100000
+		while _dug < DIG_BRUSHES and Time.get_ticks_usec() < until:
+			var x := _dig_from.x - _rng.randf_range(0.5, 4.5) * cs # behind the player: the first rows to go
+			var z := _dig_from.z + _rng.randf_range(-2.5, 2.5) * cs
+			_manager.call("deform_sphere", Vector3(x, _surface(x, z) - _rng.randf_range(0.0, 3.0), z), 3.0)
+			_dug += 1
+		if _dug == DIG_BRUSHES: print("SMOKE dig: cut at t=%.1f s" % (Time.get_ticks_msec() / 1000.0))
+		_player.global_position = _dig_from + Vector3(0, _surface(_dig_from.x, _dig_from.z) + 1.0, 0)
+		return
+	_dig_time += delta
+	var walked := maxf(0.0, _dig_time - DIG_SETTLE)
+	var p := _dig_from + Vector3(DIG_SPEED * walked, 0, 0)
+	p.y = _surface(p.x, p.z) + 1.0
+	_player.global_position = p
+	_player.set("velocity", Vector3.ZERO)
+	var now := Time.get_ticks_usec()
+	if walked > 0.0:
+		if _last_usec > 0: _frame_ms.append((now - _last_usec) / 1000.0)
+		_last_usec = now
+		if _frame % 15 == 0: _manager.call("deform_sphere", p, 3.0)
+	if walked >= DIG_WALK_SECONDS:
+		_frame_ms.sort()
+		var n := _frame_ms.size()
+		print("SMOKE dig walk: %d frames, p50 %.1f p99 %.1f max %.1f ms, over 16.7 ms: %d, over 33 ms: %d" % [n, _frame_ms[n / 2],
+			_frame_ms[n * 99 / 100], _frame_ms[n - 1], n - _frame_ms.bsearch(16.7), n - _frame_ms.bsearch(33.0)])
+		quit(0)
+
+func _seedhop() -> void:
+	var y := func(): return float(_manager.call("ground_height", _probe.x, _probe.z))
+	if _frame == WARMUP_FRAMES:
+		_probe = _player.global_position
+		_probe.y = _surface(_probe.x, _probe.z)
+		_manager.call("deform_sphere", _probe, 4.0)
+		_floor_before = y.call()
+		_manager.set("seed", TEST_SEED + 1)
+	elif _frame == WARMUP_FRAMES + 60:
+		var clean := absf(y.call() - _surface(_probe.x, _probe.z)) < 0.1
+		_manager.call("deform_sphere", Vector3(_probe.x + 40.0, _surface(_probe.x + 40.0, _probe.z), _probe.z), 4.0)
+		_manager.set("seed", TEST_SEED)
+		if not clean:
+			print("SMOKE seedhop FAIL the cut followed into the other world")
+			quit(3)
+	elif _frame == WARMUP_FRAMES + 60 + SETTLE_FRAMES:
+		var back: float = y.call()
+		var other := absf(float(_manager.call("ground_height", _probe.x + 40.0, _probe.z)) - _surface(_probe.x + 40.0, _probe.z))
+		var ok := absf(back - _floor_before) < 0.1 and back < _probe.y - 3.0 and other < 0.1
+		print("SMOKE seedhop %s ground %.2f -> %.2f, back %.2f; the other world's cut here: %.2f m" % ["PASS" if ok else "FAIL", _probe.y, _floor_before, back, other])
+		quit(0 if ok else 3)
 
 # Lowest vertex Y, within p_radius (XZ) of p_at, over every VISIBLE MeshInstance3D under the
 # terrain manager (heightmap meshes and voxel layers alike).

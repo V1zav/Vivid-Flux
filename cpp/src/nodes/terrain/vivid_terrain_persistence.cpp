@@ -2,17 +2,21 @@
 #include "vivid_world_save_system.h"
 #include "vivid_sparse_voxel_chunk.h"
 #include "../../core/vivid_log.h"
+#include "../../core/vivid_profiler.h"
 
 #include <climits>
 
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/worker_thread_pool.hpp>
 
 #include <cstring>
 
 using namespace godot;
 
 VividTerrainPersistence::VividTerrainPersistence() {}
+
+VividTerrainPersistence::~VividTerrainPersistence() { _finish_write(true); }
 
 void VividTerrainPersistence::init(VividWorldSaveSystem *p_save_system) {
     save_system_ref = p_save_system;
@@ -123,10 +127,23 @@ constexpr uint32_t MAX_EDIT_BLOB = 64u * 1024u * 1024u;
 constexpr uint32_t LATEST_EDITS = 6;
 } // namespace
 
-bool VividTerrainPersistence::_write(int seed, const Vector2i &coords, Store &r_store) {
-    const uint32_t revision = r_store.edits->revision();
-    const std::vector<uint8_t> raw = r_store.edits->serialize();
-    if (!save_system_ref || raw.empty() || raw.size() > MAX_EDIT_BLOB) return false;
+std::unique_ptr<VividTerrainPersistence::Write> VividTerrainPersistence::_snapshot(int seed, const Vector2i &coords, Store &r_store) const {
+    auto w = std::make_unique<Write>();
+    w->coords = coords;
+    w->path = save_system_ref->voxel_deltas_path(seed, coords);
+    w->edits.copy_from(*r_store.edits);
+    w->revision = w->edits.revision();
+    r_store.written_usec = vivid_prof::now_usec();
+    return w;
+}
+
+void VividTerrainPersistence::_run_write(void *p_write) {
+    Write &w = *static_cast<Write *>(p_write);
+    const uint64_t t0 = vivid_prof::now_usec();
+    const std::vector<uint8_t> raw = w.edits.serialize();
+    w.edits.clear(); // the next cut must not copy what only this snapshot still shares
+    if (raw.empty() || raw.size() > MAX_EDIT_BLOB) return;
+    const uint64_t t1 = vivid_prof::now_usec();
 
     PackedByteArray plain;
     plain.resize((int64_t)raw.size());
@@ -138,36 +155,57 @@ bool VividTerrainPersistence::_write(int seed, const Vector2i &coords, Store &r_
     const uint32_t raw_size = (uint32_t)raw.size();
     std::memcpy(file.ptrw(), &raw_size, 4);
     std::memcpy(file.ptrw() + 4, packed.ptr(), (size_t)packed.size());
+    const uint64_t t2 = vivid_prof::now_usec();
 
-    const bool ok = save_system_ref->save_voxel_deltas(seed, coords, file);
-    if (ok) r_store.saved_revision = revision;
-    VIVID_LOG("[EDIT-PERSIST] save chunk ", coords, ok ? " ok " : " FAILED ", (int64_t)raw.size(),
-              " -> ", file.size(), " bytes");
-    return ok;
+    w.ok = !packed.is_empty() && VividWorldSaveSystem::replace_file(w.path, file);
+    VIVID_LOG_WORKER("[EDIT-PERSIST] saved chunk (%d, %d) %s %d -> %d bytes, serialize %.2f zstd %.2f disk %.2f ms",
+                     w.coords.x, w.coords.y, w.ok ? "ok" : "FAILED", (int)raw.size(), (int)file.size(), (double)(t1 - t0) / 1000.0,
+                     (double)(t2 - t1) / 1000.0, (double)(vivid_prof::now_usec() - t2) / 1000.0);
 }
 
-void VividTerrainPersistence::save_edits(int seed, const Vector2i &coords) {
-    if (stores_seed != seed || !stores.has(coords)) return;
-    Store &s = stores[coords];
-    if (s.edits->revision() != s.saved_revision) _write(seed, coords, s);
+void VividTerrainPersistence::_accept_write(const Write &p_write) {
+    if (!p_write.ok) VIVID_ERR("[EDIT-PERSIST] chunk ", p_write.coords, ": cannot write ", p_write.path);
+    else if (stores.has(p_write.coords)) stores[p_write.coords].saved_revision = p_write.revision;
 }
 
-void VividTerrainPersistence::save_all_edits(int seed) {
-    if (stores_seed != seed) return;
-    for (KeyValue<Vector2i, Store> &pair : stores)
-        if (pair.value.edits->revision() != pair.value.saved_revision) _write(seed, pair.key, pair.value);
+void VividTerrainPersistence::_finish_write(bool p_wait) {
+    if (!writing) return;
+    WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+    if (!p_wait && !pool->is_task_completed(writing_task)) return;
+    pool->wait_for_task_completion(writing_task);
+    const std::unique_ptr<Write> done = std::move(writing);
+    _accept_write(*done);
 }
 
 void VividTerrainPersistence::save_some_edits(int seed) {
-    if (stores_seed != seed) return;
+    _finish_write(false);
+    if (writing || stores_seed != seed || !save_system_ref) return;
+    const uint64_t now = vivid_prof::now_usec();
+    KeyValue<Vector2i, Store> *next = nullptr;
     for (KeyValue<Vector2i, Store> &pair : stores) {
-        if (pair.value.edits->revision() == pair.value.saved_revision || pair.value.edits.use_count() > 1) continue; // a node saves its own
-        _write(seed, pair.key, pair.value);
-        return;
+        const Store &s = pair.value;
+        if (s.written_usec != 0 && now - s.written_usec < REWRITE_PERIOD_USEC) continue;
+        if (next && next->value.written_usec <= s.written_usec) continue;
+        if (s.edits->revision() != s.saved_revision) next = &pair;
+    }
+    if (!next) return;
+    writing = _snapshot(seed, next->key, next->value);
+    writing_task = WorkerThreadPool::get_singleton()->add_native_task(&VividTerrainPersistence::_run_write, writing.get(), true);
+}
+
+void VividTerrainPersistence::save_all_edits(int seed) {
+    _finish_write(true);
+    if (stores_seed != seed || !save_system_ref) return;
+    for (KeyValue<Vector2i, Store> &pair : stores) {
+        if (pair.value.edits->revision() == pair.value.saved_revision) continue;
+        const std::unique_ptr<Write> w = _snapshot(seed, pair.key, pair.value);
+        _run_write(w.get());
+        _accept_write(*w);
     }
 }
 
 void VividTerrainPersistence::forget_edits() {
+    _finish_write(true);
     stores.clear();
     edited_chunks_loaded = false;
 }
@@ -190,6 +228,7 @@ std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::loaded_edits_of(int se
 
 std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::edits_of(int seed, const Vector2i &coords, bool p_create, int chunk_size) {
     if (stores_seed != seed) {
+        _finish_write(true);
         stores.clear();
         stores_seed = seed;
     }

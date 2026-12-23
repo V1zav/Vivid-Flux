@@ -617,9 +617,9 @@ void VividTerrainManager::_do_deferred_update() {
         }
 
         VIVID_LOG("[BIOME] Biome hash CHANGED → deleting world folder (seed ", seed, ")");
+        persistence.forget_edits(); // first: a write still running would bring the folder back
         save_system->delete_world_folder(seed);
         persistence.drop_save_jobs(seed); // heights of the old shape
-        persistence.forget_edits();
     }
     {
         std::lock_guard<std::mutex> lock(heightmap_cache_mutex);

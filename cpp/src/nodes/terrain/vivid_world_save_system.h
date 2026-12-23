@@ -168,8 +168,13 @@ public:
     // ===== VOXEL SAVE/LOAD (binary + compression) =====
     
     // Правки игрока (EDIT-PERSIST): world_dir/voxel_deltas/chunk_{x}_{z}.delta.
-    // Байты непрозрачны для save system: формат и сжатие — VividTerrainPersistence::save_voxel_edits.
-    bool save_voxel_deltas(int64_t seed, const Vector2i &coords, const PackedByteArray &compressed_deltas);
+    // Байты непрозрачны для save system: формат, сжатие и очередь записи — VividTerrainPersistence.
+    // Абсолютный путь: его же берёт воркер, который пишет файл.
+    String voxel_deltas_path(int64_t seed, const Vector2i &coords) const;
+    // The file is either the old one or the new one, never a half of it: written next to it and
+    // renamed over it. (A power cut may still lose it: nothing forces the disk's own cache out.)
+    // Plain C++ and no io_mutex, so a worker may call it; one writer per file is the caller's job.
+    static bool replace_file(const String &p_path, const PackedByteArray &p_data);
     
     // PROFESSIONAL NOTE: Загружает воксельные дельты для чанка
     // Возвращает пустой PackedByteArray если файл не существует

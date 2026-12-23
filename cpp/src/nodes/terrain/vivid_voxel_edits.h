@@ -366,7 +366,11 @@ private:
     static float with_layers(const std::vector<Span> &p_spans, const std::vector<Primitive> &p_prims,
                              const Vector3 &p_at, float p_base);
 
-    std::unordered_map<int64_t, float> overrides;
+    // Baked samples. Shared between copies like Removed: a dug-up chunk has tens of thousands.
+    using Overrides = std::unordered_map<int64_t, float>;
+    std::shared_ptr<Overrides> overrides_ = std::make_shared<Overrides>();
+    const Overrides &overrides() const { return *overrides_; }
+    Overrides &overrides_for_write(); // caller holds the lock
     // Tracked incrementally rather than scanned: apply_to_grid already walks the whole map, and
     // the sampler asks for this on every remesh. Lowered both by this chunk's own carves and by
     // require_floor_y() for a neighbour's -- see the GRID FLOOR note above.

@@ -6,6 +6,7 @@
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/input_map.hpp>
+#include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 
@@ -18,7 +19,9 @@
 #include "../data/elements/vivid_spell_filter.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
+#include "../nodes/terrain/vivid_terrain_persistence.h"
 #include "../nodes/terrain/vivid_voxel_edits.h"
+#include "../nodes/terrain/vivid_world_save_system.h"
 
 #include <godot_cpp/core/class_db.hpp>
 
@@ -60,6 +63,112 @@ Grid plane_grid(int p_sx, int p_sy, float p_h) {
 }
 
 // ---------------------------------------------------------------- VividVoxelEdits
+
+// COW-EDITS: a snapshot shares the baked samples and must not see what is cut after it.
+void test_edits_snapshot() {
+    VividVoxelEdits live, copy;
+    live.carve_sphere(Vector3(8, 8, 8), 3.0f);
+    live.bake_primitives();
+    copy.copy_from(live);
+    const std::vector<uint8_t> before = copy.serialize();
+    live.carve_sphere(Vector3(20, 8, 20), 3.0f);
+    live.bake_primitives();
+    check(copy.revision() != live.revision() && copy.serialize() == before, "edits.snapshot_keeps_its_samples");
+    check(live.edit_count() == 2 * copy.edit_count(), "edits.live_store_goes_on");
+    const int count = live.edit_count();
+    copy.clear();
+    check(live.edit_count() == count, "edits.cleared_snapshot_leaves_the_store");
+}
+
+// SAVE-WORKER, against real files in the folders of two throwaway worlds.
+void test_edit_saving() {
+    const int A = 990000001, B = 990000002, CS = 32;
+    const Vector2i at(3, -2), other(4, -2);
+    VividWorldSaveSystem *disk = memnew(VividWorldSaveSystem);
+    const auto wipe = [&](int seed) {
+        const String world = disk->get_world_dir(seed), dir = world + String("voxel_deltas");
+        if (DirAccess::dir_exists_absolute(dir)) {
+            const PackedStringArray files = DirAccess::get_files_at(dir);
+            for (int64_t i = 0; i < files.size(); i++) DirAccess::remove_absolute(dir.path_join(files[i]));
+            DirAccess::remove_absolute(dir);
+        }
+        DirAccess::remove_absolute(world);
+    };
+    const auto cut = [&](VividTerrainPersistence &p, int seed, const Vector2i &c, float y) {
+        p.edits_of(seed, c, true, CS)->carve_sphere(Vector3(c.x * CS + 16.0f, y, c.y * CS + 16.0f), 3.0f);
+        p.mark_edited(seed, c);
+    };
+    // Brushes of the chunk as a fresh start would find them, -1 = no file.
+    const auto saved = [&](int seed, const Vector2i &c) {
+        VividTerrainPersistence fresh;
+        fresh.init(disk);
+        const std::shared_ptr<VividVoxelEdits> e = fresh.edits_of(seed, c, false, CS);
+        return e ? e->primitive_count() : -1;
+    };
+    wipe(A);
+    wipe(B);
+    {
+        VividTerrainPersistence p;
+        p.init(disk);
+        cut(p, A, at, 10.0f);
+        p.save_some_edits(A);
+        cut(p, A, at, 20.0f); // while the first state is on its way
+        p.save_all_edits(A);
+        check(saved(A, at) == 2, "save.newest_state_wins");
+
+        cut(p, A, at, 30.0f);
+        cut(p, A, other, 10.0f);
+        for (int i = 0; i < 2000 && saved(A, other) < 0; i++) {
+            p.save_some_edits(A);
+            OS::get_singleton()->delay_usec(1000);
+        }
+        p.save_some_edits(A);
+        check(saved(A, other) == 1 && saved(A, at) == 2, "save.same_chunk_waits_its_period");
+
+        cut(p, A, other, 20.0f);
+        p.save_all_edits(A);
+        check(saved(A, at) == 3 && saved(A, other) == 2, "save.all_waits_for_nothing");
+        check(DirAccess::get_files_at(disk->get_world_dir(A) + String("voxel_deltas")).size() == 2, "save.no_temporary_files_left");
+    }
+    {
+        VividTerrainPersistence p;
+        p.init(disk);
+        const Vector2i third(9, 9);
+        cut(p, A, third, 10.0f);
+        p.save_some_edits(A);
+        cut(p, B, at, 10.0f); // the seed changes under a running write
+        p.save_all_edits(B);
+        check(saved(A, third) == 1 && saved(B, third) == -1 && saved(B, at) == 1, "save.write_stays_in_its_world");
+
+        cut(p, B, third, 10.0f);
+        cut(p, B, other, 10.0f);
+        p.save_some_edits(B);
+        p.forget_edits();
+        wipe(B);
+        p.save_some_edits(B);
+        p.save_all_edits(B);
+        OS::get_singleton()->delay_usec(30000);
+        check(!DirAccess::dir_exists_absolute(disk->get_world_dir(B)), "save.deleted_world_stays_deleted");
+    }
+    {
+        VividTerrainPersistence p;
+        p.init(disk);
+        const Vector2i blocked(7, 7);
+        const String path = disk->voxel_deltas_path(B, blocked);
+        cut(p, B, blocked, 10.0f);
+        DirAccess::make_dir_recursive_absolute(path); // nothing can be renamed over a folder
+        p.save_some_edits(B);
+        p.edits_of(B, blocked, true, CS);
+        OS::get_singleton()->delay_usec(200000);
+        p.save_some_edits(B); // takes in the failure
+        DirAccess::remove_absolute(path);
+        p.save_all_edits(B);
+        check(saved(B, blocked) == 1, "save.failed_write_is_tried_again");
+    }
+    wipe(A);
+    wipe(B);
+    memdelete(disk);
+}
 
 void test_edits_basic() {
     VividVoxelEdits e;
@@ -958,6 +1067,8 @@ int VividSelfTest::run() {
     test_edits_floor_revision();
     test_blocks();
     test_edits_serialize();
+    test_edits_snapshot();
+    test_edit_saving();
     test_edits_primitives();
     test_surface_nets_plane();
     test_surface_nets_bricks_match_full();
