@@ -342,6 +342,40 @@ void test_blocks() {
     for (size_t i = 2; i < alone.size(); i += 3) lowest = MIN(lowest, alone[i].origin.y);
     std::snprintf(buf, sizeof(buf), "top of the lowest tower at %.2f m", lowest);
     check(alone == shared && lowest > 19.5f, "blocks.threads_change_nothing", buf);
+
+    // BEND: a sheet of rock pushed over a cliff breaks when 3 x density x g x L^2 / h passes its strength,
+    // one that hangs from the sky never.
+    {
+        const auto snaps = [&](const Vector3 &h, float over, bool falls, float &r_load) {
+            Shape s = box(h, 2.0f);
+            for (Point &p : s.points) { // a point on the rim stands for half a patch, or the rim bears too much
+                p.area = 4.0f;
+                for (int k = 0; k < 3; k++) if (std::abs(p.normal[k]) < 0.5f && std::abs(p.at[k]) > h[k] - 0.01f) p.area *= 0.5f;
+            }
+            std::vector<Vector3> cubes;
+            for (float x = -h.x + 0.5f; x < h.x; x += 1.0f) for (float y = -h.y + 0.5f; y < h.y; y += 1.0f) for (float z = -h.z + 0.5f; z < h.z; z += 1.0f) cubes.push_back(Vector3(x, y, z));
+            cut_up(cubes, s);
+            Block b = block(s, h, Transform3D(Basis(), Vector3(-h.x + over, h.y + (falls ? 50.0f : 0.0f), 0)), 0.6f, 1e9f, 2);
+            b.strength = 1.5e6f; // rock, as in the game
+            std::vector<Block *> all{ &b };
+            bool gave = false;
+            r_load = 0.0f;
+            for (int i = 0; i < 90; i++) {
+                step(all, [](const Vector3 &p) { return CLAMP((p.x < 0.0f ? 0.0f : -100.0f) - p.y, -3.0f, 3.0f); }, [](const Vector3 &) { return Ground{ 0.6f, 1e9f }; }, 1.0f / 60.0f);
+                gave = gave || b.snapped >= 0;
+                for (size_t k = 0; k < b.bend.size(); k++) r_load = MAX(r_load, std::abs(b.bend[k].dot(s.sections[k].axis[1])) / s.sections[k].bears[0]);
+            }
+            return gave;
+        };
+        const Vector3 sheet(20, 1, 8); // 2 m thick
+        // Bears up to 5.1 m. Its points are 2 m apart: 1.9 out is 2 m from the last one that is borne, 7.9 is 8.
+        const auto formula = [&](float l) { return 3.0f * 2600.0f * G * l * l / 2.0f; };
+        float held = 0.0f, broke = 0.0f, fell = 0.0f, thick = 0.0f;
+        const bool ok = !snaps(sheet, 1.9f, false, held) & snaps(sheet, 7.9f, false, broke) & !snaps(sheet, 0.0f, true, fell) & !snaps(Vector3(20, 10, 8), 7.9f, false, thick);
+        const float should = formula(8.0f);
+        std::snprintf(buf, sizeof(buf), "MPa: 2 m out %.2f (should %.2f), 8 m out %.2f (should %.2f), falling %.3f, thick %.2f", held / 1e6f, formula(2.0f) / 1e6f, broke / 1e6f, should / 1e6f, fell / 1e6f, thick / 1e6f);
+        check(ok && std::abs(broke - should) < 0.15f * should, "blocks.sheet_snaps_over_a_cliff", buf);
+    }
 }
 
 void test_edits_serialize() {
@@ -643,6 +677,28 @@ void test_edits_primitives() {
         }
         std::snprintf(buf, sizeof(buf), "lost %.3f, steepest %.2f, lowest %.2f", sum, steep, low);
         check(!moving && std::abs(sum) < 0.01 && steep < 1.1f && low >= 1.99f && low < 5.0f, "statics.slump", buf);
+    }
+    // COHESION: a vertical wall stands to 4c/g tan(45 + f/2) (Rankine), and any slope of friction alone.
+    {
+        using namespace vivid_statics;
+        const float grip = 7.65f, slope = std::tan(Math::deg_to_rad(42.0f)), most = grip * std::tan(Math::deg_to_rad(45.0f + 21.0f));
+        check(stands(grip, slope, 0.99f * most, 1e-3f) && !stands(grip, slope, 1.01f * most, 1e-3f) && stands(grip, slope, 100.0f, 100.0f / slope + 0.1f) &&
+              !stands(0.0f, slope, 2.0f, 1.0f), "statics.culmann");
+        const auto trench = [&](float p_deep, float &r_moved) { // 3 m wide, soil all the way down
+            const auto column = [&](int x, int z) { (void)z; Soil c; c.natural = 0.0f; c.top = std::abs(x) <= 1 ? -p_deep : 0.0f; c.hard = -60.0f; c.slope = slope; c.grip = grip; c.whole = c.top; return c; };
+            SoilMap soil;
+            std::vector<int64_t> open;
+            for (int z = 0; z < 6; z++) { open.push_back(soil_key(-2, z)); open.push_back(soil_key(2, z)); }
+            slump(soil, open, 80, column);
+            double sum = 0.0;
+            r_moved = 0.0f;
+            for (const auto &c : soil) { sum += (double)c.second.top - c.second.was; r_moved = std::max(r_moved, std::abs(c.second.top - c.second.was)); }
+            return std::abs(sum) < 0.01;
+        };
+        float shallow = 0.0f, deep = 0.0f;
+        const bool kept = trench(12.0f, shallow) & trench(30.0f, deep);
+        std::snprintf(buf, sizeof(buf), "12 m moved %.2f, 30 m moved %.2f", shallow, deep);
+        check(kept && shallow == 0.0f && deep > 2.0f, "statics.trench_stands", buf);
     }
     // SEAM-HEAL: a brush that only the neighbour has recorded.
     VividEditBounds left, right, left_own;

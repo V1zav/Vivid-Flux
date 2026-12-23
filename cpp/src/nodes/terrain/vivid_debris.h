@@ -5,6 +5,7 @@
 #include "vivid_voxel_edits.h"
 #include "../../data/resources/vivid_ground_material.h"
 
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/physics_material.hpp>
 #include <godot_cpp/classes/rigid_body3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
@@ -105,6 +106,9 @@ private:
     // any body in it twitches: 48 stacked pieces cost 5-20 ms per physics step, for good.
     // LANDING: a big piece that hits the ground hard breaks. How hard: stronger and smaller ones bear more.
     static constexpr int CRACK_SAMPLES = 60, BRUSH_CRACK = -1;
+    // BEND: ground bears a quick blow better than a load that stays; and a piece is a few big shards, never a cloud.
+    static constexpr float SNAP_STRENGTH = 1.5f, SNAP_PAUSE = 0.35f;
+    static constexpr int SNAP_SHARDS = 10;
     static constexpr float SETTLE_SPEED = 0.25f, SETTLE_SPIN = 0.1f, SETTLE_SECONDS = 0.6f;
     static constexpr float BLOCK_STILL = 0.06f; // m/s, of its furthest point
     static constexpr float BLOCK_PATIENCE = 4.0f; // seconds awake after which a block may rest though it creeps a little; three times that at most
@@ -150,6 +154,7 @@ private:
         PackedVector2Array cut;
         PackedFloat32Array rest;              // world position at rest, for the shader
         PackedInt32Array indices;
+        Ref<ArrayMesh> look;                  // made by the worker: nobody else knows it yet
         std::vector<PackedVector3Array> hulls;
         std::shared_ptr<const vivid_blocks::Shape> block; // only a big one has it
         std::shared_ptr<const Solid> solid;
@@ -289,6 +294,7 @@ private:
     // What the blows do to a body here: velocity and spin. False if it is not worth waking it.
     static bool _thrown(const std::vector<VividBlow> &p_blows, const Vector3 &p_at, float p_mass, float p_radius, float p_softness, Vector3 &r_velocity, Vector3 &r_spin);
     static float _crack_speed(const Piece &p_piece);
+    void _snap(Piece &p_piece, RigidBody3D *p_body, int p_section);
     bool _seen(const Piece &p_piece) const; // could the player see it go?
     bool _in_ground(const RigidBody3D *p_body) const;
     bool _supported(const Piece &p_piece, RigidBody3D *p_body) const;
@@ -325,10 +331,11 @@ private:
     std::vector<Region> pending;
     std::vector<std::vector<VividVoxelEdits::Layer>> slides; // steps of a slump still to be shown
     float slide_wait = 0.0f;
-    static constexpr float SLIDE_STEP = 0.12f; // seconds
+    static constexpr float SLIDE_STEP = 0.2f; // seconds; a bank of ten metres takes a second and a half to come down
     std::vector<Piece> pieces;
     std::vector<Built> spawning; // found, not all in the world yet; the ground keeps them till then
     size_t spawn_next = 0;
+    int spawn_waited = 0, struck_waited = 0, stamped_waited = 0, ground_waited = 0; // FRAME-SHARE
     std::vector<uint64_t> fresh; // bodies of `spawning`, to be told what to wait for
     uint64_t last_tick = 0;
     std::vector<Ground> grounds;

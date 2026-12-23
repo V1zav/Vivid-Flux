@@ -44,6 +44,7 @@
 //   into it (bounded apply cost: sum of brush volumes instead of an unbounded list).
 //   At scale 1 both representations give identical grids (unit test edits.bake_equivalent).
 
+#include "vivid_column_table.h"
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/basis.hpp>
@@ -340,9 +341,8 @@ private:
     struct Gone { int32_t y0, y1; float time; };
     // column -> [y0, y1]. Shared between copies and cloned on write: a worker's snapshot of a
     // felled hill is thousands of columns, taken on the main thread.
-    using Removed = std::unordered_map<int64_t, std::vector<Gone>>;
-    std::shared_ptr<Removed> removed_ = std::make_shared<Removed>();
-    const Removed &removed() const { return *removed_; }
+    using Removed = ColumnTable<Gone>;
+    Removed removed_;
     size_t removed_count = 0;
     bool add_run(const Run &p_run, float p_time); // caller holds the lock
 
@@ -355,13 +355,12 @@ private:
         }
     };
     // Oldest first within a column. Shared between copies like Removed.
-    using Layers = std::unordered_map<int64_t, std::vector<Span>>;
-    std::shared_ptr<Layers> layers_ = std::make_shared<Layers>();
+    using Layers = ColumnTable<Span>;
+    Layers layers_;
     size_t layer_count = 0;
     float ceiling_y = -3.4028235e38f;
     static constexpr size_t MAX_SPANS = 64; // per column; past it the oldest go
-    std::vector<Span> &spans_for_write(int64_t p_key); // caller holds the lock
-    void push_span(int64_t p_key, const Span &p_span); // keeps the order of time
+    void push_span(int64_t p_key, const Span &p_span); // keeps the order of time; caller holds the lock
     // Density at a point where everything but the layers left p_base.
     static float with_layers(const std::vector<Span> &p_spans, const std::vector<Primitive> &p_prims,
                              const Vector3 &p_at, float p_base);

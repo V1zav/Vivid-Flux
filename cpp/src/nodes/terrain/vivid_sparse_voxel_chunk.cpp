@@ -770,6 +770,10 @@ bool VividSparseVoxelChunk::commit_collider(ColliderPlan &p_plan) {
 
     PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
     _ensure_collision_body();
+    // In a space the engine puts the whole compound together again for every single shape changed. Out of
+    // it nothing happens until it comes back: once, however many bricks.
+    const RID space = p_plan.bricks.size() + p_plan.removals.size() > 1 ? ps->body_get_space(collision_body) : RID();
+    if (space.is_valid()) ps->body_set_space(collision_body, RID());
     for (int64_t key : p_plan.removals) _remove_brick_shape(key);
     for (size_t i = 0; i < p_plan.bricks.size(); i++) {
         const int64_t key = p_plan.bricks[i].first;
@@ -787,6 +791,7 @@ bool VividSparseVoxelChunk::commit_collider(ColliderPlan &p_plan) {
             shape_keys.push_back(key);
         }
     }
+    if (space.is_valid()) ps->body_set_space(collision_body, space);
     p_plan.built.clear(); // ownership moved to this chunk
     if (terrain_manager) {
         terrain_manager->report_collision_rebuild(chunk_coords, p_plan.build_usec, p_plan.face_count);

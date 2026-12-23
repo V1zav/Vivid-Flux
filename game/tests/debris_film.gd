@@ -14,6 +14,7 @@ const SETTLE_WAIT := 1.5
 const KINDS := {"soil": 0, "rock": 1, "basalt": 2, "ice": 3, "dust": 5}
 
 var _args := {}
+var _hands
 var _m: Node
 var _p: CharacterBody3D
 var _cams: Array[Camera3D] = []
@@ -95,6 +96,9 @@ func _run() -> void:
 	_find_side()
 	_p.global_position = _hill + Vector3(0, 30, 0)
 	_p.set_process_input(false)
+	_hands = load("res://tests/hands.gd").new(root, _p, func():
+		_p.call("set_observer", false)
+		_p.get_node("PlayerCamera").make_current())
 	for n in _all(scene):
 		if n is CanvasLayer: n.visible = false
 	_add_cameras()
@@ -102,7 +106,7 @@ func _run() -> void:
 	_aim()
 	var wait := Time.get_ticks_msec() + 9000 # colliders of 5 x 5 chunks
 	while Time.get_ticks_msec() < wait:
-		_p.global_position = _hill + Vector3(0, 30, 0)
+		if not _hands.taken: _p.global_position = _hill + Vector3(0, 30, 0)
 		_p.velocity = Vector3.ZERO
 		await process_frame
 		Engine.max_fps = 0 if _perf else 60 # the settings menu has its own opinion
@@ -253,6 +257,12 @@ func _plan(what: String) -> void:
 		"topflat": # the wide level cut (N)
 			_focus = _hill - Vector3(0, 3, 0)
 			_blade(0.3, _hill - Vector3(0, 6, 0), Vector2(75, 75), Basis(), side * 3e8)
+		"sheets": # level cuts one under another: slices two metres thick, pushed off sideways
+			_focus = _hill - Vector3(0, 6, 0) + side * 8.0
+			_dist = 60.0
+			_high = 22.0
+			for i in 3: _blade(0.3 + i * 2.5, _hill - Vector3(0, 5.0 + 2.0 * i, 0), Vector2(75, 75), Basis(), side * 1.5e7)
+			_limit = 14.0
 		"rapid": # what a player with a beam does: rows of three, twice a second
 			for i in 8:
 				var d := 13.0 - 1.4 * i

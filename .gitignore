@@ -4,6 +4,7 @@ game/bin/
 game/*.log
 game/*.pck
 game/export_presets.cfg
+game/override.cfg
 game/**/*.import
 game/.godot/imported/
 

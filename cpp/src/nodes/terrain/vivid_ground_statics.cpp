@@ -125,6 +125,14 @@ std::vector<int> broken_parts(const std::vector<Slab> &p_slabs, std::vector<Join
     return part;
 }
 
+bool stands(float p_grip, float p_slope, float p_drop, float p_dist) {
+    if (p_drop <= p_slope * p_dist) return true;
+    // Culmann: H = 4c/g sin(b) cos(f) / (1 - cos(b - f)), b the slope of the face, f the angle of friction.
+    const float face = std::sqrt(p_drop * p_drop + p_dist * p_dist), sin_b = p_drop / face, cos_b = p_dist / face;
+    const float cos_f = 1.0f / std::sqrt(1.0f + p_slope * p_slope), sin_f = p_slope * cos_f;
+    return p_drop * (1.0f - cos_b * cos_f - sin_b * sin_f) <= p_grip * sin_b * cos_f;
+}
+
 bool slump(SoilMap &r_soil, std::vector<int64_t> &r_open, int p_passes, const std::function<Soil(int, int)> &p_column) {
     // Eight ways and all columns at once: one after another, or four ways only, it runs down in ribs.
     static const int STEP[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } };
@@ -146,7 +154,25 @@ bool slump(SoilMap &r_soil, std::vector<int64_t> &r_open, int p_passes, const st
         moves.clear();
         for (const int64_t key : r_open) {
             const int x = (int)(key >> 32), z = (int)(int32_t)(uint32_t)key;
-            const Soil from = cell(x, z);
+            const Soil &from = cell(x, z);
+            if (from.grip > 0.0f && from.top > from.hard + 0.02f)
+                for (int k = 0; k < 8; k++)
+                    for (const int far : { 1, 2, 4, 8, 16 }) {
+                        const Soil toe = cell(x + STEP[k][0] * far, z + STEP[k][1] * far);
+                        const float unit = k < 4 ? 1.0f : 1.41421356f, dist = unit * (float)far, drop = from.top - toe.top;
+                        if (drop <= std::abs(from.natural - toe.natural) + 0.05f || stands(from.grip, from.slope, drop, dist)) continue;
+                        // The wedge above the plane halfway between the face and the angle of friction.
+                        const float steep = std::tan(0.5f * (std::atan2(drop, dist) + std::atan(from.slope)));
+                        for (int i = 1; i <= 48; i++) {
+                            const int wx = x + STEP[k][0] * (far - i), wz = z + STEP[k][1] * (far - i);
+                            Soil &c = cell(wx, wz);
+                            const float plane = std::max(c.hard, toe.top + unit * (float)i * steep);
+                            if (plane >= c.top) { if (i > far) break; continue; }
+                            if (plane >= c.whole - 0.02f) continue;
+                            c.whole = plane;
+                            wake(wx, wz);
+                        }
+                    }
             float over[8], all = 0.0f, most = 0.0f;
             for (int k = 0; k < 8; k++) {
                 const Soil &to = cell(x + STEP[k][0], z + STEP[k][1]);
@@ -156,7 +182,7 @@ bool slump(SoilMap &r_soil, std::vector<int64_t> &r_open, int p_passes, const st
                 all += over[k];
                 most = std::max(most, over[k]);
             }
-            const float run = std::min(from.top - from.hard, 0.4f * most);
+            const float run = std::min(from.top - (from.grip > 0.0f ? std::max(from.hard, from.whole) : from.hard), 0.4f * most);
             if (run <= 0.02f) continue;
             for (int k = 0; k < 8; k++)
                 if (over[k] > 0.0f) moves.push_back({ key, soil_key(x + STEP[k][0], z + STEP[k][1]), run * over[k] / all });

@@ -128,8 +128,11 @@ void VividFarTerrain::_build(void *p_userdata) {
         arrays[Mesh::ARRAY_TEX_UV] = pack<PackedVector2Array>(s.uv);
         arrays[Mesh::ARRAY_COLOR] = t->biome->cover_colors(vertices, 0.0f, 0.0f);
         arrays[Mesh::ARRAY_INDEX] = pack<PackedInt32Array>(s.idx);
+        Ref<ArrayMesh> mesh; // packed here: 5-7 ms the main thread does not pay
+        mesh.instantiate();
+        mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
         std::lock_guard<std::mutex> lock(mgr->far_terrain.result_mutex);
-        mgr->far_terrain.result = arrays;
+        mgr->far_terrain.result = mesh;
         mgr->far_terrain.result_ready = true;
     }
     vivid_log::write_fmt(vivid_log::LEVEL_INFO, "[FAR] shell of %d vertices, %d edited chunk(s), %.1f ms on a worker",
@@ -164,12 +167,12 @@ void VividFarTerrain::_request(const Vector2i &p_center) {
 }
 
 void VividFarTerrain::_apply() {
-    Array arrays;
+    Ref<ArrayMesh> mesh;
     {
         std::lock_guard<std::mutex> lock(result_mutex);
         if (!result_ready) return;
-        arrays = result;
-        result = Array();
+        mesh = result;
+        result.unref();
         result_ready = false;
     }
     in_flight = false;
@@ -192,9 +195,6 @@ void VividFarTerrain::_apply() {
         // light would come through the hollow side.
         manager->add_child(instance);
     }
-    Ref<ArrayMesh> mesh;
-    mesh.instantiate();
-    mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
     instance->set_mesh(mesh);
     shown_stamp = building_stamp;
 }
@@ -229,7 +229,7 @@ void VividFarTerrain::_update_mask() {
 void VividFarTerrain::process(const Vector3 &p_player_pos) {
     if (manager->shutting_down.load() || manager->biome_data.is_null() || p_player_pos == Vector3()) return;
     VIVID_PROF_SCOPE(FAR_SHELL);
-    if (in_flight) _apply();
+    if (in_flight && manager->take_turn(waited)) _apply();
     if (instance) _update_mask();
     if (!to_load.empty()) { // a file or two a frame; when all are read the shell is built again
         const uint64_t t0 = vivid_prof::now_usec();

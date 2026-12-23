@@ -1,7 +1,9 @@
 #include "vivid_blocks.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <map>
 #include <numeric>
 
 using godot::Basis;
@@ -15,6 +17,8 @@ constexpr float SLOP = 0.05f, EASE = 0.4f, LOOSE = 0.1f; // an overlap that shou
 constexpr float RESIDUAL = 0.85f;            // friction once it slides
 constexpr float MOVED = 0.25f; constexpr int OLD = 20; // metres and steps after which a touch is looked up again
 constexpr int ROUNDS = 14, EASE_ROUNDS = 5;
+constexpr int JUDGED = 4;                    // steps from one look at the bending to the next
+constexpr float NEAR_ENOUGH = 0.06f;         // metres of air the ground closes by giving way, for the bending
 constexpr float BESIDE = 1.0f;               // metres past the reach of both, for a point that sticks out of `radius`
 constexpr float SQUEEZE = 1.57f;             // ground held in all round bears (2 + pi) / 2 times what a free edge does (Prandtl)
 
@@ -68,7 +72,153 @@ Vector3 normal_at(const Field &f, const Vector3 &q, const Vector3 &p_own, float 
 
 Vector3 speed_at(const Vector3 &v, const Vector3 &w, const Vector3 &r) { return v + w.cross(r); }
 
+struct Force { Vector3 r, f, n; float push = 0.0f, area = 0.0f; }; // on a block; f: friction
+
+// How a body leans on many points nobody can tell from the forces alone, and the solver's answer is as
+// good as any other for the motion, not for the bending. A sheet lies down on its ground: every part is
+// borne by what is right under it, what hangs over by the nearest edge. Only the turning this leaves over
+// is spread over all of the support, evenly from side to side. The total stays the solver's.
+void lean(std::vector<Force> &p_all, const std::vector<Lump> &p_lumps, const Vector3 &p_pull, float p_mass) {
+    const Vector3 down = p_pull.normalized();
+    std::vector<Force *> under;
+    double want[6] = {};
+    float all = 0.0f;
+    for (Force &f : p_all) {
+        if (f.n.dot(down) > -0.1f) continue;
+        under.push_back(&f);
+        const Vector3 t = f.r.cross(f.n);
+        for (int k = 0; k < 3; k++) { want[k] += (double)f.n[k] * f.push; want[k + 3] += (double)t[k] * f.push; }
+        all += f.push;
+    }
+    if (under.empty() || all <= 0.0f) return;
+    for (Force *f : under) f->push = 0.0f;
+    const auto carry = [&](const Vector3 &p_at, float p_weight) {
+        float best = 1e18f;
+        Force *to = under[0];
+        for (Force *f : under) {
+            const Vector3 d = f->r - p_at;
+            const float far = (d - down * d.dot(down)).length_squared();
+            if (far < best) { best = far; to = f; }
+        }
+        to->push += p_weight / -to->n.dot(down);
+    };
+    for (const Lump &l : p_lumps) carry(l.at, l.share * p_mass * p_pull.length());
+    for (const Force &f : p_all) if (f.n.dot(down) > 0.1f) carry(f.r, f.push * f.n.dot(down)); // what lies on it
+    for (const Force *f : under) {
+        const Vector3 t = f->r.cross(f->n);
+        for (int k = 0; k < 3; k++) { want[k] -= (double)f->n[k] * f->push; want[k + 3] -= (double)t[k] * f->push; }
+    }
+    double x[6] = {};
+    const auto along = [&](const Force &f) {
+        const Vector3 t = f.r.cross(f.n);
+        return f.n.x * x[0] + f.n.y * x[1] + f.n.z * x[2] + t.x * x[3] + t.y * x[4] + t.z * x[5];
+    };
+    for (int round = 0; round < 6; round++) { // a point never pulls: those that would are let go
+        double a[6][7] = {}, trace = 0.0;
+        for (int i = 0; i < 6; i++) a[i][6] = want[i];
+        for (const Force *f : under) {
+            const Vector3 t = f->r.cross(f->n);
+            const double j[6] = { f->n.x, f->n.y, f->n.z, t.x, t.y, t.z };
+            if (round > 0 && f->push + f->area * along(*f) <= 0.0) { for (int i = 0; i < 6; i++) a[i][6] += j[i] * f->push; continue; }
+            for (int i = 0; i < 6; i++) for (int k = 0; k < 6; k++) a[i][k] += f->area * j[i] * j[k];
+        }
+        for (int i = 0; i < 6; i++) trace += a[i][i];
+        if (trace <= 0.0) break;
+        for (int i = 0; i < 6; i++) a[i][i] += 1e-7 * trace;
+        for (int i = 0; i < 6; i++) // Gauss, the matrix is positive
+            for (int k = i + 1; k < 6; k++) {
+                const double m = a[k][i] / a[i][i];
+                for (int l = i; l < 7; l++) a[k][l] -= m * a[i][l];
+            }
+        for (int i = 5; i >= 0; i--) {
+            x[i] = a[i][6];
+            for (int k = i + 1; k < 6; k++) x[i] -= a[i][k] * x[k];
+            x[i] /= a[i][i];
+        }
+    }
+    for (Force *f : under) f->push = std::max(0.0f, f->push + f->area * (float)along(*f));
+}
+
+// Longest and shortest axis of a cloud, from its second moments (Jacobi).
+void axes_of(double (&m)[3][3], Vector3 (&r_axis)[3]) {
+    double v[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+    for (int sweep = 0; sweep < 12; sweep++)
+        for (int p = 0; p < 2; p++)
+            for (int q = p + 1; q < 3; q++) {
+                if (std::abs(m[p][q]) < 1e-9) continue;
+                const double a = 0.5 * std::atan2(2.0 * m[p][q], m[q][q] - m[p][p]), c = std::cos(a), s = std::sin(a);
+                for (int k = 0; k < 3; k++) { const double x = m[k][p], y = m[k][q]; m[k][p] = c * x - s * y; m[k][q] = s * x + c * y; }
+                for (int k = 0; k < 3; k++) { const double x = m[p][k], y = m[q][k]; m[p][k] = c * x - s * y; m[q][k] = s * x + c * y; }
+                for (int k = 0; k < 3; k++) { const double x = v[k][p], y = v[k][q]; v[k][p] = c * x - s * y; v[k][q] = s * x + c * y; }
+            }
+    int order[3] = { 0, 1, 2 };
+    std::sort(order, order + 3, [&](int a, int b) { return m[a][a] > m[b][b]; });
+    for (int k = 0; k < 3; k++) r_axis[k] = Vector3((float)v[0][order[k]], (float)v[1][order[k]], (float)v[2][order[k]]).normalized();
+}
+
 } // namespace
+
+void cut_up(const std::vector<Vector3> &p_cubes, Shape &r_shape) {
+    r_shape.lumps.clear();
+    r_shape.sections.clear();
+    if (p_cubes.empty()) return;
+    double m[3][3] = {};
+    float radius = 0.0f;
+    for (const Vector3 &p : p_cubes) {
+        for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) m[i][k] += (double)p[i] * p[k];
+        radius = std::max(radius, p.length());
+    }
+    Vector3 axis[3];
+    axes_of(m, axis);
+    const float cell = std::max(1.5f, radius / 7.0f), one = 1.0f / (float)p_cubes.size();
+    std::map<std::array<int, 3>, Lump> lumps;
+    for (const Vector3 &p : p_cubes) {
+        Lump &l = lumps[{ (int)std::floor(p.x / cell), (int)std::floor(p.y / cell), (int)std::floor(p.z / cell) }];
+        l.at += p * one;
+        l.share += one;
+    }
+    for (const auto &l : lumps) r_shape.lumps.push_back({ l.second.at / l.second.share, l.second.share });
+    // Across the sheet, in four directions, seven places each.
+    for (int turn = 0; turn < 4; turn++) {
+        const float a = 0.7853982f * (float)turn;
+        const Vector3 n = (axis[0] * std::cos(a) + axis[1] * std::sin(a)).normalized();
+        float lo = 1e9f, hi = -1e9f;
+        for (const Vector3 &p : p_cubes) { const float d = n.dot(p); lo = std::min(lo, d); hi = std::max(hi, d); }
+        constexpr int PLACES = 7;
+        struct Sum { double n = 0, u = 0, v = 0, uu = 0, vv = 0; float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f; Vector3 p; } sum[PLACES];
+        const float apart = (hi - lo) / (float)(PLACES + 1);
+        const Vector3 u = axis[2], v = n.cross(u);
+        for (const Vector3 &p : p_cubes) {
+            const float d = (n.dot(p) - lo) / apart - 1.0f;
+            const int k = (int)std::lround(d);
+            if (k < 0 || k >= PLACES || std::abs(d - (float)k) * apart > 0.5f) continue;
+            Sum &s = sum[k];
+            const float pu = p.dot(u), pv = p.dot(v);
+            s.n += 1; s.u += pu; s.v += pv; s.uu += (double)pu * pu; s.vv += (double)pv * pv; s.p += p;
+            s.u0 = std::min(s.u0, pu); s.u1 = std::max(s.u1, pu); s.v0 = std::min(s.v0, pv); s.v1 = std::max(s.v1, pv);
+        }
+        for (int k = 0; k < PLACES; k++) {
+            const Sum &s = sum[k];
+            if (s.n < 2) continue;
+            Section c;
+            c.n = n;
+            c.at = lo + apart * (float)(k + 1);
+            c.middle = s.p / (float)s.n;
+            c.area = (float)s.n;
+            c.axis[0] = u;
+            c.axis[1] = v;
+            const double mu = s.u / s.n, mv = s.v / s.n;
+            c.bears[0] = (float)((s.uu - s.n * mu * mu + s.n / 12.0) / (std::max(s.u1 - mu, mu - s.u0) + 0.5));
+            c.bears[1] = (float)((s.vv - s.n * mv * mv + s.n / 12.0) / (std::max(s.v1 - mv, mv - s.v0) + 0.5));
+            c.thick = 6.0f * c.bears[0] / c.area;
+            // It bends like a beam only if what is cut off is longer than it is deep: a corner does not.
+            const float length = std::min(c.at - lo, hi - c.at);
+            if (length < s.u1 - s.u0 + 1.0f) c.bears[0] = 1e9f;
+            if (length < s.v1 - s.v0 + 1.0f) c.bears[1] = 1e9f;
+            if (c.bears[0] < 1e9f || c.bears[1] < 1e9f) r_shape.sections.push_back(c);
+        }
+    }
+}
 
 void step(std::vector<Block *> &p_blocks, const Field &p_land, const std::function<Ground(const Vector3 &)> &p_kind, float p_dt, const Spread &p_spread) {
     const auto spread = [&](int p_count, const std::function<void(int)> &p_do) {
@@ -76,11 +226,13 @@ void step(std::vector<Block *> &p_blocks, const Field &p_land, const std::functi
         else for (int i = 0; i < p_count; i++) p_do(i);
     };
     std::vector<State> state(p_blocks.size());
+    std::vector<std::pair<Vector3, Vector3>> was(p_blocks.size()); // speed and spin before the step
     for (size_t i = 0; i < p_blocks.size(); i++) {
         Block &b = *p_blocks[i];
         b.land.resize(b.shape->points.size());
         b.other.resize(b.shape->points.size());
         if (b.fixed) { b.v = b.w = Vector3(); continue; }
+        was[i] = { b.v, b.w };
         state[i].unmass = 1.0f / b.mass;
         const Basis r = b.at.basis;
         state[i].unturn = r * b.shape->unturn * r.transposed();
@@ -289,6 +441,40 @@ void step(std::vector<Block *> &p_blocks, const Field &p_land, const std::functi
         t.allow = std::min(t.allow, c.gap - into); // the plane goes down with it
         c.a->sinking = std::max(c.a->sinking, into);
     }
+    // BEND
+    std::vector<std::vector<Force>> forces(p_blocks.size());
+    for (const Heap &h : heaps)
+        for (const Contact &c : h.all) {
+            if (c.push <= 0.0f && c.over > NEAR_ENOUGH) continue;
+            const Vector3 f = (c.t[0] * c.drag[0] + c.t[1] * c.drag[1]) / p_dt;
+            const float area = std::max(0.05f, c.kept->cover) * c.a->shape->points[(size_t)(c.kept - (c.b ? c.a->other.data() : c.a->land.data()))].area;
+            if (!c.a->fixed && c.a->strength > 0.0f && (c.a->steps + 1) % JUDGED == 0) forces[(size_t)c.ia].push_back({ c.a->at.basis.xform_inv(c.ra), c.a->at.basis.xform_inv(f), c.a->at.basis.xform_inv(c.n), c.push / p_dt, area });
+            if (c.b && !c.b->fixed && c.b->strength > 0.0f && (c.b->steps + 1) % JUDGED == 0) forces[(size_t)c.ib].push_back({ c.b->at.basis.xform_inv(c.rb), c.b->at.basis.xform_inv(-f), c.b->at.basis.xform_inv(-c.n), c.push / p_dt, area });
+        }
+    spread((int)p_blocks.size(), [&](int p_index) {
+        Block &b = *p_blocks[(size_t)p_index];
+        const std::vector<Section> &sections = b.shape->sections;
+        b.snapped = -1;
+        if (b.fixed || b.strength <= 0.0f || sections.empty() || ++b.steps % JUDGED != 0) return;
+        b.bend.resize(sections.size());
+        const Basis &r = b.at.basis;
+        // Weight and inertia: what every kilogram pulls with, in the frame of the block.
+        const Vector3 pull = r.xform_inv(b.pull - (b.v - was[(size_t)p_index].first) / p_dt), spin = r.xform_inv((b.w - was[(size_t)p_index].second) / p_dt);
+        lean(forces[(size_t)p_index], b.shape->lumps, pull, b.mass);
+        float worst = 1.0f;
+        for (size_t k = 0; k < sections.size(); k++) {
+            const Section &s = sections[k];
+            // Both sides must give the same with opposite signs. The forces never balance quite, and on the
+            // long side that error has a long arm: the smaller answer is the true one.
+            Vector3 side[2];
+            for (const Force &f : forces[(size_t)p_index]) side[s.n.dot(f.r) > s.at] += (f.r - s.middle).cross(f.f + f.n * f.push);
+            for (const Lump &l : b.shape->lumps) side[s.n.dot(l.at) > s.at] += (l.at - s.middle).cross((pull - spin.cross(l.at)) * (l.share * b.mass));
+            const Vector3 bend = side[1].length_squared() < side[0].length_squared() ? side[1] : -side[0];
+            b.bend[k] += (bend - b.bend[k]) * 0.5f;
+            const float load = (std::abs(b.bend[k].dot(s.axis[1])) / s.bears[0] + std::abs(b.bend[k].dot(s.axis[0])) / s.bears[1]) / b.strength;
+            if (load > worst) { worst = load; b.snapped = (int)k; }
+        }
+    });
     for (size_t i = 0; i < p_blocks.size(); i++) {
         Block &b = *p_blocks[i];
         if (b.fixed) continue;

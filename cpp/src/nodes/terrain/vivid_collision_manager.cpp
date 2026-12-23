@@ -1,4 +1,5 @@
 #include "vivid_collision_manager.h"
+#include "vivid_terrain_manager.h"
 #include "../../core/vivid_physics_layers.h"
 #include "vivid_terrain_chunk.h"
 #include "../../core/vivid_log.h"
@@ -204,7 +205,7 @@ void VividCollisionManager::clear_voxel_colliders() {
     voxel_jobs.clear();
 }
 
-void VividCollisionManager::process_voxel_colliders(const Vector3 &p_player_pos) {
+void VividCollisionManager::process_voxel_colliders(const Vector3 &p_player_pos, VividTerrainManager *p_manager) {
     if (voxel_jobs.empty()) return;
     VIVID_PROF_SCOPE(COLLIDER);
 
@@ -253,9 +254,10 @@ void VividCollisionManager::process_voxel_colliders(const Vector3 &p_player_pos)
 
     const uint64_t t0 = vivid_prof::now_usec();
     bool did_work = false;
+    const bool my_turn = p_manager->take_turn(colliders_waited); // FRAME-SHARE
     for (const Candidate &c : order) {
         auto over_budget = [&]() {
-            return !c.urgent && did_work && vivid_prof::now_usec() - t0 >= VOXEL_COLLIDER_BUDGET_USEC;
+            return !c.urgent && (did_work ? vivid_prof::now_usec() - t0 >= VOXEL_COLLIDER_BUDGET_USEC || !p_manager->share_left() : !my_turn);
         };
         if (over_budget()) break;
         auto it = voxel_jobs.find(c.id);

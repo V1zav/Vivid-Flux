@@ -265,7 +265,8 @@ void VividPlayer::_ready() {
     // Footprints: whatever node keeps ground traces listens to this body's feet.
     if (Object *traces = get_tree()->get_first_node_in_group("ground_traces")) connect("footstep", Callable(traces, "on_footstep"));
 
-    Input::get_singleton()->set_mouse_mode(Input::MOUSE_MODE_CAPTURED);
+    // A test in the background (tools/play.sh) leaves the mouse to whoever works at the computer.
+    if (!get_window()->get_flag(Window::FLAG_NO_FOCUS)) Input::get_singleton()->set_mouse_mode(Input::MOUSE_MODE_CAPTURED);
 }
 
 void VividPlayer::_input(const Ref<InputEvent> &event) {
@@ -397,7 +398,7 @@ void VividPlayer::_physics_process(double delta) {
     const Vector3 pull = get_gravity() * gravity_scale;
     _turn_to_gravity(pull, delta);
     Vector3 direction = (get_global_transform().basis.xform(Vector3(input_dir.x, 0, input_dir.y))).normalized();
-    const bool grounded = is_on_floor();
+    const bool grounded = _step_over_crack(velocity.dot(up), delta) || is_on_floor();
     const bool lifted = pull.dot(up) > 0.0f; // pulled off the ground (a zone, not a jump)
     float rise = velocity.dot(up);
     Vector3 slide = velocity - up * rise;
@@ -437,8 +438,15 @@ void VividPlayer::_physics_process(double delta) {
         slide = slide.lerp(direction * move_speed, MIN(1.0f, accel * (float)delta));
     }
 
+    if (over_crack && rise < 0.0f) rise = 0.0f;
     set_velocity(slide + up * rise);
     move_and_slide();
+    _ensure_terrain_manager();
+    if (terrain_manager && up.y > 0.7f)
+        if (const float buried = terrain_manager->lift_out(get_global_position()); buried > 0.0f) {
+            set_global_position(get_global_position() + Vector3(0, buried, 0));
+            set_velocity(slide);
+        }
     _update_footsteps(delta);
 
     _update_attack(delta);
@@ -454,6 +462,45 @@ void VividPlayer::_physics_process(double delta) {
 // ========================================================================
 // GRAVITY / OBSERVER / FOOTSTEPS
 // ========================================================================
+
+// STRIDE: a crack narrower than a stride is walked over, it does not swallow a foot-wide capsule. The
+// ground is looked for under the middle; if there is none, on both sides of it.
+bool VividPlayer::_step_over_crack(float p_rise, double delta) {
+    over_crack = false;
+    if (p_rise > 0.5f) return false; // jumps
+    PhysicsDirectSpaceState3D *space = get_world_3d()->get_direct_space_state();
+    const Vector3 foot = get_global_position() - up * FOOT;
+    const float drop = MAX(0.0f, -p_rise) * (float)delta;
+    Ref<PhysicsRayQueryParameters3D> ray;
+    ray.instantiate();
+    ray->set_collision_mask(get_collision_mask());
+    ray->set_exclude(Array::make(get_rid()));
+    const auto ground = [&](const Vector3 &p_off, float &r_height) { // against the foot
+        ray->set_from(foot + p_off + up * STEP_UP);
+        ray->set_to(foot + p_off - up * (0.35f + drop));
+        const Dictionary hit = space->intersect_ray(ray);
+        if (hit.is_empty() || Vector3(hit["normal"]).dot(up) < 0.6f) return false;
+        r_height = (Vector3(hit["position"]) - foot).dot(up);
+        return true;
+    };
+    float height = 0.0f;
+    if (ground(Vector3(), height)) return false;
+    const Basis turn = get_global_transform().basis;
+    for (int k = 0; k < 4; k++) {
+        const float a = (float)k * 0.25f * (float)Math_PI;
+        const Vector3 way = turn.xform(Vector3(std::cos(a), 0, std::sin(a)));
+        float far[2] = {}, high[2] = {};
+        for (int side = 0; side < 2 && (side == 0 || far[0] > 0.0f); side++)
+            for (float d = 0.2f; d < STRIDE && far[side] == 0.0f; d += 0.2f)
+                if (ground(way * (side ? -d : d), high[side])) far[side] = d;
+        if (far[0] == 0.0f || far[1] == 0.0f || far[0] + far[1] > STRIDE + 0.2f) continue;
+        height = Math::lerp(high[0], high[1], far[0] / (far[0] + far[1]));
+        if (height > 0.0f) set_global_position(get_global_position() + up * height);
+        over_crack = height > -drop - 0.05f;
+        return over_crack;
+    }
+    return false;
+}
 
 // The body stands up against the pull. A weak pull (weightless pocket, gentle lift) turns
 // nothing: flipping the view for it would only be disorienting.
@@ -497,7 +544,7 @@ void VividPlayer::_move_observer(const Vector2 &p_dir, double delta) {
 }
 
 void VividPlayer::_update_footsteps(double delta) {
-    if (!is_on_floor() || is_dashing) return;
+    if (!(is_on_floor() || over_crack) || is_dashing) return;
     const Vector3 v = get_real_velocity();
     const float pace = v.length();
     if (pace < 0.5f) return;

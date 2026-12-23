@@ -31,17 +31,23 @@ struct Joint {
 std::vector<int> broken_parts(const std::vector<Slab> &p_slabs, std::vector<Joint> &r_joints, const std::function<bool()> &p_stop);
 
 // ===== SLUMP =====
-// Soil cannot stand steeper than its angle of repose where it has been dug: it runs down, nothing is
-// lost. Slopes nature made steeper than that are left alone.
+// Soil sticks together (Coulomb: cohesion and friction), so a wall dug in it stands up to a height, and
+// a gentler slope up to a greater one (Culmann). Higher than that a wedge comes loose along the plane
+// that bears least; what is loose does not stick any more and runs down to the angle of repose.
+// Nothing is lost. Slopes nature made steeper than that are left alone.
 struct Soil {
     float top = 0.0f;     // of the ground now
     float hard = 0.0f;    // below this it does not run
     float natural = 0.0f; // the ground before any edit
     float slope = 1.0f;   // rise per metre it can hold
     float was = 0.0f;     // top before the slump
+    float grip = 0.0f;    // metres: 4 x cohesion / weight of a cubic metre; 0 = dry, never sticks
+    float whole = 1e9f;   // above this it is loose already
 };
 using SoilMap = std::unordered_map<int64_t, Soil>;
 inline int64_t soil_key(int x, int z) { return ((int64_t)x << 32) | (uint32_t)z; }
+// Does ground stay up that drops by p_drop within p_dist?
+bool stands(float p_grip, float p_slope, float p_drop, float p_dist);
 // p_open: columns to begin with. Returns true while it still moves after p_passes.
 bool slump(SoilMap &r_soil, std::vector<int64_t> &r_open, int p_passes, const std::function<Soil(int, int)> &p_column);
 

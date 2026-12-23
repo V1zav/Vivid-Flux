@@ -46,6 +46,9 @@ private:
     int step_side = 1;
     void _move_observer(const Vector2 &p_dir, double delta);
     void _turn_to_gravity(const Vector3 &p_pull, double delta);
+    static constexpr float FOOT = 0.9f, STEP_UP = 0.5f, STRIDE = 1.6f; // metres: middle to sole, bank higher than the foot, widest crack walked over
+    bool over_crack = false;
+    bool _step_over_crack(float p_rise, double delta);
     void _update_footsteps(double delta);
     float sensitivity = 0.1f;          // mouse; user value in settings [controls] mouse_sensitivity
     bool invert_y = false;

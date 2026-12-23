@@ -14,6 +14,7 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <atomic>
 #include <mutex>
+#include "../../core/vivid_profiler.h"
 #include <cstdint>
 #include "vivid_terrain_chunk.h"
 #include "vivid_world_save_system.h"
@@ -216,7 +217,22 @@ public:
     // Top of the ground with the player's edits, as a height field (no tunnels). Main thread.
     float ground_height(float p_x, float p_z) const;
     // Is there ground at this point, caves and cuts included? Main thread.
+    // FRAME-SHARE: meshes, colliders, shards, slides and the far ground each have a budget of their own, and
+    // the frame of a great cut used to pay all of them at once. Work that can wait asks here first; a queue
+    // put off SHARE_PATIENCE frames running gets its turn anyway (r_waited is its own counter).
+    static constexpr uint64_t FRAME_SHARE_USEC = 3000;
+    static constexpr int SHARE_PATIENCE = 3;
+    bool share_left() const { return vivid_prof::now_usec() - share_since < FRAME_SHARE_USEC; }
+    bool take_turn(int &r_waited) {
+        if (!share_left() && ++r_waited <= SHARE_PATIENCE) return false;
+        r_waited = 0;
+        return true;
+    }
+    uint64_t share_since = 0; // start of this frame's terrain work
     bool solid_at(const Vector3 &p_at) const;
+    // BURIED-ALIVE: ground that runs down or is heaped up closes over whoever stands there, and inside
+    // it there is no collider to hold him: he falls out of the world. Metres to raise him; 0 = he is free.
+    float lift_out(const Vector3 &p_middle) const;
     // Where a line of sight meets that surface. Reaches past the colliders, which exist only
     // around the player.
     bool aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const;

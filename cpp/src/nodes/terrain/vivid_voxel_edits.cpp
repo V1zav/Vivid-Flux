@@ -333,13 +333,12 @@ VividEditBounds VividVoxelEdits::carve_cone(const Vector3 &p_apex, float p_slope
 // ===== DETACHED PIECES (ISLANDS) =====
 
 bool VividVoxelEdits::add_run(const Run &p_run, float p_time) {
-    if (removed_.use_count() > 1) removed_ = std::make_shared<Removed>(*removed_);
-    auto &column = (*removed_)[column_key(p_run.x, p_run.z)];
-    const auto put_down = layers_->find(column_key(p_run.x, p_run.z));
+    auto &column = removed_.for_write(column_key(p_run.x, p_run.z));
+    const auto put_down = layers_.find(column_key(p_run.x, p_run.z));
     if (std::any_of(column.begin(), column.end(), [&](const auto &r) { return r.y0 <= p_run.y0 && r.y1 >= p_run.y1; })) {
         // Gone before. Ground heaped here since then goes too, or it breaks off again for ever.
         bool heaped = false;
-        if (put_down != layers_->end())
+        if (put_down != layers_.end())
             for (const Span &s : put_down->second) {
                 if (s.solid) heaped = heaped || (s.y0 <= (float)p_run.y1 && s.y1 >= (float)p_run.y0);
                 else if (s.y0 <= (float)p_run.y0 - 0.5f && s.y1 >= (float)p_run.y1 + 0.5f) heaped = false;
@@ -349,7 +348,7 @@ bool VividVoxelEdits::add_run(const Run &p_run, float p_time) {
         column.push_back({ p_run.y0, p_run.y1, p_time });
         removed_count++;
     }
-    if (put_down != layers_->end()) {
+    if (put_down != layers_.end()) {
         push_span(put_down->first, { (float)p_run.y0 - 0.5f, (float)p_run.y1 + 0.5f, p_time, false });
     }
     if ((float)(p_run.y0 - 1) < floor_y) floor_y = (float)(p_run.y0 - 1);
@@ -392,28 +391,26 @@ VividEditBounds VividVoxelEdits::rewind(double p_time) {
         grow(prims[i].bounds.min_voxel, prims[i].bounds.max_voxel);
         prims.erase(prims.begin() + (ptrdiff_t)i);
     }
-    auto runs = std::make_shared<Removed>(*removed_);
-    for (auto it = runs->begin(); it != runs->end();) {
-        std::vector<Gone> &column = it->second;
-        for (size_t i = 0; i < column.size();) {
-            if ((double)column[i].time <= p_time) { i++; continue; }
-            grow(Vector3i(x_of(it->first) - 1, column[i].y0 - 1, z_of(it->first) - 1), Vector3i(x_of(it->first) + 1, column[i].y1 + 1, z_of(it->first) + 1));
-            column.erase(column.begin() + (ptrdiff_t)i);
+    Removed runs;
+    for (const auto &kv : removed_) {
+        std::vector<Gone> left;
+        for (const Gone &g : kv.second) {
+            if ((double)g.time <= p_time) { left.push_back(g); continue; }
+            grow(Vector3i(x_of(kv.first) - 1, g.y0 - 1, z_of(kv.first) - 1), Vector3i(x_of(kv.first) + 1, g.y1 + 1, z_of(kv.first) + 1));
             removed_count--;
         }
-        it = column.empty() ? runs->erase(it) : std::next(it);
+        if (!left.empty()) runs.for_write(kv.first) = std::move(left);
     }
     removed_ = runs;
-    auto spans = std::make_shared<Layers>(*layers_);
-    for (auto it = spans->begin(); it != spans->end();) {
-        std::vector<Span> &column = it->second;
-        for (size_t i = 0; i < column.size();) {
-            if ((double)column[i].time <= p_time) { i++; continue; }
-            grow(Vector3i(x_of(it->first) - 1, (int)std::floor(column[i].y0) - 1, z_of(it->first) - 1), Vector3i(x_of(it->first) + 1, (int)std::ceil(column[i].y1) + 1, z_of(it->first) + 1));
-            column.erase(column.begin() + (ptrdiff_t)i);
+    Layers spans;
+    for (const auto &kv : layers_) {
+        std::vector<Span> left;
+        for (const Span &s : kv.second) {
+            if ((double)s.time <= p_time) { left.push_back(s); continue; }
+            grow(Vector3i(x_of(kv.first) - 1, (int)std::floor(s.y0) - 1, z_of(kv.first) - 1), Vector3i(x_of(kv.first) + 1, (int)std::ceil(s.y1) + 1, z_of(kv.first) + 1));
             layer_count--;
         }
-        it = column.empty() ? spans->erase(it) : std::next(it);
+        if (!left.empty()) spans.for_write(kv.first) = std::move(left);
     }
     layers_ = spans;
     if (b.valid) {
@@ -432,17 +429,17 @@ void VividVoxelEdits::adopt(const VividVoxelEdits &p_owner, const VividEditBound
         return x >= p_owned.min_voxel.x && x <= p_owned.max_voxel.x && z >= p_owned.min_voxel.z && z <= p_owned.max_voxel.z &&
                x >= p_clip.min_voxel.x && x <= p_clip.max_voxel.x && z >= p_clip.min_voxel.z && z <= p_clip.max_voxel.z;
     };
-    auto runs = std::make_shared<Removed>();
-    for (const auto &kv : removed()) if (!owned(kv.first)) runs->insert(kv);
-    for (const auto &kv : p_owner.removed()) if (owned(kv.first)) runs->insert(kv);
-    auto spans = std::make_shared<Layers>();
-    for (const auto &kv : *layers_) if (!owned(kv.first)) spans->insert(kv);
-    for (const auto &kv : *p_owner.layers_) if (owned(kv.first)) spans->insert(kv);
+    Removed runs;
+    for (const auto &kv : removed_) if (!owned(kv.first)) runs.for_write(kv.first) = kv.second;
+    for (const auto &kv : p_owner.removed_) if (owned(kv.first)) runs.for_write(kv.first) = kv.second;
+    Layers spans;
+    for (const auto &kv : layers_) if (!owned(kv.first)) spans.for_write(kv.first) = kv.second;
+    for (const auto &kv : p_owner.layers_) if (owned(kv.first)) spans.for_write(kv.first) = kv.second;
     removed_ = runs;
     layers_ = spans;
     removed_count = layer_count = 0;
-    for (const auto &kv : *runs) removed_count += kv.second.size();
-    for (const auto &kv : *spans) layer_count += kv.second.size();
+    for (const auto &kv : runs) removed_count += kv.second.size();
+    for (const auto &kv : spans) layer_count += kv.second.size();
     for (const auto &kv : p_owner.overrides()) {
         const int x = (int)((kv.first >> 42) & 0x1FFFFF) - (1 << 20), z = (int)(kv.first & 0x1FFFFF) - (1 << 20);
         if (x < p_clip.min_voxel.x || x > p_clip.max_voxel.x || z < p_clip.min_voxel.z || z > p_clip.max_voxel.z) continue;
@@ -457,13 +454,8 @@ void VividVoxelEdits::adopt(const VividVoxelEdits &p_owner, const VividEditBound
 
 // ===== LAYERS (EDIT-LAYER) =====
 
-std::vector<VividVoxelEdits::Span> &VividVoxelEdits::spans_for_write(int64_t p_key) {
-    if (layers_.use_count() > 1) layers_ = std::make_shared<Layers>(*layers_);
-    return (*layers_)[p_key];
-}
-
 void VividVoxelEdits::push_span(int64_t p_key, const Span &p_span) {
-    std::vector<Span> &column = spans_for_write(p_key);
+    std::vector<Span> &column = layers_.for_write(p_key);
     auto at = column.end();
     while (at != column.begin() && (at - 1)->time > p_span.time) --at;
     column.insert(at, p_span);
@@ -531,9 +523,9 @@ float VividVoxelEdits::cut_time_at(const Vector3 &p_point) const {
             p_point.y > (float)b.max_voxel.y || p_point.z < (float)b.min_voxel.z || p_point.z > (float)b.max_voxel.z) continue;
         if (std::abs(q.sdf(p_point)) < (q.shape == PRIM_BLADE ? 0.35f : SURFACE)) t = (float)q.time;
     }
-    if (!layers_->empty()) { // fresh ground carries no old snow either
-        const auto it = layers_->find(column_key((int)std::lround(p_point.x), (int)std::lround(p_point.z)));
-        if (it != layers_->end())
+    if (!layers_.empty()) { // fresh ground carries no old snow either
+        const auto it = layers_.find(column_key((int)std::lround(p_point.x), (int)std::lround(p_point.z)));
+        if (it != layers_.end())
             for (const Span &s : it->second)
                 if (s.time > t && std::abs(p_point.y - (s.solid ? s.y1 : s.y0)) < 1.2f) t = s.time;
     }
@@ -544,7 +536,7 @@ PackedVector2Array VividVoxelEdits::cut_marks(const PackedVector3Array &p_vertic
     PackedVector2Array out;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (prims.empty() && layers_->empty()) return out;
+        if (prims.empty() && layers_.empty()) return out;
     }
     out.resize(p_vertices.size());
     Vector2 *o = out.ptrw();
@@ -643,7 +635,7 @@ void VividVoxelEdits::bake_locked(int p_keep) {
         }
         // The samples know no order: what the brush took from older layers becomes a layer.
         std::vector<std::pair<int64_t, Span>> hollows;
-        for (const auto &kv : *layers_) {
+        for (const auto &kv : layers_) {
             const int x = (int)(kv.first >> 32), z = (int)(int32_t)(uint32_t)kv.first;
             float lo, hi;
             if (x < b.min_voxel.x || x > b.max_voxel.x || z < b.min_voxel.z || z > b.max_voxel.z || kv.second.front().time >= (float)q.time ||
@@ -689,7 +681,7 @@ int VividVoxelEdits::primitive_count() const {
 
 bool VividVoxelEdits::is_empty() const {
     std::lock_guard<std::mutex> lock(mutex);
-    return overrides().empty() && prims.empty() && removed().empty() && layers_->empty();
+    return overrides().empty() && prims.empty() && removed_.empty() && layers_.empty();
 }
 
 int VividVoxelEdits::edit_count() const {
@@ -701,9 +693,9 @@ void VividVoxelEdits::clear() {
     std::lock_guard<std::mutex> lock(mutex);
     overrides_ = std::make_shared<Overrides>();
     prims.clear();
-    removed_ = std::make_shared<Removed>();
+    removed_ = Removed();
     removed_count = 0;
-    layers_ = std::make_shared<Layers>();
+    layers_ = Layers();
     layer_count = 0;
     ceiling_y = -3.4028235e38f;
     latest_time_ = 0.0;
@@ -779,7 +771,7 @@ std::vector<uint8_t> VividVoxelEdits::serialize() const {
         put<int64_t>(p, kv.first);
         put<float>(p, kv.second);
     }
-    for (const auto &kv : removed()) {
+    for (const auto &kv : removed_) {
         for (const auto &r : kv.second) {
             put<int32_t>(p, (int32_t)(kv.first >> 32));
             put<int32_t>(p, (int32_t)(uint32_t)kv.first);
@@ -788,7 +780,7 @@ std::vector<uint8_t> VividVoxelEdits::serialize() const {
             put<float>(p, r.time);
         }
     }
-    for (const auto &kv : *layers_) {
+    for (const auto &kv : layers_) {
         for (const Span &s : kv.second) {
             put<int32_t>(p, (int32_t)(kv.first >> 32));
             put<int32_t>(p, (int32_t)(uint32_t)kv.first);
@@ -894,9 +886,9 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
     }
 
     std::lock_guard<std::mutex> lock(mutex);
-    removed_ = std::make_shared<Removed>();
+    removed_ = Removed();
     removed_count = 0;
-    layers_ = std::make_shared<Layers>();
+    layers_ = Layers();
     layer_count = 0;
     ceiling_y = -3.4028235e38f;
     for (size_t i = 0; i < runs.size(); i++) add_run(runs[i], run_times[i]); // before the layers: what a run took from one is a span already
@@ -925,8 +917,8 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
     cut_column(cx, cz, runs);
 
     std::lock_guard<std::mutex> lock(mutex);
-    const auto gone = removed().find(column_key(cx, cz));
-    while (runs.size() > 1 && gone != removed().end()) {
+    const auto gone = removed_.find(column_key(cx, cz));
+    while (runs.size() > 1 && gone != removed_.end()) {
         // Only solid samples are written down as gone. What cave noise had emptied is not known
         // here and looks like a thin crust left hanging above the collapse: it is air. A blade may
         // have passed between the two, so they need not touch.
@@ -937,8 +929,8 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
     }
     const int top = runs.back().second;
     float h = top == natural ? p_height : (float)top + 0.5f, from = -1.0f;
-    const auto put_down = layers_->find(column_key(cx, cz));
-    if (put_down != layers_->end())
+    const auto put_down = layers_.find(column_key(cx, cz));
+    if (put_down != layers_.end())
         for (const Span &s : put_down->second)
             if (s.solid && std::floor(s.y1) == (float)top) { h = s.y1; from = s.time; }
     // Where between this sample and the next one the surface lies.
@@ -959,15 +951,15 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
             !q.span(p_x, p_z, lo, hi)) continue;
         if (lo > (float)top - reach + 0.99f && lo < (float)top + reach + 0.01f && hi >= std::min(h, (float)top + 1.0f) - 1e-4f) cut = std::min(cut, lo);
     }
-    if (put_down != layers_->end())
+    if (put_down != layers_.end())
         for (const Span &s : put_down->second)
             if (!s.solid && s.time >= from && s.y0 > (float)top - 0.01f && s.y0 < (float)top + 1.01f && s.y1 >= h - 1e-4f) cut = std::min(cut, s.y0);
     return cut < 1e8f ? (top == natural ? std::min(h, cut) : cut) : h;
 }
 
 float VividVoxelEdits::laid_at(int p_x, int p_y, int p_z) const {
-    const auto put_down = layers_->find(column_key(p_x, p_z));
-    if (put_down == layers_->end()) return -1.0f;
+    const auto put_down = layers_.find(column_key(p_x, p_z));
+    if (put_down == layers_.end()) return -1.0f;
     float time = -1.0f;
     for (const Span &s : put_down->second)
         if (s.solid && (float)p_y >= s.y0 && (float)p_y <= s.y1) time = std::max(time, s.time);
@@ -975,8 +967,8 @@ float VividVoxelEdits::laid_at(int p_x, int p_y, int p_z) const {
 }
 
 float VividVoxelEdits::heap_base(int p_x, int p_z, float p_top) const {
-    const auto put_down = layers_->find(column_key(p_x, p_z));
-    if (put_down == layers_->end()) return p_top;
+    const auto put_down = layers_.find(column_key(p_x, p_z));
+    if (put_down == layers_.end()) return p_top;
     float base = p_top; // layers begin a metre inside what they lie on
     for (auto s = put_down->second.rbegin(); s != put_down->second.rend(); ++s)
         if (s->solid && s->y1 > base - 0.6f && s->y0 + 1.0f < base) base = s->y0 + 1.0f;
@@ -1012,16 +1004,16 @@ void VividVoxelEdits::cut_column(int p_x, int p_z, std::vector<std::pair<int, in
         while (a <= b && q.cut(Vector3((float)p_x, (float)b, (float)p_z)) >= 0.0f) b--;
         take(a, b);
     }
-    const auto it = removed().find(column_key(p_x, p_z));
-    if (it != removed().end()) for (const auto &r : it->second) take(r.y0, r.y1);
+    const auto it = removed_.find(column_key(p_x, p_z));
+    if (it != removed_.end()) for (const auto &r : it->second) take(r.y0, r.y1);
     if (!overrides().empty() && r_runs.size() > 0) {
         for (int y = r_runs.back().second; y >= (int)std::floor(std::min(floor_y, 1e6f)); y--) {
             const auto o = overrides().find(pack(p_x, y, p_z));
             if (o != overrides().end() && o->second < 0.0f) take(y, y);
         }
     }
-    const auto put_down = layers_->find(column_key(p_x, p_z));
-    if (put_down == layers_->end()) return;
+    const auto put_down = layers_.find(column_key(p_x, p_z));
+    if (put_down == layers_.end()) return;
     float lo = 1e9f, hi = -1e9f;
     for (const Span &s : put_down->second) {
         if (s.solid) { lo = std::min(lo, s.y0); hi = std::max(hi, s.y1); continue; }
@@ -1067,10 +1059,10 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
     // Work on a snapshot: evaluating the brushes takes milliseconds, and the main thread waits on
     // this lock for every height it asks about.
     std::unique_lock<std::mutex> lock(mutex);
-    if (overrides().empty() && prims.empty() && removed().empty() && layers_->empty()) return;
-    const std::shared_ptr<const Layers> my_layers = layers_;
+    if (overrides().empty() && prims.empty() && removed_.empty() && layers_.empty()) return;
+    const Layers my_layers = layers_;
     const std::vector<Primitive> my_prims = prims;
-    const std::shared_ptr<const Removed> my_removed = removed_;
+    const Removed my_removed = removed_;
     const std::shared_ptr<const Overrides> my_overrides = overrides_;
     lock.unlock();
 
@@ -1099,7 +1091,7 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
             }
         }
     }
-    for (const auto &kv : *my_removed) {
+    for (const auto &kv : my_removed) {
         const float fx = ((float)(int32_t)(kv.first >> 32) - p_grid_origin.x) * inv_scale;
         const float fz = ((float)(int32_t)(uint32_t)kv.first - p_grid_origin.z) * inv_scale;
         const int gx = (int)std::lround(fx), gz = (int)std::lround(fz);
@@ -1116,7 +1108,7 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
     }
     // Where ground broke through solid rock the surface is half way to the sample that is gone,
     // or the piece would be born inside it.
-    if (!my_removed->empty()) {
+    if (!my_removed.empty()) {
         const ptrdiff_t steps[6] = { 1, -1, p_size_xz, -p_size_xz, (ptrdiff_t)p_size_xz * p_size_y, -(ptrdiff_t)p_size_xz * p_size_y };
         for (int gz = 1; gz < p_size_xz - 1; gz++)
             for (int gy = 1; gy < p_size_y - 1; gy++) {
@@ -1163,7 +1155,7 @@ void VividVoxelEdits::apply_to_grid(float *p_density, int p_size_xz, int p_size_
     }
 
     // Last: a layer may put ground back where all of the above took it.
-    for (const auto &kv : *my_layers) {
+    for (const auto &kv : my_layers) {
         const float wx = (float)(int32_t)(kv.first >> 32), wz = (float)(int32_t)(uint32_t)kv.first;
         const float fx = (wx - p_grid_origin.x) * inv_scale, fz = (wz - p_grid_origin.z) * inv_scale;
         const int gx = (int)std::lround(fx), gz = (int)std::lround(fz);

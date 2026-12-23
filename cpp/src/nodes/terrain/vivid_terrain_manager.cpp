@@ -215,6 +215,7 @@ void VividTerrainManager::_process(double delta) {
     }
 
     if (!is_inside_tree()) return;
+    share_since = vivid_prof::now_usec();
 
     // WORLD-CLOCK
     world_time += delta * (double)time_scale;
@@ -336,7 +337,7 @@ void VividTerrainManager::_process(double delta) {
         update_collisions();
     }
     // FULL_VOXEL colliders queued by mesh finalize, within their frame budget (COL-QUEUE).
-    collision_mgr.process_voxel_colliders(get_player_position());
+    collision_mgr.process_voxel_colliders(get_player_position(), this);
     far_terrain.process(get_player_position());
     debris.process(delta);
     fissures.process(delta);
@@ -1163,6 +1164,18 @@ bool VividTerrainManager::solid_at(const Vector3 &p_at) const {
     if (d >= 0.0f) run.push_back({ y, y });
     edits->cut_column(x, z, run); // may put ground back
     return std::any_of(run.begin(), run.end(), [y](const auto &r) { return r.first <= y && y <= r.second; });
+}
+
+float VividTerrainManager::lift_out(const Vector3 &p_middle) const {
+    const float x = std::floor(p_middle.x), z = std::floor(p_middle.z);
+    const auto inside = [&](float y) { // all round: beside a wall one of the four is air
+        for (int k = 0; k < 4; k++) if (!solid_at(Vector3(x + (float)(k & 1), y, z + (float)(k >> 1)))) return false;
+        return true;
+    };
+    if (!inside(p_middle.y)) return 0.0f;
+    float up = 1.0f;
+    while (up < 200.0f && inside(p_middle.y + up)) up += 1.0f;
+    return up + 0.5f;
 }
 
 bool VividTerrainManager::aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const {

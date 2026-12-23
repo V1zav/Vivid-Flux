@@ -1,6 +1,7 @@
 #ifndef VIVID_FAR_TERRAIN_H
 #define VIVID_FAR_TERRAIN_H
 
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -63,6 +64,7 @@ private:
     int built_seed = 0;
     bool requested = false; // a shell for (center, built_seed) exists or is being computed
     bool in_flight = false;
+    int waited = 0; // FRAME-SHARE
     uint32_t stamp = 0, building_stamp = 0, shown_stamp = 0;
     bool stale = false, stale_in_sight = false; // edits it does not show; some where only it is on screen
     uint64_t edited_usec = 0;
@@ -70,7 +72,7 @@ private:
     static constexpr uint64_t EDIT_PAUSE_USEC = 1000000; // under real chunks the shell can wait for a lull
 
     std::mutex result_mutex;
-    Array result;           // surface arrays from the worker
+    Ref<ArrayMesh> result;           // surface arrays from the worker
     bool result_ready = false;
 };
 

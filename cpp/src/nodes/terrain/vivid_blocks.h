@@ -19,6 +19,10 @@
 //    last point that bears it; both come out of the contact forces, nothing decides them;
 //  - a contact bears no more than the strength of the ground times its area. A block on a thin edge
 //    crushes it and comes down until enough of it lies on the ground.
+//  - BEND: it is stiff only as far as its ground is strong. In every step the forces on one side of a
+//    section (contacts, weight, inertia) bend it; more than the section bears, and it snaps there. So a
+//    sheet of rock a metre thick does not reach over a hollow (cantilever: 3 x density x g x L^2 / h),
+//    a mountain does, and in free fall nothing is bent at all.
 //
 // No nodes, no physics server: runs in unit tests against the textbook answers.
 namespace vivid_blocks {
@@ -31,8 +35,18 @@ struct Point { // a patch of the surface; frame of the block, from the middle of
     float area = 1.0f;
     float flat = 1.0f; // 1 = a face, less = an edge or a corner
 };
+struct Lump { godot::Vector3 at; float share = 0.0f; }; // of the mass
+struct Section { // a plane it may snap along; `far` = the side n points to
+    godot::Vector3 n, middle;
+    float at = 0.0f, area = 0.0f;
+    godot::Vector3 axis[2];              // of the section: along the thickness, across it
+    float bears[2] = { 1e9f, 1e9f };     // m3, its modulus against bending about axis 1 and about axis 0
+    float thick = 0.0f;                  // of a sheet that bears as much
+};
 struct Shape {
     std::vector<Point> points;
+    std::vector<Lump> lumps;
+    std::vector<Section> sections;
     godot::Basis unturn;    // inverse inertia of one kilogram
     float grain = 1.0f;     // metres a point stands for
 };
@@ -72,8 +86,15 @@ struct Block {
     bool beside = false;    // `other` may hold something
     float crushed = 0.0f;   // metres it sank into what bears it since somebody asked
     float sinking = 0.0f;   // of it, in the last step
+    float strength = 0.0f;  // Pa, in bending; 0 = never snaps
+    std::vector<godot::Vector3> bend; // N m in each section, evened out over a few steps
+    int steps = 0;
+    int snapped = -1;       // the section that has given way
     float shoved = 0.0f;    // impulse a moving block gave to this fixed one
 };
+
+// The sections and lumps of a body given as cubes of one metre: middles, from the middle of its mass.
+void cut_up(const std::vector<godot::Vector3> &p_cubes, Shape &r_shape);
 
 // Runs p_do(0 .. p_count - 1), in any order and on any threads, and returns when all are done.
 using Spread = std::function<void(int p_count, const std::function<void(int)> &p_do)>;

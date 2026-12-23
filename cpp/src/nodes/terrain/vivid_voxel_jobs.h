@@ -130,6 +130,7 @@ public:
     };
     List<VoxelizationResult> voxelization_result_queue;
     std::mutex voxelization_result_queue_mutex;
+    int results_waited = 0; // FRAME-SHARE
     void process_voxelization_results();
 
     struct LodUpgradeResult {

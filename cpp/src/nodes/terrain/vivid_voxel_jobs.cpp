@@ -397,20 +397,16 @@ void VividVoxelJobs::_voxelize_chunk_task(void *p_userdata) {
 }
 
 void VividVoxelJobs::process_voxelization_results() {
-    List<VoxelizationResult> local_results;
-    {
-        std::lock_guard<std::mutex> lock(voxelization_result_queue_mutex);
-        while (!voxelization_result_queue.is_empty()) {
-            local_results.push_back(voxelization_result_queue.front()->get());
+    // FRAME-SHARE: one after another; what stays in the queue keeps its claim.
+    for (bool first = true;; first = false) {
+        VoxelizationResult result;
+        {
+            std::lock_guard<std::mutex> lock(voxelization_result_queue_mutex);
+            if (voxelization_result_queue.is_empty()) break;
+            if (first ? !manager->take_turn(results_waited) : !manager->share_left()) break;
+            result = voxelization_result_queue.front()->get();
             voxelization_result_queue.pop_front();
         }
-    }
-
-    if (!local_results.is_empty()) {
-        VIVID_LOG_HOT("[VOX-RESULT] Processing ", local_results.size(), " voxelization results");
-    }
-
-    for (const VoxelizationResult &result : local_results) {
         VividTerrainChunk *chunk = Object::cast_to<VividTerrainChunk>(
             ObjectDB::get_instance(result.chunk_id)
         );
@@ -432,7 +428,8 @@ void VividVoxelJobs::process_voxelization_results() {
         VividSparseVoxelChunk *voxel_chunk = Object::cast_to<VividSparseVoxelChunk>(
             ObjectDB::get_instance(result.voxel_chunk_id)
         );
-        if (!voxel_chunk || voxel_chunk->is_queued_for_deletion()) {
+        // A result may wait a few frames (FRAME-SHARE): the chunk may stand elsewhere by now, with another layer.
+        if (!voxel_chunk || voxel_chunk->is_queued_for_deletion() || chunk->sparse_voxel_chunk != voxel_chunk) {
             continue;
         }
 
@@ -790,7 +787,9 @@ void VividVoxelJobs::process_heightmap_results() {
 }
 
 void VividVoxelJobs::process_pending_sparse_free() {
-    while (!pending_sparse_free.is_empty()) {
+    // Each entry once a frame: what still waits goes to the back of this very queue, and its claim is
+    // released on this thread, by the result handlers. A loop until empty never ended.
+    for (int left = pending_sparse_free.size(); left > 0; left--) {
         DeferredSparseFree entry = pending_sparse_free.front()->get();
         pending_sparse_free.pop_front();
         entry.frames_pending++;

@@ -20,6 +20,7 @@ class VividTerrainChunk;
 // create/destroy logic. Main-thread only; no Godot API calls from workers.
 // Lock hierarchy: no internal mutexes; reads active_chunks via context (main thread).
 
+class VividTerrainManager;
 class VividCollisionManager {
 public:
     VividCollisionManager();
@@ -40,10 +41,11 @@ public:
     void queue_voxel_collider(VividSparseVoxelChunk *p_sparse, const PackedVector3Array &p_vertices,
                               const PackedInt32Array &p_indices, uint32_t p_edit_revision);
     void cancel_voxel_collider(VividSparseVoxelChunk *p_sparse);
-    void process_voxel_colliders(const Vector3 &p_player_pos);
+    void process_voxel_colliders(const Vector3 &p_player_pos, VividTerrainManager *p_manager);
     void clear_voxel_colliders();
     int pending_voxel_colliders() const { return (int)voxel_jobs.size(); }
     static const uint64_t VOXEL_COLLIDER_BUDGET_USEC = 1500;
+    int colliders_waited = 0;
 
     // P0-COL: When false, manager skips heightmap collision creation.
     bool heightmap_collisions_enabled = true;

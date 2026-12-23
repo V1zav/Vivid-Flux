@@ -485,6 +485,19 @@ void VividDebris::_finish_piece(const VividBiomeData *p_biome, float p_sharpness
     if (radius >= BIG_RADIUS && r_piece.samples >= BIG_SAMPLES) _shape_block(g, mesh.normals, r_piece);
     r_piece.cut = pack<PackedVector2Array>(cut);
     r_piece.rest = pack<PackedFloat32Array>(rest);
+    // Packing the vertices is most of the price of a mesh, and the engine lets any thread do it; the
+    // rendering server takes the bytes over on its own thread.
+    Array arrays;
+    arrays.resize(Mesh::ARRAY_MAX);
+    arrays[Mesh::ARRAY_VERTEX] = r_piece.vertices;
+    arrays[Mesh::ARRAY_NORMAL] = r_piece.normals;
+    arrays[Mesh::ARRAY_COLOR] = r_piece.colors;
+    arrays[Mesh::ARRAY_TEX_UV] = r_piece.cut;
+    arrays[Mesh::ARRAY_CUSTOM0] = r_piece.rest;
+    arrays[Mesh::ARRAY_INDEX] = r_piece.indices;
+    r_piece.look.instantiate();
+    r_piece.look->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, Array(), Dictionary(),
+                                          (uint64_t)Mesh::ARRAY_CUSTOM_RGB_FLOAT << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT);
 }
 
 // What a block meets the world with: its surface in patches, a point for each, and its inertia.
@@ -522,17 +535,21 @@ void VividDebris::_shape_block(const Solid &g, const PackedVector3Array &p_norma
     for (const auto &e : patches)
         if (e.second.area > 0.05f) shape->points.push_back({ v[e.second.at], e.second.turn.normalized(), e.second.area, e.second.turn.length() / e.second.area });
     double xx = 0.0, yy = 0.0, zz = 0.0, xy = 0.0, xz = 0.0, yz = 0.0, all = 0.0;
+    std::vector<Vector3> cubes;
+    cubes.reserve((size_t)r_piece.samples);
     const Vector3 middle = r_piece.centre - Vector3((float)g.ox, (float)g.oy, (float)g.oz);
     for (int z = 0; z < g.sx; z++)
         for (int y = 0; y < g.sy; y++)
             for (int x = 0; x < g.sx; x++) {
                 if (g.d[g.at(x, y, z)] < 0.0f) continue;
                 const Vector3 p = Vector3((float)x, (float)y, (float)z) - middle;
+                cubes.push_back(p);
                 xx += p.x * p.x; yy += p.y * p.y; zz += p.z * p.z; xy += p.x * p.y; xz += p.x * p.z; yz += p.y * p.z;
                 all += 1.0;
             }
     const auto part = [&](double p_v) { return (float)(p_v / all); };
     shape->unturn = Basis(part(yy + zz) + 0.2f, -part(xy), -part(xz), -part(xy), part(xx + zz) + 0.2f, -part(yz), -part(xz), -part(yz), part(xx + yy) + 0.2f).inverse();
+    vivid_blocks::cut_up(cubes, *shape);
     r_piece.block = shape;
 }
 
@@ -575,7 +592,8 @@ void VividDebris::_crack(const Solid &g, const StrikeTask &p_task, const std::ve
             int64_t inside = 0;
             for (int pass = 0; pass < 2; pass++) {
                 // Never more shards than there may be bodies.
-                const float cell = std::max(p_task.spec.shard_size, std::cbrt((float)inside / (landed ? h.extents.x : 0.7f * (float)MAX_NEW_PIECES)));
+                const float cell = landed && h.extents.y > 0.0f ? std::max(p_task.spec.shard_size, h.extents.y) // BEND: a sheet, see _snap
+                                          : std::max(p_task.spec.shard_size, std::cbrt((float)inside / (landed ? h.extents.x : 0.7f * (float)MAX_NEW_PIECES)));
                 const int across = (int)std::ceil(2.0f * reach / cell) + 4;
                 for (int z = z0; z <= z1; z++)
                     for (int y = y0; y <= y1; y++)
@@ -1269,7 +1287,9 @@ void VividDebris::_search(void *p_userdata) {
             const bool dust = spec.loose() && t->biome->ground_kind_at((float)x, (float)z, 0.1f) == VividGroundMaterial::DUST;
             const bool all = spec_at(x, z, s.natural - 30.0f).repose < 90.0f; // no rock under it
             s.hard = std::min(s.top, std::max(s.natural - (all ? 60.0f : dust ? 8.0f : t->biome->soil_depth_at((float)x, (float)z)), first == INT_MIN ? -1e6f : (float)first));
-            if (edited) s.hard = std::min(s.hard, edited->edits.heap_base(x, z, s.top)); // what was heaped here is loose all through
+            s.grip = 4.0f * spec.strength * 1e6f / (spec.density * 9.8f);
+            s.whole = edited ? edited->edits.heap_base(x, z, s.top) : s.top; // what was heaped here is loose all through
+            s.hard = std::min(s.hard, s.whole);
             return s;
         };
         vivid_statics::SoilMap soil;
@@ -1281,7 +1301,7 @@ void VividDebris::_search(void *p_userdata) {
                         for (const Vector2i &step : { Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1) }) open.push_back(key_of(x + step.x, z + step.y));
         std::sort(open.begin(), open.end());
         open.erase(std::unique(open.begin(), open.end()), open.end());
-        for (const int passes : { 4, 6, 10, 16, 40 }) {
+        for (const int passes : { 2, 3, 4, 6, 8, 12, 20, 40 }) {
             if (open.empty() || mgr->shutting_down.load()) break;
             std::unordered_map<int64_t, float> before;
             for (const auto &s : soil) before[s.first] = s.second.top;
@@ -1506,7 +1526,8 @@ void VividDebris::_wait_for_chunks(Piece &p_piece, const std::vector<Vector2i> &
 
 void VividDebris::_apply_struck() {
     const uint64_t t0 = vivid_prof::now_usec();
-    while (vivid_prof::now_usec() - t0 < SPAWN_BUDGET_USEC) { // the rest waits for the next frame
+    for (bool first = true;; first = false) { // the rest waits for the next frame
+        if (first ? !manager->take_turn(struck_waited) : vivid_prof::now_usec() - t0 >= SPAWN_BUDGET_USEC || !manager->share_left()) break;
         if (breaking.body_id == 0) {
             std::lock_guard<std::mutex> lock(result_mutex);
             if (struck.empty()) break;
@@ -1587,7 +1608,9 @@ void VividDebris::_apply_stamped() {
     std::vector<Stamped> done;
     {
         std::lock_guard<std::mutex> lock(result_mutex);
-        done.swap(stamped);
+        if (stamped.empty() || !manager->take_turn(stamped_waited)) return;
+        done.push_back(std::move(stamped.front())); // one a frame: each cuts into every chunk around it
+        stamped.erase(stamped.begin());
     }
     for (const Stamped &r : done) {
         for (Piece &p : pieces) {
@@ -1800,7 +1823,7 @@ void VividDebris::_finish_apply() {
     while (gone_next < gone.size()) { // a hillside is dozens of chunks: a few per frame
         const auto &g = gone[gone_next++];
         manager->remove_runs_from(Vector2i(g.first.first, g.first.second), g.second, gone_floor);
-        if (vivid_prof::now_usec() - t0 > SPAWN_BUDGET_USEC && gone_next < gone.size()) return;
+        if ((vivid_prof::now_usec() - t0 > SPAWN_BUDGET_USEC || !manager->share_left()) && gone_next < gone.size()) return;
     }
     std::vector<VividVoxelEdits::Layer> rubble;
     for (const Built &p : spawning) rubble.insert(rubble.end(), p.rubble.begin(), p.rubble.end());
@@ -1847,20 +1870,8 @@ VividDebris::Piece VividDebris::_make(Built &p_piece) {
             material->set_shader_parameter("detached", true);
         }
     }
-    Array arrays;
-    arrays.resize(Mesh::ARRAY_MAX);
-    arrays[Mesh::ARRAY_VERTEX] = p_piece.vertices;
-    arrays[Mesh::ARRAY_NORMAL] = p_piece.normals;
-    arrays[Mesh::ARRAY_COLOR] = p_piece.colors;
-    arrays[Mesh::ARRAY_TEX_UV] = p_piece.cut;
-    arrays[Mesh::ARRAY_CUSTOM0] = p_piece.rest;
-    arrays[Mesh::ARRAY_INDEX] = p_piece.indices;
-    Ref<ArrayMesh> mesh;
-    mesh.instantiate();
-    mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, Array(), Dictionary(),
-                                  (uint64_t)Mesh::ARRAY_CUSTOM_RGB_FLOAT << Mesh::ARRAY_FORMAT_CUSTOM0_SHIFT);
     MeshInstance3D *look = memnew(MeshInstance3D);
-    look->set_mesh(mesh);
+    look->set_mesh(p_piece.look);
     if (material.is_valid()) look->set_material_override(material);
 
     RigidBody3D *body = memnew(RigidBody3D);
@@ -1922,6 +1933,7 @@ VividDebris::Piece VividDebris::_make(Built &p_piece) {
         b.shape = piece.shape.get();
         b.mass = MAX(1.0f, p_piece.mass);
         b.ground = { surface->get_friction(), p_piece.spec.strength > 0.0f ? p_piece.spec.strength * CRUSH_STRENGTH : 1e12f };
+        b.strength = p_piece.spec.strength * 1e6f * SNAP_STRENGTH;
         b.damp = std::abs(p_piece.spec.gravity_scale) < 0.01f ? 0.6f : 0.0f;
         b.radius = radius;
         b.inside = [solid = p_piece.solid, centre = p_piece.centre](const Vector3 &p_at) {
@@ -2116,7 +2128,8 @@ void VividDebris::_update_ground() {
     }
     const uint64_t t0 = vivid_prof::now_usec();
     size_t done = 0;
-    for (; done < laid.size() && (done == 0 || vivid_prof::now_usec() - t0 < GROUND_BUDGET_USEC); done++) {
+    const bool my_turn = !laid.empty() && manager->take_turn(ground_waited);
+    for (; done < laid.size() && (done == 0 ? my_turn : vivid_prof::now_usec() - t0 < GROUND_BUDGET_USEC && manager->share_left()); done++) {
         const GroundMade &m = laid[done];
         const auto g = std::find_if(grounds.begin(), grounds.end(), [&](const Ground &p_g) { return p_g.ticket == m.ticket; });
         if (g == grounds.end()) continue; // dropped meanwhile, or of another world
@@ -2408,6 +2421,9 @@ bool VividDebris::_take_blocks() {
         p.block.land.swap(b.land);
         p.block.other.swap(b.other);
         p.block.beside = b.beside;
+        p.block.bend = std::move(b.bend);
+        p.block.steps = b.steps;
+        if (b.snapped >= 0) p.block.snapped = b.snapped;
         p.block.crushed += b.crushed - job->crushed[i];
         if (!b.fixed && !p.handled) {
             p.block.at = b.at;
@@ -2462,6 +2478,7 @@ void VividDebris::_step_blocks(int p_ticks) {
     for (Piece *p : all) {
         p->handled = false;
         p->block.shoved = 0.0f;
+        p->block.snapped = -1;
         std::vector<vivid_blocks::Touch> on_land, on_other; // moved, not copied: they are most of a block
         on_land.swap(p->block.land);
         on_other.swap(p->block.other);
@@ -2509,7 +2526,32 @@ void VividDebris::_smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, 
 
 float VividDebris::_crack_speed(const Piece &p_piece) {
     if (p_piece.samples < CRACK_SAMPLES || p_piece.spec.merges || p_piece.spec.shard_size <= 0.0f || p_piece.spec.strength <= 0.0f) return 1e9f;
-    return 5.0f * std::sqrt(p_piece.spec.strength) * std::pow(10.0f / MAX(3.0f, p_piece.radius), 0.3f);
+    // A sheet breaks from a blow a boulder does not notice.
+    const float thick = (float)p_piece.samples / ((float)Math_PI * p_piece.radius * p_piece.radius), stout = CLAMP(2.0f * thick / p_piece.radius, 0.2f, 1.0f);
+    return 5.0f * stout * std::sqrt(p_piece.spec.strength) * std::pow(10.0f / MAX(3.0f, p_piece.radius), 0.3f);
+}
+
+// BEND: the solver found a section bent past its strength. Rock goes to shards as wide as it can reach over
+// a hollow without breaking again; soil has no shape to keep, it lies down as a heap.
+void VividDebris::_snap(Piece &p_piece, RigidBody3D *p_body, int p_section) {
+    const vivid_blocks::Section &s = p_piece.shape->sections[(size_t)p_section];
+    const float thick = s.thick, g = p_piece.block.pull.length();
+    p_piece.crack_pause = SNAP_PAUSE;
+    if (p_piece.spec.merges || p_piece.spec.shard_size <= 0.0f) {
+        p_piece.fell = true;
+        _settle(p_piece, p_body, true); // see "merge" in process()
+        VIVID_LOG("[DEBRIS] ", p_piece.samples, " m3, ", thick, " m thick, falls apart");
+        return;
+    }
+    const float reach = std::sqrt(p_piece.block.strength * thick / (3.0f * p_piece.spec.density * MAX(1.0f, g)));
+    Hit h;
+    h.shape = BRUSH_CRACK;
+    h.centre = p_piece.centre + s.middle;
+    h.extents.x = (float)SNAP_SHARDS;
+    h.extents.y = MAX(1.6f * reach, std::sqrt((float)p_piece.samples / MAX(1.0f, thick) / (float)SNAP_SHARDS));
+    h.time = manager->world_time;
+    p_piece.hits.push_back(h);
+    VIVID_LOG("[DEBRIS] ", p_piece.samples, " m3, ", thick, " m thick, reaches ", reach, " m: snaps into shards of ", h.extents.y, " m");
 }
 
 void VividDebris::process(double delta) {
@@ -2517,13 +2559,13 @@ void VividDebris::process(double delta) {
     VIVID_PROF_SCOPE(DEBRIS);
     const uint64_t t0 = vivid_prof::now_usec();
     if (in_flight && spawning.empty()) _apply();
-    if (!spawning.empty()) {
+    if (!spawning.empty() && manager->take_turn(spawn_waited)) {
         if (task_seed != manager->seed) { spawning.clear(); fresh.clear(); in_flight = false; }
         const uint64_t s0 = vivid_prof::now_usec();
         while (spawn_next < spawning.size() && spawn_next < (size_t)MAX_NEW_PIECES && spawning[spawn_next].vertices.size() > 0) {
             Built &next = spawning[spawn_next++];
             fresh.push_back(_place(_make(next), Transform3D(Basis(), next.centre))->body_id);
-            if (vivid_prof::now_usec() - s0 > SPAWN_BUDGET_USEC) break;
+            if (vivid_prof::now_usec() - s0 > SPAWN_BUDGET_USEC || !manager->share_left()) break;
         }
         if (!spawning.empty() && (spawn_next >= spawning.size() || spawn_next >= (size_t)MAX_NEW_PIECES || spawning[spawn_next].vertices.size() == 0)) _finish_apply();
     }
@@ -2666,6 +2708,10 @@ void VividDebris::process(double delta) {
                 }
                 if (p.spec.merges && p.peak - speed > 1.5f) p.fell = true;
                 p.crack_pause -= 1.0f / 60.0f;
+                if (p.shape && p.block.snapped >= 0 && p.crack_pause <= 0.0f && !p.striking && !p.stamping && p.hits.empty() && (int)pieces.size() < MAX_PIECES * 3 / 4)
+                    timed("snap", [&] { _snap(p, body, p.block.snapped); });
+                p.block.snapped = -1;
+                if (p.settled) { i++; continue; }
                 const float crack = _crack_speed(p);
                 if (p.peak - speed > crack && p.crack_pause <= 0.0f && !p.striking && p.hits.empty() && (int)pieces.size() < MAX_PIECES * 3 / 4) {
                     p.crack_pause = 0.8f;
