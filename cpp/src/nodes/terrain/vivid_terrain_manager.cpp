@@ -85,7 +85,7 @@ VividTerrainManager::VividTerrainManager() {
 
 VividTerrainManager::~VividTerrainManager() {
     // One ordered teardown, and it is idempotent (CAS on shutting_down), so this is a no-op
-    // whenever WM_CLOSE_REQUEST or EXIT_TREE already ran it — which is the normal case.
+    // whenever WM_CLOSE_REQUEST, EXIT_TREE or PREDELETE already ran it — which is always the case.
     //
     // The destructor deliberately touches NO chunk. It used to iterate active_chunks and call
     // into every chunk here; by the time a destructor runs, the scene tree has already given
@@ -148,7 +148,10 @@ void VividTerrainManager::_notification(int p_what) {
     // barrier is worth anything. EXIT_TREE stays as a backstop for paths that never send it
     // (SceneTree::quit() from code, the editor's Stop button on some platforms) — by then the
     // per-chunk guards below have already done the waiting.
-    if (p_what == NOTIFICATION_WM_CLOSE_REQUEST || p_what == NOTIFICATION_EXIT_TREE) {
+    //
+    // PREDELETE is for a manager that never was in the tree (a scene instantiated and freed): it already
+    // has chunks, and Godot frees them after this very notification, before the destructor.
+    if (p_what == NOTIFICATION_WM_CLOSE_REQUEST || p_what == NOTIFICATION_EXIT_TREE || p_what == NOTIFICATION_PREDELETE) {
         begin_shutdown();
         return;
     }

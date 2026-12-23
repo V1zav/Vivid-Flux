@@ -1,6 +1,6 @@
 extends SceneTree
 ## Eyes for the ground physics: one event from the blow to rest, in real time, seen from two sides.
-##   Godot_console.exe --path . -s res://tests/debris_film.gd -- scene=undermine mat=soil [perf] [world=3716 at=192,174]
+##   [SIZE=1600x900] bash tools/play.sh -s res://tests/debris_film.gd -- scene=undermine mat=soil [perf] [world=3716 at=192,174]
 ## Writes logs/film/<name>/: a_0000.jpg + b_0000.jpg every 0.1 s, frames.csv (every frame), report.json.
 ## tools/film_sheet.py makes contact sheets of it. "perf": nothing is filmed, frame times are clean.
 ## mat: natural (what the place is made of), or every kind of ground replaced by soil / rock.
@@ -79,8 +79,6 @@ func _run() -> void:
 	scene.get_node("VividWeather").set("forced", 0)
 	root.add_child(scene)
 	current_scene = scene
-	root.size = Vector2i(1600, 900) if _perf else VIEW * 2
-	root.unfocusable = true
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 	Engine.max_fps = 0 if _perf else 60
 	for i in 3: await process_frame

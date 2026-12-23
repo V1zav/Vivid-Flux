@@ -39,4 +39,6 @@ func _check(path: String, is_scene: bool) -> void:
 			print("RESCHECK FAIL instantiate ", path)
 			return
 		inst.free()
+		for i in 4: # the freed memory gets used again: a teardown that touches the dead falls here (FREE-UNSEEN)
+			(res as PackedScene).instantiate().free()
 	_ok += 1
