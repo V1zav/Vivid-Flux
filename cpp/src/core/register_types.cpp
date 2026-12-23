@@ -4,6 +4,7 @@
 #include "../data/elements/vivid_element_data.h"
 #include "../data/elements/vivid_spell_filter.h"
 #include "../data/resources/vivid_biome_data.h"
+#include "../data/resources/vivid_enemy_data.h"
 #include "../data/resources/vivid_ground_material.h"
 #include "../data/resources/vivid_rune.h"
 
@@ -22,6 +23,8 @@
 #include "../nodes/poi/vivid_pickup.h"
 #include "../nodes/poi/vivid_extraction_point.h"
 #include "../nodes/enemy/vivid_enemy.h"
+#include "../nodes/enemy/vivid_enemy_director.h"
+#include "../nodes/enemy/vivid_enemy_point.h"
 #include "../nodes/magic/vivid_magic_wall.h"
 #include "../nodes/magic/vivid_workbench.h"
 #include "../nodes/player/vivid_settings_menu.h"
@@ -57,6 +60,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     ClassDB::register_class<VividBiomeData>();
     ClassDB::register_class<VividGroundMaterial>();
     ClassDB::register_class<VividRune>();
+    ClassDB::register_class<VividEnemyData>();
 
     // 2. Затем компоненты и логика
     ClassDB::register_class<VividInventoryComponent>();
@@ -77,6 +81,8 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
 
     // Combat
     ClassDB::register_class<VividEnemy>();
+    ClassDB::register_class<VividEnemyPoint>();
+    ClassDB::register_class<VividEnemyDirector>();
 
     // Magic forms
     ClassDB::register_class<VividMagicWall>();

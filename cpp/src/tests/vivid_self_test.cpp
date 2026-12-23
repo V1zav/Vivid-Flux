@@ -12,6 +12,7 @@
 #ifdef VIVID_VERBOSE
 
 #include "../core/vivid_log.h"
+#include "../nodes/enemy/vivid_enemy_path.h"
 #include "../nodes/magic/vivid_beam_optics.h"
 #include "../data/resources/vivid_landform.h"
 #include "../nodes/world/vivid_weather.h"
@@ -871,6 +872,77 @@ void test_filter_scheme() {
           "scheme.parts_combine");
 }
 
+// ENEMY-PATH on lands with known answers. The land is a height function plus one wall x = 4.5 that
+// stands from z = p_wall_from upwards.
+void test_enemy_path() {
+    using namespace vivid_enemy_path;
+    const Vector3 up(0, 1, 0);
+    const auto build = [&up](PathField &f, float (*p_height)(float, float), float p_wall_from) {
+        World w;
+        w.floor = [p_height](const Vector3 &a, float depth, Vector3 &g) {
+            const float h = p_height(a.x, a.z);
+            g = Vector3(a.x, h, a.z);
+            return a.y >= h && a.y - h <= depth;
+        };
+        w.open = [p_wall_from](const Vector3 &a, const Vector3 &b) {
+            if ((a.x - 4.4f) * (b.x - 4.4f) > 0.0f) return true;
+            const float z = Math::lerp(a.z, b.z, (4.4f - a.x) / (b.x - a.x));
+            return z < p_wall_from;
+        };
+        f.begin(Vector3(0, p_height(0, 0), 0), up);
+        int steps = 0;
+        while (!f.step(w, 90) && steps < 1000) steps++;
+        return steps;
+    };
+    const auto walk = [](const PathField &f, Vector3 p, float (*p_height)(float, float), float &r_length) {
+        r_length = 0.0f;
+        Vector3 way;
+        for (int i = 0; i < 400 && f.direction_at(p, way); i++) {
+            p += way * 0.25f;
+            p.y = p_height(p.x, p.z);
+            r_length += 0.25f;
+        }
+        return Vector2(p.x, p.z).length() < 2.0f;
+    };
+    constexpr float NO_WALL = 1e9f;
+    char buf[96];
+    float length = 0.0f;
+
+    const auto flat = [](float, float) { return 0.0f; };
+    PathField f;
+    Vector3 way;
+    check(!f.direction_at(Vector3(5, 0, 0), way), "enemy.path_empty_gives_nothing");
+    const int steps = build(f, flat, NO_WALL);
+    std::snprintf(buf, sizeof(buf), "%d steps of 90 rays", steps);
+    check(steps > 10 && steps < 60, "enemy.path_is_spread_over_ticks", buf);
+    check(f.direction_at(Vector3(12, 0, 0), way) && way.x < -0.99f, "enemy.path_flat_is_straight");
+    check(walk(f, Vector3(12, 0, 9), flat, length) && length < 17.0f, "enemy.path_flat_arrives");
+    check(!f.direction_at(Vector3(PathField::RADIUS + 3, 0, 0), way), "enemy.path_outside_says_so");
+
+    // Wall from z = -6 up to the edge of the field: the way from (12, 0, 6) leads around its end.
+    build(f, flat, -6.0f);
+    const bool arrived = walk(f, Vector3(12, 0, 6), flat, length);
+    std::snprintf(buf, sizeof(buf), "%.1f m", length);
+    check(arrived && length > 20.0f && length < 30.0f, "enemy.path_goes_around_a_wall", buf);
+
+    // A 45 degree ramp is a way, a 2.2 m ledge of the same height is not.
+    const auto ramp = [](float x, float) { return CLAMP(x - 6.0f, 0.0f, 9.0f); };
+    build(f, ramp, NO_WALL);
+    check(walk(f, Vector3(18, 9, 0), ramp, length), "enemy.path_climbs_a_ramp");
+    const auto ledge = [](float x, float) { return x > 6.7f ? 2.2f : 0.0f; };
+    build(f, ledge, NO_WALL);
+    check(!f.direction_at(Vector3(12, 2.2f, 0), way), "enemy.path_does_not_climb_a_ledge");
+
+    // steer: straight when open, sideways when the front is shut, nowhere when all is.
+    const Vector3 fwd(0, 0, -1);
+    const auto front = [&fwd](const Vector3 &d) { return d.dot(fwd) > 0.7f; };
+    check(steer(fwd, Vector3(), Vector3(), up, [](const Vector3 &) { return false; }).is_equal_approx(fwd), "enemy.steer_open");
+    const Vector3 side = steer(fwd, Vector3(), Vector3(1, 0, 0), up, front);
+    check(side.dot(fwd) > 0.4f && side.x > 0.5f, "enemy.steer_goes_around_and_keeps_its_side");
+    check(steer(fwd, Vector3(), Vector3(), up, [](const Vector3 &) { return true; }) == Vector3(), "enemy.steer_shut_in");
+    check(steer(fwd, Vector3(1.5f, 0, 0), Vector3(), up, [](const Vector3 &) { return false; }).x > 0.4f, "enemy.steer_leaves_room");
+}
+
 void test_landform_shares() {
     // REGION-SHARE: a configured share is the share of the world, for any seed.
     using namespace vivid_landform;
@@ -965,6 +1037,7 @@ int VividSelfTest::run() {
     test_input_bindings();
     test_beam_optics();
     test_filter_scheme();
+    test_enemy_path();
     test_marching_cubes_plane();
     test_landform_shares();
     test_landform_walls();

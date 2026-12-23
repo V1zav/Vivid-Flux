@@ -16,7 +16,7 @@ namespace {
 
 const char *const SECTION_NAMES[SECTION_COUNT] = {
     "terrain", "persist", "pregen", "gen_q", "stream", "hm_apply", "lod_scan",
-    "vox_disp", "lod_disp", "vox_fin", "lod_fin", "sparse_free", "hm_col", "collider", "far", "debris", "brush",
+    "vox_disp", "lod_disp", "vox_fin", "lod_fin", "sparse_free", "hm_col", "collider", "far", "debris", "brush", "enemies",
 };
 
 struct SectionStats {
