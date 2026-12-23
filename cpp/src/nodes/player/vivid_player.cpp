@@ -198,7 +198,7 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     // The workbench takes over the input: the world goes on, the character stands still. The key
     // is consumed, or Tab would also move the UI focus.
     if (event->is_action_pressed(act::WORKBENCH) || (workbench->is_visible() && event->is_action_pressed(act::TOGGLE_MOUSE))) {
-        buffered_command = CMD_NONE;
+        _drop_commands();
         workbench->toggle();
         get_viewport()->set_input_as_handled();
         return;
@@ -212,7 +212,7 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
         return;
     }
     if (event->is_action_pressed(act::TOGGLE_MOUSE)) { // Esc / Start: menu, which also frees the mouse
-        buffered_command = CMD_NONE;
+        _drop_commands();
         settings_menu->toggle();
         get_viewport()->set_input_as_handled();
         return;
@@ -238,6 +238,25 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
         camera_rotation_x = CLAMP(camera_rotation_x, -Math_PI / 2.1f, Math_PI / 2.1f);
     }
 
+    // PLACING: while a wall is being placed the wheel belongs to it.
+    if (magic.is_aiming()) {
+        const int steps = (int)event->is_action_pressed(act::PLACE_UP) - (int)event->is_action_pressed(act::PLACE_DOWN);
+        if (steps != 0) {
+            if (i->is_action_pressed(act::SPRINT)) magic.push_wall(steps);
+            else magic.turn_wall(steps);
+            return;
+        }
+        if (event->is_action_pressed(act::CAST)) {
+            magic.cancel_aim();
+            return;
+        }
+        if (event->is_action_released(act::CAST_WALL)) {
+            magic.end_aim();
+            _press_command(CMD_WALL);
+            return;
+        }
+    }
+
     // The wheel sets the flight speed.
     if (observer && click.is_valid() && click->is_pressed()) {
         const float factor = click->get_button_index() == MOUSE_BUTTON_WHEEL_UP ? 1.25f
@@ -250,7 +269,7 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     else if (event->is_action_pressed(act::ATTACK)) _press_command(CMD_ATTACK);
     else if (event->is_action_pressed(act::CAST)) _press_command(CMD_CAST);
     else if (event->is_action_pressed(act::INTERACT)) _try_interact();          // pick up loot / POI
-    else if (event->is_action_pressed(act::CAST_WALL)) _press_command(CMD_WALL); // magic form 2
+    else if (event->is_action_pressed(act::CAST_WALL)) magic.aim_wall(); // cast on release
     else if (event->is_action_pressed(act::CYCLE_ELEMENT)) magic.cycle_element();
     else if (event->is_action_pressed(act::DASH)) _press_command(CMD_DASH);      // i-frames while dashing
     else if (event->is_action_pressed(act::EXTRACT)) extract_run();             // TEMP stub (no Hub yet)
@@ -266,7 +285,7 @@ void VividPlayer::_physics_process(double delta) {
     
     // Movement / look through gameplay actions (INPUT-ACTIONS), never ui_* or raw keys.
     namespace act = vivid_input;
-    const bool busy = _ui_open();
+    const bool busy = is_ui_open();
     Vector2 input_dir, look;
     if (!busy) {
         input_dir = input->get_vector(act::MOVE_LEFT, act::MOVE_RIGHT, act::MOVE_FORWARD, act::MOVE_BACK);
@@ -382,7 +401,7 @@ void VividPlayer::set_observer(bool p_on) {
 
 void VividPlayer::_move_observer(const Vector2 &p_dir, double delta) {
     Vector3 way = camera->get_global_transform().basis.xform(Vector3(p_dir.x, 0, p_dir.y));
-    if (!_ui_open()) {
+    if (!is_ui_open()) {
         const Input *input = Input::get_singleton();
         way += up * (input->get_action_strength(vivid_input::JUMP) - input->get_action_strength(vivid_input::FLY_DOWN));
         if (input->is_action_pressed(vivid_input::SPRINT)) way *= 3.0f;
@@ -405,7 +424,7 @@ void VividPlayer::_update_footsteps(double delta) {
     emit_signal("footstep", sole + way.cross(up).normalized() * (0.17f * (float)step_side), way, step_side);
 }
 
-bool VividPlayer::_ui_open() const { return workbench->is_visible() || settings_menu->is_visible(); }
+bool VividPlayer::is_ui_open() const { return workbench->is_visible() || settings_menu->is_visible(); }
 
 void VividPlayer::apply_user_settings() {
     sensitivity = (float)vivid_settings::get("controls", "mouse_sensitivity", sensitivity);
@@ -461,7 +480,7 @@ void VividPlayer::update_camera(double delta) {
     eye_height = current + (target_eye - current) * t;
 }
 
-void VividPlayer::_process(double) {
+void VividPlayer::_process(double delta) {
     if (!camera) return;
     static constexpr float JUMP_CUT = 4.0f; // metres in one tick: a teleport, not a movement
     const Engine *engine = Engine::get_singleton();
@@ -476,6 +495,10 @@ void VividPlayer::_process(double) {
     const Vector3 shown = eye_before.lerp(eye_now, (float)engine->get_physics_interpolation_fraction());
     camera->set_rotation(Vector3(camera_rotation_x, 0, 0));
     camera->set_position(Vector3(0.0f, eye_height, 0.0f) + xf.basis.inverse().xform(shown - xf.origin));
+
+    // The release may never come (the window lost the focus): then nothing is cast.
+    if (magic.is_aiming() && !Input::get_singleton()->is_action_pressed(vivid_input::CAST_WALL)) magic.cancel_aim();
+    magic.update_aim(delta); // after the eye it looks from
 }
 
 // Геттеры и сеттеры
@@ -520,6 +543,11 @@ bool VividPlayer::_try_command(int p_command) {
     }
 }
 
+void VividPlayer::_drop_commands() {
+    buffered_command = CMD_NONE;
+    magic.cancel_aim();
+}
+
 void VividPlayer::_press_command(int p_command) {
     buffered_command = _try_command(p_command) ? CMD_NONE : p_command;
     buffer_timer = INPUT_BUFFER_TIME;
@@ -553,7 +581,7 @@ void VividPlayer::_die() {
     abort_run();
     hp = max_hp;
     melee.cancel();
-    buffered_command = CMD_NONE;
+    _drop_commands();
     const VividTerrainManager *terrain = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"));
     Vector3 p = get_global_position();
     if (terrain && terrain->get_biome_data().is_valid()) {

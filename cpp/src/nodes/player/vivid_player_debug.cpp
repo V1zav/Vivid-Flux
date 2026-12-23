@@ -1,4 +1,5 @@
 #include "vivid_player_debug.h"
+#include "vivid_crosshair.h"
 #include "vivid_minimap.h"
 #include "vivid_player.h"
 #include "../terrain/vivid_terrain_manager.h"
@@ -22,6 +23,7 @@ using namespace godot;
 using vivid_input::key_label;
 
 static const float HUD_PERIOD = 0.1f;
+static const float TARGET_PERIOD = 0.05f; // the beam is traced this often for the crosshair
 
 // Terraform debug brush constants. Sized from the brief: a 4-unit blast and a 6 x 2 x 0.6 slab.
 // Reach is generous because the camera sits well above the ground.
@@ -45,6 +47,9 @@ void VividPlayerDebug::setup() {
     minimap = memnew(VividMinimap);
     map_layer->add_child(minimap);
     minimap->set_visible(hud_mode != HUD_OFF);
+    crosshair = memnew(VividCrosshair);
+    crosshair->set_name("Crosshair");
+    map_layer->add_child(crosshair);
 }
 
 void VividPlayerDebug::handle_input(const Ref<InputEvent> &p_event) {
@@ -83,7 +88,22 @@ void VividPlayerDebug::set_hud_mode(int p_mode) {
     vivid_settings::save();
 }
 
+void VividPlayerDebug::_update_crosshair(double delta) {
+    if (!crosshair) return;
+    crosshair->set_visible(hud_mode != HUD_OFF && !player.is_ui_open());
+    if (!crosshair->is_visible()) return;
+    const VividSpellcaster &magic = player.get_magic();
+    target_timer -= (float)delta;
+    if (target_timer <= 0.0f) {
+        target_timer = TARGET_PERIOD;
+        on_target = magic.aims_at_target();
+    }
+    const Ref<VividElementData> element = magic.get_element_data(magic.get_cast_element());
+    crosshair->show_state(element.is_valid() ? element->get_albedo_color() : Color(1, 1, 1), magic.is_ready(), on_target);
+}
+
 void VividPlayerDebug::update(double delta) {
+    _update_crosshair(delta);
     if (!fps_label) return;
     // Building and shaping the text every tick costs more than anyone can read.
     hud_timer -= (float)delta;
@@ -104,6 +124,9 @@ void VividPlayerDebug::update(double delta) {
               + (magic.is_overheated() ? "  OVERHEAT" : "") + "\n" + spell;
         if (loot.size() > 0) text += "\nCarrying: " + String::num_int64(loot.size());
         if (player.is_observer()) text += "\nObserver [" + key_label(vivid_input::DEBUG_FLY) + "]";
+        if (magic.is_aiming())
+            text += "\nWall: [" + key_label(vivid_input::PLACE_UP) + "/" + key_label(vivid_input::PLACE_DOWN) + "] turn, with ["
+                  + key_label(vivid_input::SPRINT) + "] nearer/farther, [" + key_label(vivid_input::CAST) + "] cancel, let go to cast";
         fps_label->set_text(text);
         return;
     }

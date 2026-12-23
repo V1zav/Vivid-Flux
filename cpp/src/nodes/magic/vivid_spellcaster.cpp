@@ -5,6 +5,8 @@
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_physics_layers.h"
 
+#include <godot_cpp/classes/box_mesh.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/physics_direct_space_state3d.hpp>
 #include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
@@ -13,6 +15,12 @@
 #include <godot_cpp/core/object.hpp>
 
 using namespace godot;
+
+static const float HOLD_DELAY = 0.15f;      // seconds: shorter is a tap
+static const float TURN_STEP = 15.0f;       // degrees
+static const float PUSH_STEP = 0.5f;        // metres
+static const float PLACE_LOOK_REACH = 60.0f; // the look may land beyond the range; the wall stops at it
+static const float PLACE_CLEARANCE = 0.6f;  // from the caster's middle to the nearest edge of the wall
 
 void VividSpellcaster::setup(Camera3D *p_eye) {
     eye = p_eye;
@@ -96,30 +104,39 @@ void VividSpellcaster::set_scheme_capacity(int p_capacity) {
 // CASTS
 // ========================================================================
 
-PhysicsDirectSpaceState3D *VividSpellcaster::_space_to_cast() const {
-    if (overheat_timer > 0.0f) return nullptr; // overheated → locked out
-    if (cast_cd_timer > 0.0f) return nullptr;  // per-cast cadence
+PhysicsDirectSpaceState3D *VividSpellcaster::_space() const {
     if (!eye) return nullptr;
     const Ref<World3D> world = body.get_world_3d();
     return world.is_valid() ? world->get_direct_space_state() : nullptr;
 }
 
+vivid_optics::Trace VividSpellcaster::_trace_beam(PhysicsDirectSpaceState3D *p_space, const Ref<VividSpellFilter> &p_filter, int p_beam) const {
+    const Basis view = eye->get_global_transform().basis;
+    const Vector3 dir = vivid_optics::fan(-view.get_column(2), view.get_column(1), p_beam, p_filter->get_beam_count(),
+                                          Math::deg_to_rad(p_filter->get_beam_spread()));
+    return vivid_optics::trace_beam(p_space, body.get_rid(), eye->get_global_position(), dir,
+                                    beam_range * p_filter->get_range_scale(), beam_damage * p_filter->get_damage_scale(),
+                                    get_element_data(cast_element));
+}
+
+bool VividSpellcaster::aims_at_target() const {
+    PhysicsDirectSpaceState3D *space = _space();
+    if (!space) return false;
+    const Ref<VividSpellFilter> filter = get_scheme();
+    for (int b = 0; b < filter->get_beam_count(); b++)
+        if (!_trace_beam(space, filter, b).hits.empty()) return true;
+    return false;
+}
+
 bool VividSpellcaster::cast_beam() {
-    PhysicsDirectSpaceState3D *space = _space_to_cast();
+    PhysicsDirectSpaceState3D *space = is_ready() ? _space() : nullptr;
     if (!space) return false;
 
     const Ref<VividSpellFilter> filter = get_scheme();
 
-    const Basis view = eye->get_global_transform().basis;
-    const Vector3 from = eye->get_global_position();
-    const Ref<VividElementData> element = get_element_data(cast_element);
     int segments = 0, targets = 0;
     for (int b = 0; b < filter->get_beam_count(); b++) {
-        const Vector3 dir = vivid_optics::fan(-view.get_column(2), view.get_column(1), b, filter->get_beam_count(),
-                                              Math::deg_to_rad(filter->get_beam_spread()));
-        const vivid_optics::Trace trace = vivid_optics::trace_beam(
-                space, body.get_rid(), from, dir, beam_range * filter->get_range_scale(),
-                beam_damage * filter->get_damage_scale(), element);
+        const vivid_optics::Trace trace = _trace_beam(space, filter, b);
         for (const vivid_optics::Hit &h : trace.hits) {
             // Re-resolve: a target's damage handler may have freed another one.
             if (Object *target = ObjectDB::get_instance(h.target)) target->call("take_damage", h.damage, &body);
@@ -144,25 +161,7 @@ bool VividSpellcaster::cast_beam() {
 // Conjure a short-lived wall ahead of the caster. It takes the current element, which decides what
 // it does to beams.
 bool VividSpellcaster::cast_wall() {
-    PhysicsDirectSpaceState3D *space = _space_to_cast();
-    if (!space) return false;
-
-    Vector3 fwd = -eye->get_global_transform().basis.get_column(2);
-    fwd.y = 0.0f;
-    if (fwd.length() < 0.01f) return false;
-    fwd = fwd.normalized();
-
-    Vector3 base = body.get_global_position() + fwd * wall_distance;
-    // Drop the wall onto the ground under the target point.
-    Ref<PhysicsRayQueryParameters3D> gq =
-        PhysicsRayQueryParameters3D::create(base + Vector3(0, 5, 0), base - Vector3(0, 30, 0));
-    gq->set_collision_mask(vivid_layers::TERRAIN);
-    TypedArray<RID> excl; excl.push_back(body.get_rid());
-    gq->set_exclude(excl);
-    Dictionary ghit = space->intersect_ray(gq);
-    float ground_y = base.y;
-    if (!ghit.is_empty()) { Vector3 gp = ghit["position"]; ground_y = gp.y; }
-
+    if (!is_ready() || !_space()) return false;
     SceneTree *st = body.get_tree();
     Node *scene = st ? st->get_current_scene() : nullptr;
     if (!scene) return false;
@@ -172,9 +171,8 @@ bool VividSpellcaster::cast_wall() {
     wall->set_lifetime(wall_lifetime);
     wall->set_element(get_element_data(cast_element));
     // Placed BEFORE entering the tree: a body added at the origin and moved afterwards spends a
-    // physics step there and shoves whoever stands near (0, 0, 0). Thin axis blocks `fwd`.
-    Transform3D xf(Basis(Vector3(0.0f, 1.0f, 0.0f), body.get_rotation().y),
-                   Vector3(base.x, ground_y + wall_size.y * 0.5f, base.z));
+    // physics step there and shoves whoever stands near (0, 0, 0).
+    Transform3D xf = _wall_transform(wall_place);
     if (const Node3D *root3d = Object::cast_to<Node3D>(scene)) xf = root3d->get_global_transform().affine_inverse() * xf;
     wall->set_transform(xf);
     scene->add_child(wall);
@@ -182,6 +180,128 @@ bool VividSpellcaster::cast_wall() {
     _add_overload(wall_overload_cost);
     VIVID_LOG("[MAGIC] Conjured wall. Overload ", (int)overload, "/", (int)overload_max);
     return true;
+}
+
+// ========================================================================
+// PLACING
+// ========================================================================
+
+void VividSpellcaster::aim_wall() {
+    wall_place.probe = Place().probe; // the last look is over; its distance and turn are kept
+    wall_aim = wall_place;
+    aiming = true;
+    aim_time = 0.0f;
+    aim_push = 0.0f;
+}
+
+void VividSpellcaster::turn_wall(int p_steps) {
+    if (!aiming) return;
+    aim_time = HOLD_DELAY; // whoever turns it wants to see it
+    wall_aim.turn = Math::wrapf(wall_aim.turn + Math::deg_to_rad(TURN_STEP) * (float)p_steps, -(float)Math_PI, (float)Math_PI);
+}
+
+void VividSpellcaster::push_wall(int p_steps) {
+    if (!aiming) return;
+    aim_time = HOLD_DELAY;
+    _follow_look();
+    const float before = wall_aim.distance;
+    const float after = CLAMP(before + PUSH_STEP * (float)p_steps, 0.0f, wall_range);
+    aim_push += after - before; // nothing piles up at the ends of the range
+}
+
+void VividSpellcaster::update_aim(double delta) {
+    if (!aiming) return;
+    aim_time += (float)delta;
+    if (aim_time < HOLD_DELAY || !_space()) return;
+    _follow_look();
+    if (!ghost) {
+        ghost_material.instantiate();
+        ghost_material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+        ghost_material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+        Ref<BoxMesh> box;
+        box.instantiate();
+        box->set_size(wall_size);
+        ghost = memnew(MeshInstance3D);
+        ghost->set_name("WallGhost");
+        ghost->set_mesh(box);
+        ghost->set_material_override(ghost_material);
+        ghost->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
+        ghost->set_as_top_level(true);
+        body.add_child(ghost);
+    }
+    const Ref<VividElementData> element = get_element_data(cast_element);
+    Color tint = element.is_valid() ? element->get_albedo_color() : Color(1, 1, 1);
+    if (!is_ready()) tint = Color(0.5f, 0.5f, 0.5f);
+    tint.a = 0.3f;
+    ghost_material->set_albedo(tint);
+    ghost->set_global_transform(_wall_transform(wall_aim));
+    ghost->set_visible(true);
+}
+
+void VividSpellcaster::end_aim() {
+    if (!aiming) return;
+    if (aim_time >= HOLD_DELAY) {
+        _follow_look();
+        wall_place = wall_aim;
+        wall_place.distance = _reach(wall_aim);
+    }
+    cancel_aim();
+}
+
+void VividSpellcaster::cancel_aim() {
+    aiming = false;
+    if (ghost) ghost->set_visible(false);
+}
+
+Dictionary VividSpellcaster::_ground_ray(const Vector3 &p_from, const Vector3 &p_to) const {
+    Ref<PhysicsRayQueryParameters3D> q = PhysicsRayQueryParameters3D::create(p_from, p_to);
+    q->set_collision_mask(vivid_layers::TERRAIN | vivid_layers::DEBRIS);
+    TypedArray<RID> exclude;
+    exclude.push_back(body.get_rid());
+    q->set_exclude(exclude);
+    return _space()->intersect_ray(q);
+}
+
+// The place looked at, as a distance from the body: the wall stays on the line of the look.
+void VividSpellcaster::_follow_look() {
+    const Vector3 up = body.get_up_direction();
+    const Vector3 from = eye->get_global_position();
+    const Dictionary hit = _ground_ray(from, from - eye->get_global_transform().basis.get_column(2) * PLACE_LOOK_REACH);
+    float seen = wall_range;
+    wall_aim.probe = Place().probe;
+    if (!hit.is_empty()) {
+        const Vector3 way = Vector3(hit["position"]) - body.get_global_position();
+        const float rise = way.dot(up);
+        seen = (way - up * rise).length();
+        // A steep face: stand at its foot, not inside it.
+        if (Vector3(hit["normal"]).dot(up) < 0.5f) seen -= wall_size.z;
+        // Look for the ground from just over the point seen, or a wall under a ledge lands on top.
+        if (seen <= wall_range && Math::is_zero_approx(aim_push)) wall_aim.probe = rise + 1.0f;
+    }
+    wall_aim.distance = CLAMP(MIN(seen, wall_range) + aim_push, 0.0f, wall_range);
+}
+
+// A turned wall reaches back towards the caster: it never stands in them.
+float VividSpellcaster::_reach(const Place &p_place) const {
+    const float half = Math::abs(Math::sin(p_place.turn)) * wall_size.x * 0.5f + Math::abs(Math::cos(p_place.turn)) * wall_size.z * 0.5f;
+    return MAX(p_place.distance, half + PLACE_CLEARANCE);
+}
+
+Transform3D VividSpellcaster::_wall_transform(const Place &p_place) const {
+    const Vector3 up = body.get_up_direction(); // gravity may point anywhere
+    Vector3 look = -eye->get_global_transform().basis.get_column(2);
+    look -= up * look.dot(up);
+    if (look.length_squared() < 1e-4f) { // straight up or down
+        look = -body.get_global_transform().basis.get_column(2);
+        look -= up * look.dot(up);
+    }
+    look = look.normalized();
+
+    const Vector3 base = body.get_global_position() + look * _reach(p_place);
+    const Dictionary ground = _ground_ray(base + up * p_place.probe, base - up * 30.0f);
+    const Vector3 foot = ground.is_empty() ? base : Vector3(ground["position"]);
+    const Vector3 face = look.rotated(up, p_place.turn); // the thin axis blocks this way
+    return Transform3D(Basis(face.cross(up), up, -face), foot + up * (wall_size.y * 0.5f));
 }
 
 // "Cutting mountains" as a property of the build (SPELLCRAFT §2): the hotter the caster already is,

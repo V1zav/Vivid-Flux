@@ -6,11 +6,12 @@
 #include <godot_cpp/variant/vector3.hpp>
 
 namespace godot {
+class VividCrosshair;
 class VividMinimap;
 class VividPlayer;
 class VividTerrainManager;
 
-// HUD text and minimap (in play and in debug mode) and the developer's keys: teleports, trial cuts
+// HUD text, crosshair and minimap (in play and in debug mode) and the developer's keys: teleports, trial cuts
 // of the ground, a gravity bubble, the weather. A part of the player, not a node: it needs the
 // player's eye and state and no scene wiring of its own, so it is live the moment the scene runs.
 class VividPlayerDebug {
@@ -19,7 +20,7 @@ public:
 
     explicit VividPlayerDebug(VividPlayer &p_player) : player(p_player) {}
 
-    void setup(); // finds FPSLabel/Display in the scene, adds the minimap
+    void setup(); // finds FPSLabel/Display in the scene, adds the minimap and the crosshair
     void update(double delta);
     void handle_input(const Ref<InputEvent> &p_event);
 
@@ -31,6 +32,10 @@ private:
     VividPlayer &player;
     Label *fps_label = nullptr;
     VividMinimap *minimap = nullptr;
+    VividCrosshair *crosshair = nullptr;
+    float target_timer = 0.0f;
+    bool on_target = false;
+    void _update_crosshair(double delta);
     int hud_mode = HUD_PLAY;
     float hud_timer = 0.0f;
 

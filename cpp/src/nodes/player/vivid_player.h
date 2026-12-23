@@ -69,7 +69,6 @@ private:
     VividSpellcaster magic{ *this };
     VividWorkbench *workbench = nullptr;           // child UI, created in _ready
     VividSettingsMenu *settings_menu = nullptr;    // Esc menu, created in _ready
-    bool _ui_open() const;
 
     // INPUT-BUFFER (VISION §3.6): a command pressed a moment too early (recovery, cooldown) fires on
     // the first tick it can. One slot: the newest press wins.
@@ -79,6 +78,7 @@ private:
     bool _try_command(int p_command);    // true = it happened
     void _press_command(int p_command);  // do it now or remember it
     void _update_buffer(double delta);
+    void _drop_commands();               // buffered or being placed
 
     // Internal state
     float camera_rotation_x = 0.0f;
@@ -121,6 +121,8 @@ public:
     bool is_observer() const { return observer; }
     float get_observer_speed() const { return observer_speed; }
     const Camera3D *get_camera() const { return camera; } // null before _ready
+
+    bool is_ui_open() const; // workbench or menu: the character stands still
 
     // User preferences (settings file over the inspector defaults); called again on every change.
     void apply_user_settings();

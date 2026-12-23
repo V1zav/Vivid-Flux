@@ -6,10 +6,14 @@
 
 #include <godot_cpp/classes/camera3d.hpp>
 #include <godot_cpp/classes/character_body3d.hpp>
+#include <godot_cpp/classes/standard_material3d.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 
 namespace godot {
+class MeshInstance3D;
 class PhysicsDirectSpaceState3D;
+namespace vivid_optics { struct Trace; }
 
 // The magic of one body (refraction): what it can cast, the scheme it is put together from and the
 // price it pays. Not a mana bar: the resource is a single OVERLOAD meter that fills per cast and
@@ -29,7 +33,21 @@ public:
 
     // False when it cannot happen right now (overheat, cadence): the input buffer relies on it.
     bool cast_beam();
-    bool cast_wall();
+    bool cast_wall(); // where it was placed last
+    bool is_ready() const { return overheat_timer <= 0.0f && cast_cd_timer <= 0.0f; }
+    // Would the beam hurt anybody if cast now? By the same path as the cast, walls included.
+    bool aims_at_target() const;
+
+    // PLACING: a spell that stays in the world is shown before it is cast. Hold the key: a ghost
+    // stands where the wall will, the look sets the place, turn_wall() / push_wall() adjust it. Let
+    // go: end_aim(), then cast_wall(). A tap leaves the distance and the turn of the last wall.
+    void aim_wall();
+    void turn_wall(int p_steps);
+    void push_wall(int p_steps); // away from the caster
+    void update_aim(double delta); // every drawn frame
+    void end_aim();                // what is seen becomes the place
+    void cancel_aim();
+    bool is_aiming() const { return aiming; }
 
     void set_cast_element(int p_index) { cast_element = p_index < 0 ? 0 : p_index; }
     int get_cast_element() const { return cast_element; }
@@ -82,12 +100,29 @@ private:
     float beam_overload_cost = 34.0f;
 
     // Form 2 — conjured wall (space control). Costs more overload than the beam.
-    float wall_distance = 3.5f;         // metres ahead of the caster
     float wall_overload_cost = 55.0f;
     Vector3 wall_size = Vector3(4.0f, 3.0f, 0.5f);
     float wall_lifetime = 6.0f;
+    float wall_range = 12.0f;           // metres from the caster
+    struct Place {
+        float distance = 3.5f; // from the body along the look
+        float turn = 0.0f;     // radians around the body's up; 0 = faces the caster
+        float probe = 5.0f;    // the ground is looked for from this height over the body
+    };
+    Place wall_place; // of the last wall: a tap repeats it
+    Place wall_aim;   // being chosen
+    bool aiming = false;
+    float aim_time = 0.0f;
+    float aim_push = 0.0f;
+    MeshInstance3D *ghost = nullptr;    // child of the body, made on the first aim
+    Ref<StandardMaterial3D> ghost_material;
+    void _follow_look();
+    Transform3D _wall_transform(const Place &p_place) const; // global; for the ghost and the cast
+    float _reach(const Place &p_place) const; // distance the wall can really have
+    Dictionary _ground_ray(const Vector3 &p_from, const Vector3 &p_to) const;
 
-    PhysicsDirectSpaceState3D *_space_to_cast() const; // null = no cast right now
+    PhysicsDirectSpaceState3D *_space() const; // null = there is no world or eye yet
+    vivid_optics::Trace _trace_beam(PhysicsDirectSpaceState3D *p_space, const Ref<VividSpellFilter> &p_filter, int p_beam) const;
     void _add_overload(float p_cost);
     void _burn_terrain(const Vector3 &p_at, float p_radius);
 };
