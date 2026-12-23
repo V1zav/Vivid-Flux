@@ -61,6 +61,8 @@ if [ $SMOKE = 1 ]; then
   [ "$restored" -ge 1 ] || fail "smoke verify: nothing restored" smoke
   for d in 0 1 2 3; do godot $S quitfar quiet $d >> "$OUT/smoke.txt" 2>&1 || fail "smoke quitfar $d (crash? logs/fault.txt)" smoke; done
   godot $S cleanup >> "$OUT/smoke.txt" 2>&1
+  godot $S seedhop quiet >> "$OUT/smoke.txt" 2>&1 || fail "smoke seedhop (a cut lost or in the wrong world after a seed change)" smoke
+  godot $S cleanup >> "$OUT/smoke.txt" 2>&1
   godot $S farcarve quiet hm >> "$OUT/smoke.txt" 2>&1 || fail "smoke farcarve (far heightmap chunk shows no crater)" smoke
   godot $S farcarve quiet hm reload >> "$OUT/smoke.txt" 2>&1 || fail "smoke farcarve reload (far crater not restored)" smoke
   godot $S cleanup >> "$OUT/smoke.txt" 2>&1
@@ -74,6 +76,6 @@ if [ $SMOKE = 1 ]; then
   godot --fixed-fps 60 -s res://tests/far_smoke.gd -- settings=user://smoke_settings.cfg keep >> "$OUT/smoke.txt" 2>&1 || fail "smoke far (far land does not show a felled mountain)" smoke
   godot --fixed-fps 60 -s res://tests/far_smoke.gd -- settings=user://smoke_settings.cfg reload >> "$OUT/smoke.txt" 2>&1 || fail "smoke far reload" smoke
   grep -q "SCRIPT ERROR" "$OUT/smoke.txt" && fail "smoke: GDScript runtime error" smoke
-  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, farcarve, elements, burn, spell lab, world, debris, pieces, far)"
+  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, seedhop, farcarve, elements, burn, spell lab, world, debris, pieces, far)"
 fi
 echo "ALL GREEN"
