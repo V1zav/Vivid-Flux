@@ -1,0 +1,26 @@
+[gd_resource type="VividEnemyData" format=3]
+
+[ext_resource type="PackedScene" path="res://scenes/enemies/beast_body.tscn" id="1_body"]
+
+[resource]
+display_name = "Inugami"
+body = ExtResource("1_body")
+threat = 1
+max_hp = 36.0
+body_radius = 0.45
+body_height = 1.1
+move_speed = 9.0
+turn_speed = 540.0
+aggro_range = 24.0
+leash_range = 70.0
+alert_time = 0.35
+attack_range = 5.0
+telegraph_time = 0.55
+lock_time = 0.15
+lunge_distance = 6.0
+lunge_time = 0.28
+hit_radius = 0.8
+attack_damage = 14.0
+recovery_time = 1.2
+punish_scale = 1.5
+attack_cooldown = 1.0

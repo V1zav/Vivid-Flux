@@ -47,9 +47,10 @@ enum Section : uint8_t {
     DEBRIS,         // hanging pieces: spawn, release, ground under them
     BLOCKS,         // of DEBRIS: the solver of the big pieces
     BRUSH,          // _apply_brush CSG write + remesh requests
-    PLAYER,         // VividPlayer::_physics_process (outside TERRAIN, like the two below)
+    PLAYER,         // VividPlayer::_physics_process (outside TERRAIN, like all below)
     TRACES,         // VividGroundTraces::_process
     WEATHER,        // VividWeather::_process
+    ENEMIES,        // enemy ticks and their director
     SECTION_COUNT
 };
 
