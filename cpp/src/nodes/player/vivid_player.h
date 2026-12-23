@@ -8,19 +8,16 @@
 #include <godot_cpp/classes/capsule_shape3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/core/binder_common.hpp>
-#include <godot_cpp/classes/label.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
-#include <godot_cpp/variant/typed_array.hpp>
-#include "../../data/elements/vivid_element_data.h"
-#include "../../data/elements/vivid_spell_filter.h"
-#include <unordered_set>
+#include "../magic/vivid_spellcaster.h"
+#include "vivid_melee.h"
+#include "vivid_player_debug.h"
 #include <cstdint>
 
 namespace godot {
 class VividBiomeData;
 class VividWorldSaveSystem;
 class VividTerrainManager;
-class Area3D;
 class VividWorkbench;
 class VividSettingsMenu;
 
@@ -69,54 +66,12 @@ private:
     // ===== COMBAT (primitives, no model) =====
     float max_hp = 100.0f;
     float hp = 100.0f;
-    // A single melee swing with readable windows: startup → active → recovery.
-    enum AttackState { ATK_IDLE, ATK_STARTUP, ATK_ACTIVE, ATK_RECOVERY };
-    int attack_state = ATK_IDLE;
-    float attack_timer = 0.0f;
-    float attack_startup = 0.12f;
-    float attack_active_time = 0.08f;
-    float attack_recovery = 0.22f;
-    float attack_damage = 12.0f;
-    Area3D *hitbox = nullptr;                     // child sensor in front of the player
-    std::unordered_set<uint64_t> attack_hits;     // one hit per target per swing
-    void _update_attack(double delta);
-    void _apply_hitbox_damage();
+    VividMelee melee{ *this };
     void _die();
 
-    // ===== MAGIC (refraction) — one form: a piercing light BEAM =====
-    // Not a mana bar: the resource is a single OVERLOAD meter that fills per cast and vents over
-    // time; hitting the cap triggers a short OVERHEAT lockout (the greedy-cast tension). Params
-    // (range/damage/costs) are the tunables that later distinguish magic FORMS.
-    float magic_range = 30.0f;
-    float magic_damage = 18.0f;
-    float overload = 0.0f;
-    float overload_max = 100.0f;
-    float overload_per_cast = 34.0f;
-    float overload_vent = 22.0f;      // per second
-    float overheat_lockout = 1.5f;
-    float overheat_timer = 0.0f;      // >0 = locked out
-    float cast_cooldown = 0.25f;
-    float cast_cd_timer = 0.0f;
-    // Element of the cast — drives the (GDScript/shader) VFX colour + form. Kept as an int so runes
-    // / attunement can set it later. 0=Light 1=Inferno(fire) 2=Tide(ice) 3=Squall(storm) 4=Monolith(earth).
-    int cast_element = 0;                       // index into `elements`
-    TypedArray<VividElementData> elements;      // ELEMENT-DATA; empty → DEFAULT_ELEMENTS loaded in _ready
-    // Filter parts of the beam spell (SPELLCRAFT §2), put together in the workbench.
-    TypedArray<VividSpellFilter> filters;          // parts the player has; empty → DEFAULT_FILTERS in _ready
-    TypedArray<VividSpellFilter> equipped_filters; // parts in the scheme: distinct, at most scheme_capacity
-    int scheme_capacity = 2;                       // later: from the Prism's purity (SPELLCRAFT §5)
+    VividSpellcaster magic{ *this };
     VividWorkbench *workbench = nullptr;           // child UI, created in _ready
     VividSettingsMenu *settings_menu = nullptr;    // Esc menu, created in _ready
-    bool _ui_open() const;
-    void _update_magic(double delta);
-    void _add_overload(float p_cost);
-    void _burn_terrain(const Vector3 &p_at, float p_radius);
-
-    // Form 2 — conjured wall (space control). Costs more overload than the beam.
-    float wall_distance = 3.5f;         // metres ahead of the player
-    float wall_overload_cost = 55.0f;
-    Vector3 wall_size = Vector3(4.0f, 3.0f, 0.5f);
-    float wall_lifetime = 6.0f;
 
     // INPUT-BUFFER (VISION §3.6): a command pressed a moment too early (recovery, cooldown) fires on
     // the first tick it can. One slot: the newest press wins.
@@ -126,6 +81,7 @@ private:
     bool _try_command(int p_command);    // true = it happened
     void _press_command(int p_command);  // do it now or remember it
     void _update_buffer(double delta);
+    void _drop_commands();               // buffered or being placed
 
     // Internal state
     float camera_rotation_x = 0.0f;
@@ -133,8 +89,7 @@ private:
     float eye_height = 0.0f;
     Vector3 eye_before, eye_now;
     uint64_t eye_tick = 0;
-    class VividMinimap *minimap = nullptr;
-    Label* fps_label = nullptr;
+    VividPlayerDebug debug{ *this }; // HUD and developer tools
 
 protected:
     static void _bind_methods();
@@ -167,15 +122,18 @@ public:
     // Observer: noclip flight, untouchable, leaves no footsteps.
     void set_observer(bool p_on);
     bool is_observer() const { return observer; }
+    float get_observer_speed() const { return observer_speed; }
+    const Camera3D *get_camera() const { return camera; } // null before _ready
+
+    bool is_ui_open() const; // workbench or menu: the character stands still
 
     // User preferences (settings file over the inspector defaults); called again on every change.
     void apply_user_settings();
     float get_look_stick_speed() const { return look_stick_speed; }
     bool get_invert_y() const { return invert_y; }
     float get_fov() const { return fov; }
-    enum HudMode { HUD_PLAY = 0, HUD_DEBUG = 1, HUD_OFF = 2, HUD_MODE_COUNT = 3 };
-    void set_hud_mode(int p_mode);
-    int get_hud_mode() const { return hud_mode; }
+    void set_hud_mode(int p_mode) { debug.set_hud_mode(p_mode); }
+    int get_hud_mode() const { return debug.get_hud_mode(); }
 
     void set_sprint_multiplier(float v);
     float get_sprint_multiplier() const;
@@ -187,36 +145,33 @@ public:
     bool is_invulnerable() const { return is_dashing || observer; }
 
     // Combat
-    bool start_attack();
+    bool start_attack() { return melee.start(); }
+    VividMelee::Phase get_attack_phase() const { return melee.get_phase(); }
     void take_damage(float amount, Object *source);
     float get_hp() const { return hp; }
     float get_max_hp() const { return max_hp; }
 
-    // Magic (refraction beam + wall)
-    bool cast_magic();
-    bool cast_wall();
-    void set_cast_element(int e) { cast_element = e < 0 ? 0 : e; }
-    void set_elements(const TypedArray<VividElementData> &p_elements) { elements = p_elements; }
-    TypedArray<VividElementData> get_elements() const { return elements; }
-    // Element at index (wraps); null if the list is empty. The VFX reads colour/form from it.
-    Ref<VividElementData> get_element_data(int p_index) const;
-    int get_cast_element() const { return cast_element; }
-    void set_filters(const TypedArray<VividSpellFilter> &p_filters) { filters = p_filters; }
-    TypedArray<VividSpellFilter> get_filters() const { return filters; }
-    // False if the scheme is full (or the part is null); equipping twice is a no-op.
-    bool equip_filter(const Ref<VividSpellFilter> &p_filter);
-    void unequip_filter(const Ref<VividSpellFilter> &p_filter);
-    void set_equipped_filters(const TypedArray<VividSpellFilter> &p_filters);
-    TypedArray<VividSpellFilter> get_equipped_filters() const { return equipped_filters; }
-    void set_scheme_capacity(int p_capacity);
-    int get_scheme_capacity() const { return scheme_capacity; }
-    Ref<VividSpellFilter> get_scheme() const { return VividSpellFilter::combine(equipped_filters); }
-    float get_beam_damage() const { return magic_damage; }
-    float get_beam_range() const { return magic_range; }
-    float get_beam_overload() const { return overload_per_cast; }
-    float get_overload() const { return overload; }
-    float get_overload_max() const { return overload_max; }
-    bool is_overheated() const { return overheat_timer > 0.0f; }
+    // Magic belongs to VividSpellcaster; below is what scenes, VFX and tests reach by name.
+    VividSpellcaster &get_magic() { return magic; }
+    bool cast_magic() { return magic.cast_beam(); }
+    bool cast_wall() { return magic.cast_wall(); }
+    void set_cast_element(int e) { magic.set_cast_element(e); }
+    int get_cast_element() const { return magic.get_cast_element(); }
+    void set_elements(const TypedArray<VividElementData> &p_elements) { magic.set_elements(p_elements); }
+    TypedArray<VividElementData> get_elements() const { return magic.get_elements(); }
+    Ref<VividElementData> get_element_data(int p_index) const { return magic.get_element_data(p_index); }
+    void set_filters(const TypedArray<VividSpellFilter> &p_filters) { magic.set_filters(p_filters); }
+    TypedArray<VividSpellFilter> get_filters() const { return magic.get_filters(); }
+    bool equip_filter(const Ref<VividSpellFilter> &p_filter) { return magic.equip_filter(p_filter); }
+    void unequip_filter(const Ref<VividSpellFilter> &p_filter) { magic.unequip_filter(p_filter); }
+    void set_equipped_filters(const TypedArray<VividSpellFilter> &p_filters) { magic.set_equipped_filters(p_filters); }
+    TypedArray<VividSpellFilter> get_equipped_filters() const { return magic.get_equipped_filters(); }
+    void set_scheme_capacity(int p_capacity) { magic.set_scheme_capacity(p_capacity); }
+    int get_scheme_capacity() const { return magic.get_scheme_capacity(); }
+    Ref<VividSpellFilter> get_scheme() const { return magic.get_scheme(); }
+    float get_overload() const { return magic.get_overload(); }
+    float get_overload_max() const { return magic.get_overload_max(); }
+    bool is_overheated() const { return magic.is_overheated(); }
 
     // ===== RUN LAYER (extraction) =====
     // run_loot is the TEMPORARY carry for the current Arca run. Extract → committed (kept);
@@ -250,28 +205,6 @@ public:
 
 private:
     VividWorldSaveSystem *save_system = nullptr;
-
-    // ===== DEBUG HUD + TELEPORT (extends the existing FPSLabel/Display) =====
-    VividTerrainManager *terrain_manager = nullptr; // valid only right after _ensure_terrain_manager()
-    int hud_mode = HUD_PLAY;
-    void _debug_gravity_zone();
-    void _debug_next_weather();
-    void _ensure_terrain_manager();
-
-    // ===== TERRAFORM DEBUG (hotkeys G / J) =====
-    // Aims a CSG brush at whatever the camera is looking at and fires it. Debug-only: it lives
-    // on the player because the player already owns the camera, the input handler and a resolved
-    // terrain_manager, so the tool needs no scene wiring of its own — it is live the moment the
-    // scene runs. p_box selects the blade slab over the explosion sphere.
-    enum DebugCut { CUT_SPHERE, CUT_BLADE, CUT_FLAT, CUT_SLANT };
-    void _debug_deform(DebugCut p_cut);
-    // Camera ray against terrain collision; falls back to the analytic surface under the feet
-    // when the ray misses (terrain far from the player carries no collider at all).
-    bool _aim_terrain_point(Vector3 &r_point) const;
-    float hud_timer = 0.0f;
-    void _update_debug_hud(double delta);
-    static String _key_label(const char *p_action);
-    void _teleport_to_nearest_biome(int target_biome); // 0=Plains 1=Hills 2=Mountains
 
     // ===== RUN LAYER state / interact =====
     PackedStringArray run_loot;  // temporary carry for the current run

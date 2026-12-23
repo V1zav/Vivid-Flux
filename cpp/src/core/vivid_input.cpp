@@ -27,6 +27,8 @@ const char *const DASH = "dash";
 const char *const ATTACK = "attack";
 const char *const CAST = "cast";
 const char *const CAST_WALL = "cast_wall";
+const char *const PLACE_UP = "place_up";
+const char *const PLACE_DOWN = "place_down";
 const char *const CYCLE_ELEMENT = "cycle_element";
 const char *const WORKBENCH = "workbench";
 const char *const INTERACT = "interact";
@@ -52,7 +54,7 @@ const char *const DEBUG_FELL_SLANT = "debug_fell_slant";
 namespace {
 
 // Gamepad indices follow Godot's JoyButton / JoyAxis (SDL layout): buttons 0 A, 1 B, 2 X,
-// 3 Y, 4 Back, 6 Start, 7 left stick, 14 d-pad right; axes 0/1 left stick, 2/3 right stick,
+// 3 Y, 4 Back, 6 Start, 7 left stick, 9/10 left/right shoulder, 14 d-pad right; axes 0/1 left stick, 2/3 right stick,
 // 4/5 left/right trigger.
 struct ActionDef {
     const char *const *name;
@@ -73,6 +75,8 @@ const ActionDef ACTIONS[] = {
     { &ATTACK, "mouse:1, joy_axis:5+" },
     { &CAST, "mouse:2, joy_axis:4+" },
     { &CAST_WALL, "key:F, joy_button:3" },
+    { &PLACE_UP, "mouse:4, joy_button:10" },
+    { &PLACE_DOWN, "mouse:5, joy_button:9" },
     { &CYCLE_ELEMENT, "key:C, joy_button:14" },
     { &WORKBENCH, "key:Tab, joy_button:4" },
     { &INTERACT, "key:E, joy_button:2" },
@@ -203,6 +207,8 @@ String key_label(const StringName &p_action) {
         if (d == "mouse:1") return "LMB";
         if (d == "mouse:2") return "RMB";
         if (d == "mouse:3") return "MMB";
+        if (d == "mouse:4") return "Wheel up";
+        if (d == "mouse:5") return "Wheel down";
         if (d.begins_with("mouse:")) return "Mouse" + d.substr(6);
     }
     return "?";

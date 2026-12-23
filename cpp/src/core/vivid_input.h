@@ -32,6 +32,8 @@ extern const char *const LOOK_LEFT, *const LOOK_RIGHT, *const LOOK_UP, *const LO
 extern const char *const JUMP, *const SPRINT, *const DASH;
 extern const char *const ATTACK, *const CAST, *const CAST_WALL, *const CYCLE_ELEMENT,
     *const WORKBENCH;
+// A spell being placed: turn it; with SPRINT held, move it farther / nearer.
+extern const char *const PLACE_UP, *const PLACE_DOWN;
 extern const char *const INTERACT, *const EXTRACT, *const ABORT_RUN, *const TOGGLE_MOUSE,
     *const TOGGLE_FULLSCREEN;
 extern const char *const DEBUG_HUD, *const DEBUG_TP_PLAINS, *const DEBUG_TP_HILLS,
