@@ -69,13 +69,21 @@ struct Block {
     Field inside;           // of its own frame
     float radius = 1.0f;
     std::vector<Touch> land, other;
+    bool beside = false;    // `other` may hold something
     float crushed = 0.0f;   // metres it sank into what bears it since somebody asked
     float sinking = 0.0f;   // of it, in the last step
     float shoved = 0.0f;    // impulse a moving block gave to this fixed one
 };
 
+// Runs p_do(0 .. p_count - 1), in any order and on any threads, and returns when all are done.
+using Spread = std::function<void(int p_count, const std::function<void(int)> &p_do)>;
+
 // One step of p_dt seconds. p_land in the world; p_kind: what the land is made of at a point.
-void step(std::vector<Block *> &p_blocks, const Field &p_land, const std::function<Ground(const godot::Vector3 &)> &p_kind, float p_dt);
+// p_spread: several threads at once; both fields and p_kind are then called from them. The answer
+// does not depend on it: a block looks for its contacts alone, and heaps that do not touch each
+// other are solved apart.
+void step(std::vector<Block *> &p_blocks, const Field &p_land, const std::function<Ground(const godot::Vector3 &)> &p_kind, float p_dt,
+          const Spread &p_spread = nullptr);
 
 } // namespace vivid_blocks
 

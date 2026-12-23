@@ -283,6 +283,14 @@ struct VividDebris::LandTask {
     uint32_t revision = 0;
 };
 
+struct VividDebris::GroundTask {
+    Task land; // a snapshot of one chunk
+    PackedFloat32Array heights; // of it, before the edits; empty: the generator knows them
+    Vector2i coords;
+    uint32_t revision = 0;
+    uint64_t ticket = 0;
+};
+
 struct VividDebris::StampTask {
     Task land; // a snapshot, not a search
     uint64_t body_id = 0;
@@ -1673,8 +1681,9 @@ void VividDebris::_settle(Piece &p_piece, RigidBody3D *p_body, bool p_on) {
     const uint64_t t0 = vivid_prof::now_usec();
     p_piece.settled = p_on;
     p_piece.buried = p_piece.buried && p_on;
-    p_piece.restless = 0.0f;
+    if (!p_piece.shape) p_piece.restless = 0.0f; // a block forgets it lying still, see process()
     if (p_piece.shape) {
+        p_piece.handled = true;
         p_piece.block.v = p_piece.block.w = Vector3();
         p_body->set_freeze_mode(p_on ? RigidBody3D::FREEZE_MODE_STATIC : RigidBody3D::FREEZE_MODE_KINEMATIC);
     } else {
@@ -2032,73 +2041,137 @@ static void coarse_ground(int p_size, bool p_edited, const std::function<float(i
         }
 }
 
+// GROUND-WORKER: the heights of an edited chunk cost milliseconds, so a worker reads them; the main
+// thread only hands the faces to the physics engine, and only if they are not the ones it has.
+void VividDebris::_read_ground(void *p_userdata) {
+    std::unique_ptr<GroundTask, void (*)(GroundTask *)> t(static_cast<GroundTask *>(p_userdata), [](GroundTask *p) { memdelete(p); });
+    VividTerrainManager *mgr = Object::cast_to<VividTerrainManager>(ObjectDB::get_instance(t->land.manager_id));
+    if (!mgr) return;
+    const int cs = t->land.chunk_size, full = cs + 1, ox = t->coords.x * cs, oz = t->coords.y * cs;
+    const Task::Chunk *edited = t->land.chunk_at(ox, oz);
+    const float *heights = t->heights.size() == full * full ? t->heights.ptr() : nullptr;
+    std::vector<Vector3> tris;
+    coarse_ground(cs, edited != nullptr, [&](int lx, int lz) {
+        const float wx = (float)(ox + lx), wz = (float)(oz + lz);
+        const bool inside = lx >= 0 && lz >= 0 && lx <= cs && lz <= cs;
+        const float y = heights && inside ? heights[lz * full + lx] : t->land.biome->calculate_height(wx, wz);
+        return edited ? edited->edits.carve_height(wx, wz, y) : y;
+    }, tris);
+    GroundMade out;
+    out.ticket = t->ticket;
+    out.revision = t->revision;
+    out.hash = 1469598103934665603ull; // FNV-1a over the bits of the heights
+    for (const Vector3 &p : tris)
+        for (const float v : { p.x, p.y, p.z }) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            out.hash = (out.hash ^ bits) * 1099511628211ull;
+        }
+    out.faces = pack<PackedVector3Array>(tris);
+    {
+        std::lock_guard<std::mutex> lock(mgr->debris.result_mutex);
+        mgr->debris.result_ground.push_back(std::move(out));
+    }
+    t.reset();
+    mgr->jobs.background_in_flight.fetch_sub(1);
+}
+
+void VividDebris::_lay_ground(Ground &r_ground, const PackedVector3Array &p_faces) {
+    _free_ground(r_ground);
+    PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
+    Dictionary data;
+    data["faces"] = p_faces;
+    data["backface_collision"] = true;
+    r_ground.shape = ps->concave_polygon_shape_create();
+    ps->shape_set_data(r_ground.shape, data);
+    r_ground.body = ps->body_create();
+    ps->body_set_mode(r_ground.body, PhysicsServer3D::BODY_MODE_STATIC);
+    ps->body_set_collision_layer(r_ground.body, vivid_layers::FAR_GROUND);
+    ps->body_set_collision_mask(r_ground.body, vivid_layers::NONE);
+    ps->body_add_shape(r_ground.body, r_ground.shape);
+    ps->body_set_state(r_ground.body, PhysicsServer3D::BODY_STATE_TRANSFORM,
+                       Transform3D(Basis(), Vector3((float)(r_ground.coords.x * manager->chunk_size), 0.0f, (float)(r_ground.coords.y * manager->chunk_size))));
+    ps->body_set_space(r_ground.body, manager->get_world_3d()->get_space());
+}
+
+uint32_t VividDebris::_revision_of(const Vector2i &p_chunk, std::unordered_map<int64_t, uint32_t> &r_known) const {
+    const auto at = r_known.find(key_of(p_chunk.x, p_chunk.y));
+    if (at != r_known.end()) return at->second;
+    const std::shared_ptr<VividVoxelEdits> edits = manager->edits_of(p_chunk);
+    return r_known[key_of(p_chunk.x, p_chunk.y)] = edits ? edits->revision() : 0;
+}
+
+// Only what falls fast is asked for the height of the ground: that costs a read of all edits there.
+bool VividDebris::_fell_out(const Piece &p_piece, const Vector3 &p_at, float p_far) const {
+    return p_piece.released && p_piece.speed > 20.0f && p_at.y < manager->ground_height(p_at.x, p_at.z) - p_far;
+}
+
 void VividDebris::_update_ground() {
     const int cs = manager->chunk_size;
-    for (Ground &g : grounds) g.used = false;
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        ground_tasks -= (int)result_ground.size();
+        for (GroundMade &m : result_ground) laid.push_back(std::move(m));
+        result_ground.clear();
+    }
     const uint64_t t0 = vivid_prof::now_usec();
-    const auto late = [&] { return vivid_prof::now_usec() - t0 > GROUND_BUDGET_USEC; };
+    size_t done = 0;
+    for (; done < laid.size() && (done == 0 || vivid_prof::now_usec() - t0 < GROUND_BUDGET_USEC); done++) {
+        const GroundMade &m = laid[done];
+        const auto g = std::find_if(grounds.begin(), grounds.end(), [&](const Ground &p_g) { return p_g.ticket == m.ticket; });
+        if (g == grounds.end()) continue; // dropped meanwhile, or of another world
+        if (!g->ready || g->faces != m.hash) _lay_ground(*g, m.faces);
+        g->faces = m.hash;
+        g->revision = m.revision;
+        g->ready = true;
+        g->ticket = 0;
+    }
+    laid.erase(laid.begin(), laid.begin() + (ptrdiff_t)done);
+    if (!laid.empty()) ground_timer = 0.0f;
+
+    for (Ground &g : grounds) g.used = false;
+    std::unordered_map<int64_t, uint32_t> known;
     for (Piece &piece : pieces) {
         RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(piece.body_id));
         if (!body || piece.shape || !piece.cut || (piece.settled && !piece.unsure)) continue;
         bool complete = true;
         const Vector3 at = body->get_global_position();
-        // Wide enough to have the ground ready before the piece gets there; only what is right under it cannot wait.
-        const float touch = piece.radius + 2.0f, reach = touch + 2.0f + 0.5f * body->get_linear_velocity().length();
+        // Wide enough to have the ground ready before the piece gets there; only what is right under it is waited for.
+        const float touch = piece.radius + 2.0f, reach = touch + 2.0f + 0.7f * body->get_linear_velocity().length();
         for (int z = (int)std::floor((at.z - reach) / cs); z <= (int)std::floor((at.z + reach) / cs); z++) {
             for (int x = (int)std::floor((at.x - reach) / cs); x <= (int)std::floor((at.x + reach) / cs); x++) {
                 const Vector2i coords(x, z);
                 const VividTerrainChunk *chunk = manager->active_chunks.has(coords) ? manager->active_chunks[coords] : nullptr;
-                const int full = cs + 1;
                 if (chunk && chunk->has_voxel_collision()) continue; // the land itself is there
-                const std::shared_ptr<VividVoxelEdits> edits = manager->edits_of(coords);
-                const uint32_t revision = edits ? edits->revision() : 0;
-                Ground *have = nullptr;
-                for (Ground &g : grounds) if (g.coords == coords) have = &g;
-                if (have) {
-                    have->used = true;
-                    if (have->revision == revision) continue;
-                    if (late()) { complete = false; ground_timer = 0.0f; continue; }
-                    _free_ground(*have);
-                } else {
-                    const bool under = piece.released && !piece.settled && at.x + touch > (float)(x * cs) && at.x - touch < (float)((x + 1) * cs) &&
-                                       at.z + touch > (float)(z * cs) && at.z - touch < (float)((z + 1) * cs);
-                    if (late() && !under) { complete = false; ground_timer = 0.0f; continue; }
+                const uint32_t revision = _revision_of(coords, known);
+                auto have = std::find_if(grounds.begin(), grounds.end(), [&](const Ground &g) { return g.coords == coords; });
+                if (have == grounds.end()) {
                     grounds.push_back(Ground());
-                    have = &grounds.back();
+                    have = grounds.end() - 1;
                     have->coords = coords;
-                    have->used = true;
                 }
-                have->revision = revision;
-                const PackedFloat32Array heights = chunk && chunk->get_cached_heightmap().size() == full * full ? chunk->get_cached_heightmap() : PackedFloat32Array();
-                const bool edited = edits && !edits->is_empty();
-                const auto height_at = [&](int lx, int lz) {
-                    const float wx = (float)(x * cs + lx), wz = (float)(z * cs + lz);
-                    const bool inside = lx >= 0 && lz >= 0 && lx <= cs && lz <= cs;
-                    const float y = heights.is_empty() || !inside ? manager->biome_data->calculate_height(wx, wz) : heights.ptr()[lz * full + lx];
-                    return edited ? edits->carve_height(wx, wz, y) : y;
-                };
-                std::vector<Vector3> tris;
-                coarse_ground(cs, edited, height_at, tris);
-                const PackedVector3Array faces = pack<PackedVector3Array>(tris);
-                PhysicsServer3D *ps = PhysicsServer3D::get_singleton();
-                Dictionary data;
-                data["faces"] = faces;
-                data["backface_collision"] = true;
-                have->shape = ps->concave_polygon_shape_create();
-                ps->shape_set_data(have->shape, data);
-                have->body = ps->body_create();
-                ps->body_set_mode(have->body, PhysicsServer3D::BODY_MODE_STATIC);
-                ps->body_set_collision_layer(have->body, vivid_layers::FAR_GROUND);
-                ps->body_set_collision_mask(have->body, vivid_layers::NONE);
-                ps->body_add_shape(have->body, have->shape);
-                ps->body_set_state(have->body, PhysicsServer3D::BODY_STATE_TRANSFORM,
-                                   Transform3D(Basis(), Vector3((float)(x * cs), 0.0f, (float)(z * cs))));
-                ps->body_set_space(have->body, manager->get_world_3d()->get_space());
+                have->used = true;
+                if (have->ready && have->revision == revision) continue;
+                if (at.x + touch > (float)(x * cs) && at.x - touch < (float)((x + 1) * cs) &&
+                    at.z + touch > (float)(z * cs) && at.z - touch < (float)((z + 1) * cs)) complete = false;
+                ground_timer = MIN(ground_timer, 0.03f);
+                if (have->ticket != 0 || ground_tasks >= 12) continue;
+                GroundTask *t = memnew(GroundTask);
+                t->land.manager_id = manager->get_instance_id();
+                t->land.biome = manager->biome_data;
+                t->land.chunk_size = cs;
+                t->coords = coords;
+                t->revision = revision;
+                t->ticket = have->ticket = next_ticket++;
+                if (chunk) t->heights = chunk->get_cached_heightmap();
+                _snapshot(t->land, coords);
+                ground_tasks++;
+                manager->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
+                WorkerThreadPool::get_singleton()->add_native_task(&VividDebris::_read_ground, t);
             }
         }
         if (complete) piece.grounded = true;
-        if (!piece.released) continue;
-        if (at.y < manager->ground_height(at.x, at.z) - 40.0f) piece.lost = true; // fell into a slit out of collider range
+        if (_fell_out(piece, at, 40.0f)) piece.lost = true; // into a slit out of collider range
     }
     for (size_t i = 0; i < grounds.size();) {
         // Kept for a while: a mountain at rest is asked about its support again and again.
@@ -2113,6 +2186,7 @@ void VividDebris::_update_ground() {
 
 void VividDebris::_set_motion(Piece &p_piece, RigidBody3D *p_body, const Vector3 &p_velocity, const Vector3 &p_spin) {
     if (p_piece.shape) {
+        p_piece.handled = true;
         p_piece.block.v = p_velocity;
         p_piece.block.w = p_spin;
         return;
@@ -2137,9 +2211,7 @@ void VividDebris::_read_land(void *p_userdata) {
     VividTerrainManager *mgr = Object::cast_to<VividTerrainManager>(ObjectDB::get_instance(t->land.manager_id));
     if (!mgr) return;
     const int cs = t->land.chunk_size;
-    LandTile out;
-    out.revision = t->revision;
-    out.ready = true;
+    LandForm out;
     out.top.resize((size_t)(cs * cs));
     std::vector<std::pair<int, int>> runs;
     for (int lz = 0; lz < cs; lz++)
@@ -2160,7 +2232,11 @@ void VividDebris::_read_land(void *p_userdata) {
         }
     {
         std::lock_guard<std::mutex> lock(mgr->debris.result_mutex);
-        mgr->debris.result_land.emplace_back(t->coords, std::move(out));
+        LandTile tile;
+        tile.revision = t->revision;
+        tile.ready = true;
+        tile.form = std::make_shared<const LandForm>(std::move(out));
+        mgr->debris.result_land.emplace_back(t->coords, std::move(tile));
     }
     t.reset();
     mgr->jobs.background_in_flight.fetch_sub(1);
@@ -2177,11 +2253,13 @@ void VividDebris::_update_land() {
             const float idle = it->second.idle;
             it->second = std::move(r.second);
             it->second.idle = idle;
+            land_view.reset();
         }
         result_land.clear();
     }
     const int cs = manager->chunk_size;
     for (auto &t : land) t.second.idle += GROUND_EVERY;
+    std::unordered_map<int64_t, uint32_t> known;
     for (Piece &piece : pieces) {
         if (!piece.shape || !piece.cut || (piece.settled && !piece.unsure)) continue;
         const Node3D *body = Object::cast_to<Node3D>(ObjectDB::get_instance(piece.body_id));
@@ -2193,8 +2271,7 @@ void VividDebris::_update_land() {
             for (int x = (int)std::floor((at.x - reach) / cs); x <= (int)std::floor((at.x + reach) / cs); x++) {
                 const bool under = at.x + touch > (float)(x * cs) && at.x - touch < (float)((x + 1) * cs) && at.z + touch > (float)(z * cs) && at.z - touch < (float)((z + 1) * cs);
                 const Vector2i coords(x, z);
-                const std::shared_ptr<VividVoxelEdits> edits = manager->edits_of(coords);
-                const uint32_t revision = edits ? edits->revision() : 0;
+                const uint32_t revision = _revision_of(coords, known);
                 LandTile &tile = land[key_of(x, z)];
                 tile.idle = 0.0f;
                 if (tile.ready && tile.revision == revision) continue;
@@ -2214,38 +2291,38 @@ void VividDebris::_update_land() {
                 ground_timer = MIN(ground_timer, 0.03f);
             }
         if (complete) piece.grounded = true;
-        if (piece.released && at.y < manager->ground_height(at.x, at.z) - piece.radius - 40.0f) piece.lost = true;
+        if (_fell_out(piece, at, piece.radius + 40.0f)) piece.lost = true;
     }
     for (auto it = land.begin(); it != land.end();) {
-        if (it->second.idle > GROUND_KEEP && !it->second.asked) it = land.erase(it);
+        if (it->second.idle > GROUND_KEEP && !it->second.asked) { it = land.erase(it); land_view.reset(); }
         else ++it;
     }
 }
 
 // Metres of ground above or below, whichever ends first; between the columns, halfway.
-float VividDebris::_land_at(const Vector3 &p_at) const {
-    const int cs = manager->chunk_size;
+float VividDebris::LandView::at(const Vector3 &p_at) const {
+    const int cs = chunk_size;
     const int x = (int)std::floor(p_at.x), z = (int)std::floor(p_at.z);
     const float u = p_at.x - (float)x, v = p_at.z - (float)z;
     int64_t last = INT64_MIN;
-    const LandTile *tile = nullptr;
+    const LandForm *form = nullptr;
     float sum = 0.0f;
     for (int k = 0; k < 4; k++) {
         const int cx = x + (k & 1), cz = z + (k >> 1), tx = floor_div(cx, cs), tz = floor_div(cz, cs);
         const int64_t key = key_of(tx, tz);
         if (key != last) {
-            const auto it = land.find(key);
-            tile = it == land.end() || it->second.top.empty() ? nullptr : &it->second;
+            const auto it = forms.find(key);
+            form = it == forms.end() ? nullptr : it->second.get();
             last = key;
         }
         float f;
-        if (!tile) {
-            f = manager->ground_height((float)cx, (float)cz) - p_at.y;
+        if (!form) { // not read yet: _update_land is ahead of whatever moves
+            f = biome->calculate_height((float)cx, (float)cz) - p_at.y;
         } else {
             const int i = (cz - tz * cs) * cs + cx - tx * cs;
-            f = tile->top[(size_t)i] - p_at.y;
-            const auto spans = f > 0.0f ? tile->spans.find(i) : tile->spans.end();
-            if (spans != tile->spans.end()) {
+            f = form->top[(size_t)i] - p_at.y;
+            const auto spans = f > 0.0f ? form->spans.find(i) : form->spans.end();
+            if (spans != form->spans.end()) {
                 f = -1e9f;
                 for (const auto &s : spans->second) f = MAX(f, MIN(s.second - p_at.y, p_at.y - s.first));
             }
@@ -2255,39 +2332,148 @@ float VividDebris::_land_at(const Vector3 &p_at) const {
     return sum;
 }
 
-void VividDebris::_step_blocks(int p_ticks) {
-    if (p_ticks <= 0) return;
+// BLOCKS-WORKER: the blocks are stepped by a worker, never by the frame: a heap of a hundred of them
+// costs tens of milliseconds a step. The job owns all it reads. The main thread keeps the pieces and
+// may do anything to them meanwhile: one it has moved or stopped (`handled`) keeps what it was given.
+// A heap too big for real time falls slower.
+struct VividDebris::BlocksJob {
+    uint64_t manager_id = 0;
+    std::vector<vivid_blocks::Block> blocks;
+    std::vector<std::shared_ptr<const vivid_blocks::Shape>> shapes; // keeps them alive
+    std::vector<float> crushed;                                     // before
+    std::shared_ptr<const LandView> land;
+    VividGroundSpec specs[VividGroundMaterial::KIND_COUNT];
+    int steps = 1, stepped = 0;
+    float dt = 1.0f / 60.0f;
+    int64_t task = 0;
+    std::atomic<bool> done{ false };
+};
+
+// Shares the work with a few more threads and waits for them. High priority: meshing never takes
+// all the threads from it.
+static void spread_out(int p_count, const std::function<void(int)> &p_do) {
+    struct Work { std::atomic<int> next{ 0 }; int count = 0; const std::function<void(int)> *what = nullptr; };
+    Work work;
+    work.count = p_count;
+    work.what = &p_do;
+    const auto run = [](void *p_work, uint32_t) {
+        Work &w = *static_cast<Work *>(p_work);
+        for (int i = w.next.fetch_add(1); i < w.count; i = w.next.fetch_add(1)) (*w.what)(i);
+    };
+    const int helpers = MIN(p_count - 1, 4);
+    WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+    const int64_t group = pool->add_native_group_task(run, &work, helpers, helpers, true);
+    run(&work, 0);
+    pool->wait_for_group_task_completion(group);
+}
+
+void VividDebris::_run_blocks(void *p_userdata) {
+    std::unique_ptr<std::shared_ptr<BlocksJob>> held(static_cast<std::shared_ptr<BlocksJob> *>(p_userdata));
+    BlocksJob &job = **held;
+    VividTerrainManager *mgr = Object::cast_to<VividTerrainManager>(ObjectDB::get_instance(job.manager_id));
+    if (!mgr) return; // only after the barrier drained; see _voxelize_chunk_task
     const uint64_t t0 = vivid_prof::now_usec();
     std::vector<vivid_blocks::Block *> all;
-    std::vector<Piece *> awake;
+    int awake = 0;
+    for (vivid_blocks::Block &b : job.blocks) { all.push_back(&b); awake += !b.fixed; }
+    const LandView &land = *job.land;
+    const vivid_blocks::Field ground = [&land](const Vector3 &p) { return land.at(p); };
+    const auto kind = [&land, &job](const Vector3 &p) {
+        const float natural = land.biome->calculate_height(p.x, p.z);
+        const VividGroundSpec &spec = job.specs[land.biome->ground_kind_at(p.x, p.z, natural - p.y)];
+        return vivid_blocks::Ground{ spec.friction, spec.strength > 0.0f ? spec.strength * CRUSH_STRENGTH : 1e12f };
+    };
+    const vivid_blocks::Spread spread = awake > 1 ? vivid_blocks::Spread(spread_out) : nullptr;
+    while (job.stepped < job.steps && (job.stepped == 0 || vivid_prof::now_usec() - t0 < BLOCKS_BUDGET_USEC) && !mgr->shutting_down.load()) {
+        vivid_blocks::step(all, ground, kind, job.dt, spread);
+        job.stepped++;
+    }
+    job.done.store(true, std::memory_order_release);
+    held.reset(); // drops the biome reference before the barrier opens
+    mgr->jobs.background_in_flight.fetch_sub(1);
+}
+
+bool VividDebris::_take_blocks() {
+    if (!blocks_job || !blocks_job->done.load(std::memory_order_acquire)) return false;
+    const std::shared_ptr<BlocksJob> job = std::move(blocks_job);
+    blocks_job.reset();
+    WorkerThreadPool::get_singleton()->wait_for_task_completion(job->task); // it is over: gives the slot back
+    std::unordered_map<uint64_t, Piece *> by_id;
+    for (Piece &p : pieces) if (p.shape) by_id[p.body_id] = &p;
+    for (size_t i = 0; i < job->blocks.size(); i++) {
+        vivid_blocks::Block &b = job->blocks[i];
+        const auto it = by_id.find(b.id);
+        if (it == by_id.end()) continue; // cut up or gone meanwhile
+        Piece &p = *it->second;
+        p.block.land.swap(b.land);
+        p.block.other.swap(b.other);
+        p.block.beside = b.beside;
+        p.block.crushed += b.crushed - job->crushed[i];
+        if (!b.fixed && !p.handled) {
+            p.block.at = b.at;
+            p.block.v = b.v;
+            p.block.w = b.w;
+            if (RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p.body_id))) body->set_global_transform(b.at);
+        }
+        // A hard knock: let it find out whether it still lies well. The first step only tells what
+        // lies on it: a big block at rest on a small one is no knock.
+        if (!b.fixed || !p.settled) { p.load = 0.0f; continue; }
+        const float shoved = b.shoved / (float)MAX(1, job->stepped);
+        if (p.load > 0.0f && shoved > 0.5f * b.mass && shoved > 2.0f * p.load) p.unsure = true;
+        p.load = MAX(MAX(shoved, 0.01f * b.mass), 0.95f * p.load);
+    }
+    // How long to take from the last place to this one: as long as the answer took to come.
+    blocks_since = CLAMP(blocks_since - blocks_every, 0.0f, 0.5f * blocks_every);
+    return true;
+}
+
+void VividDebris::_step_blocks(int p_ticks) {
+    blocks_due = MIN(blocks_due + p_ticks, BLOCKS_CATCH_UP);
+    if (blocks_job || blocks_due <= 0) return;
+    std::vector<Piece *> awake, all;
     for (Piece &p : pieces) {
         if (!p.shape || p.merging) continue;
         const RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p.body_id));
         if (!body || body->is_queued_for_deletion()) continue;
         p.block.fixed = !p.released || p.settled;
-        p.block.shoved = 0.0f;
         if (p.block.fixed) continue; // `at` is never read back from the engine: it answers with the step before
         p.block.pull = body->get_gravity() * p.gravity_scale;
         awake.push_back(&p);
-        all.push_back(&p.block);
     }
-    if (awake.empty()) return;
+    if (awake.empty()) { blocks_due = 0; return; }
+    all = awake;
     for (Piece &p : pieces)
         if (p.shape && !p.merging && p.block.fixed &&
-            std::any_of(awake.begin(), awake.end(), [&](const Piece *q) { return q->block.at.origin.distance_to(p.block.at.origin) < q->radius + p.radius + 2.0f; })) all.push_back(&p.block);
-    const vivid_blocks::Field ground = [this](const Vector3 &p) { return _land_at(p); };
-    const auto kind = [this](const Vector3 &p) {
-        const float natural = manager->biome_data->calculate_height(p.x, p.z);
-        const VividGroundSpec spec = manager->ground_spec(manager->biome_data->ground_kind_at(p.x, p.z, natural - p.y));
-        return vivid_blocks::Ground{ spec.friction, spec.strength > 0.0f ? spec.strength * CRUSH_STRENGTH : 1e12f };
-    };
-    const float dt = 1.0f / (float)Engine::get_singleton()->get_physics_ticks_per_second();
-    for (int i = 0; i < p_ticks; i++) vivid_blocks::step(all, ground, kind, dt);
-    for (Piece *p : awake) Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p->body_id))->set_global_transform(p->block.at);
-    for (Piece &p : pieces) // a hard knock: let it find out whether it still lies well
-        if (p.shape && p.settled && p.block.shoved > 0.5f * p.block.mass) p.unsure = true;
-    const uint64_t took = vivid_prof::now_usec() - t0;
-    if (took > 3000) VIVID_LOG("[SLOW-DEBRIS] blocks ", (double)took / 1000.0, " ms, ", (int)awake.size(), " awake of ", (int)all.size(), ", ", (int)awake[0]->shape->points.size(), " points");
+            std::any_of(awake.begin(), awake.end(), [&](const Piece *q) { return q->block.at.origin.distance_to(p.block.at.origin) < q->radius + p.radius + 2.0f; })) all.push_back(&p);
+    if (!land_view) {
+        auto view = std::make_shared<LandView>();
+        view->chunk_size = manager->chunk_size;
+        view->biome = manager->biome_data;
+        for (const auto &l : land) if (l.second.form) view->forms[l.first] = l.second.form;
+        land_view = view;
+    }
+    auto job = std::make_shared<BlocksJob>();
+    job->manager_id = manager->get_instance_id();
+    job->land = land_view;
+    for (int k = 0; k < VividGroundMaterial::KIND_COUNT; k++) job->specs[k] = manager->ground_spec(k);
+    job->steps = blocks_due;
+    job->dt = 1.0f / (float)Engine::get_singleton()->get_physics_ticks_per_second();
+    blocks_due = 0;
+    for (Piece *p : all) {
+        p->handled = false;
+        p->block.shoved = 0.0f;
+        std::vector<vivid_blocks::Touch> on_land, on_other; // moved, not copied: they are most of a block
+        on_land.swap(p->block.land);
+        on_other.swap(p->block.other);
+        job->blocks.push_back(p->block);
+        job->blocks.back().land.swap(on_land);
+        job->blocks.back().other.swap(on_other);
+        job->shapes.push_back(p->shape);
+        job->crushed.push_back(p->block.crushed);
+    }
+    blocks_job = job;
+    manager->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
+    job->task = WorkerThreadPool::get_singleton()->add_native_task(&VividDebris::_run_blocks, new std::shared_ptr<BlocksJob>(job), true);
 }
 
 bool VividDebris::_seen(const Piece &p_piece) const {
@@ -2363,11 +2549,24 @@ void VividDebris::process(double delta) {
     const uint64_t tick = Engine::get_singleton()->get_physics_frames();
     const bool new_tick = tick != last_tick;
     const float passed = (float)MIN(tick - last_tick, (uint64_t)8) / (float)Engine::get_singleton()->get_physics_ticks_per_second();
-    const uint64_t before_tick = last_tick;
+    const int ticks = (int)MIN(tick - last_tick, (uint64_t)3);
     last_tick = tick;
     const float fraction = (float)Engine::get_singleton()->get_physics_interpolation_fraction();
     bool let_go = false;
-    _step_blocks((int)MIN(tick - before_tick, (uint64_t)3));
+    float blocks_passed = 0.0f; // seconds the blocks were stepped, if they were
+    bool blocks_new = false;
+    {
+        VIVID_PROF_SCOPE(BLOCKS);
+        blocks_since += (float)delta;
+        blocks_wait += (float)delta;
+        const std::shared_ptr<BlocksJob> job = blocks_job;
+        if ((blocks_new = _take_blocks())) {
+            blocks_passed = (float)job->stepped * job->dt;
+            blocks_every = MAX(blocks_passed, blocks_every + 0.2f * (CLAMP(blocks_wait, 0.0f, 0.25f) - blocks_every));
+            blocks_wait = 0.0f;
+        }
+    }
+    const float blocks_fraction = MIN(1.0f, blocks_since / blocks_every);
     const char *slow_what = "-"; // the dearest single call, for the log
     uint64_t slow_usec = 0;
     const auto timed = [&](const char *p_what, auto &&p_do) {
@@ -2389,6 +2588,7 @@ void VividDebris::process(double delta) {
             }
         }
         p.age += (float)delta;
+        if (p.shape && p.settled) p.restless = MAX(0.0f, p.restless - (float)delta);
         if (p.merging) {
             p.wait += delta;
             if (_ready_to_fall(p)) {
@@ -2432,13 +2632,15 @@ void VividDebris::process(double delta) {
         if (p.released && !p.settled) {
             const float lag = p.slack.length();
             if (lag > 0.0f) p.slack *= MAX(0.0f, lag - (EASE_OUT + 3.0f * lag) * (float)delta) / lag;
-            _smooth(p, body, new_tick, fraction, passed);
+            const bool stepped = p.shape ? blocks_new : new_tick;
+            if (p.shape) _smooth(p, body, stepped, blocks_fraction, blocks_passed);
+            else _smooth(p, body, stepped, fraction, passed);
             p.dent_pause -= (float)delta;
             if (new_tick && !p.shape && (tick + i) % 6 == 0 && _in_block(body->get_global_position())) p.lost = true; // ground to dust
             const bool driven = new_tick && !p.shape && (tick + i) % 6 == 0 && _in_ground(body);
-            if (new_tick) {
+            if (stepped) {
                 float speed = _velocity(p, body).length();
-                p.peak = p.shape ? MAX(speed, p.peak - 0.7f) : p.speed;
+                p.peak = p.shape ? MAX(speed, p.peak - 42.0f * blocks_passed) : p.speed;
                 // SQUEEZED: a collision cannot make a body faster than it or what hit it was. The solver can:
                 // a stone caught between a mountain and the ground left at 400 m/s, one beside a boulder hopped.
                 // Whoever throws a piece on purpose does it through _push.
@@ -2457,7 +2659,7 @@ void VividDebris::process(double delta) {
                     p.dent_pause = 0.5f;
                     timed("dent", [&] { _dispatch_stamp(p, body->get_global_transform(), false, depth); });
                 }
-                if (p.shape && p.block.crushed > 0.4f && p.dent_pause <= 0.0f && !p.stamping && !p.striking) {
+                if (p.shape && p.block.crushed > (p.block.v.length() + p.block.w.length() * p.radius < CRUSH_SLOW ? CRUSH_TOLD : CRUSH_DEEP) && p.dent_pause <= 0.0f && !p.stamping && !p.striking) {
                     p.dent_pause = 0.4f;
                     p.block.crushed = 0.0f;
                     timed("crush", [&] { _dispatch_stamp(p, p.block.at, false, 6.0f, true); });
@@ -2499,7 +2701,7 @@ void VividDebris::process(double delta) {
             // any more, and every body awake in it costs a share of each physics step.
             p.restless += (float)delta;
             const float ease = p.spec.merges ? (p.fell ? 10.0f : 4.0f) : CLAMP(p.restless / (p.samples < 200 ? 1.5f : 4.0f), 1.0f, 3.0f); // soil does not balance on an edge, and once it has hit the ground it is a heap
-            const bool slow = p.shape ? p.block.v.length() + p.block.w.length() * p.radius < (p.spec.merges ? 4.0f : 1.0f) * BLOCK_STILL && p.block.crushed <= 0.4f
+            const bool slow = p.shape ? p.block.v.length() + p.block.w.length() * p.radius < MAX(p.spec.merges ? 4.0f : 1.0f, CLAMP(p.restless / BLOCK_PATIENCE, 1.0f, 3.0f)) * BLOCK_STILL && p.block.crushed <= CRUSH_TOLD
                                       : body->get_linear_velocity().length() < SETTLE_SPEED * ease && body->get_angular_velocity().length() < SETTLE_SPIN * ease;
             // A piece that floats is free to be pushed; one that only just began to fall is slow too.
             p.still = slow && p.slack == Vector3() && p.stir <= 0.0f && p.gravity_scale > 0.0f ? p.still + (float)delta : 0.0f;
@@ -2524,6 +2726,7 @@ void VividDebris::process(double delta) {
         }
         i++;
     }
+    { VIVID_PROF_SCOPE(BLOCKS); _step_blocks(ticks); } // after all that was done to them in this frame
     const uint64_t t5 = vivid_prof::now_usec();
     if (t5 - t2 > 3000) VIVID_LOG("[SLOW-DEBRIS] pieces ", (double)(t5 - t2) / 1000.0, " ms: worst ", slow_what, " ", (double)slow_usec / 1000.0, " ms");
     ground_timer -= (float)delta;
@@ -2545,7 +2748,9 @@ void VividDebris::clear() {
     if (!spawning.empty()) { spawning.clear(); fresh.clear(); in_flight = false; }
     for (Ground &g : grounds) _free_ground(g);
     grounds.clear();
+    laid.clear();
     land.clear();
+    land_view.reset();
     pending.clear();
     slides.clear();
 }

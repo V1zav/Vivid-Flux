@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace godot {
@@ -319,6 +320,28 @@ void test_blocks() {
     }
     std::snprintf(buf, sizeof(buf), "fastest upwards %.3f m/s, the big one at %.2f m, the small one at %.2f m", hop, top.at.origin.y, under.at.origin.y);
     check(hop < 0.15f && std::abs(top.at.origin.y - 18.0f) < 0.2f && std::abs(under.at.origin.y - 4.0f) < 0.2f, "blocks.heavy_on_light", buf);
+
+    // Six towers of three, stepped alone and by threads: the same to the last bit.
+    const auto towers = [&](const Spread &p_spread) {
+        std::vector<Block> own;
+        for (int t = 0; t < 6; t++)
+            for (int k = 0; k < 3; k++) own.push_back(block(small_s, small, Transform3D(Basis(Vector3(0, 1, 0), 0.2f * (float)k), Vector3(60.0f * (float)t, 4.3f + 8.2f * (float)k, (float)k)), 0.6f, 1e9f, (uint64_t)(2 + t * 3 + k)));
+        std::vector<Block *> all;
+        for (Block &b : own) all.push_back(&b);
+        for (int i = 0; i < 120; i++) step(all, [](const Vector3 &p) { return -p.y; }, [](const Vector3 &) { return Ground{ 0.6f, 1e9f }; }, 1.0f / 60.0f, p_spread);
+        std::vector<Transform3D> at;
+        for (const Block &b : own) at.push_back(b.at);
+        return at;
+    };
+    const std::vector<Transform3D> alone = towers(nullptr), shared = towers([](int p_count, const std::function<void(int)> &p_do) {
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; t++) threads.emplace_back([&, t] { for (int i = t; i < p_count; i += 4) p_do(i); });
+        for (std::thread &t : threads) t.join();
+    });
+    float lowest = 1e9f;
+    for (size_t i = 2; i < alone.size(); i += 3) lowest = MIN(lowest, alone[i].origin.y);
+    std::snprintf(buf, sizeof(buf), "top of the lowest tower at %.2f m", lowest);
+    check(alone == shared && lowest > 19.5f, "blocks.threads_change_nothing", buf);
 }
 
 void test_edits_serialize() {

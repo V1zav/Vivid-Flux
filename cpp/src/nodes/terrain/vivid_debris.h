@@ -107,6 +107,13 @@ private:
     static constexpr int CRACK_SAMPLES = 60, BRUSH_CRACK = -1;
     static constexpr float SETTLE_SPEED = 0.25f, SETTLE_SPIN = 0.1f, SETTLE_SECONDS = 0.6f;
     static constexpr float BLOCK_STILL = 0.06f; // m/s, of its furthest point
+    static constexpr float BLOCK_PATIENCE = 4.0f; // seconds awake after which a block may rest though it creeps a little; three times that at most
+    // CRUSH-ONCE: the solver knows by itself how deep a block has gone in; the land is told when it
+    // has all but stopped, or is this deep. Told on the way, every edit meshed the chunks anew and
+    // woke the neighbours, who crushed the land in turn.
+    static constexpr float CRUSH_TOLD = 0.4f, CRUSH_DEEP = 2.5f, CRUSH_SLOW = 0.2f; // metres, metres, m/s
+    static constexpr uint64_t BLOCKS_BUDGET_USEC = 12000; // of a worker; past it no further step: a heap falls slower, the game does not
+    static constexpr int BLOCKS_CATCH_UP = 3; // ticks
     static constexpr double RELEASE_TIMEOUT = 4.0;
     static constexpr float STIR_SECONDS = 3.0f; // at most, if the edit does not reach the collider
     static constexpr float STIR_NOTICE = 0.25f;
@@ -215,6 +222,8 @@ private:
         uint32_t mask = 0;
         std::shared_ptr<const vivid_blocks::Shape> shape; // BLOCKS; null = the physics engine moves it
         vivid_blocks::Block block;
+        bool handled = false;  // the main thread moved or stopped it while a worker stepped it: that counts
+        float load = 0.0f;     // impulse of a step it is used to bearing at rest: a knock is well above it
         float peak = 0.0f;     // m/s, lately: a mountain does not stop within one step
         bool unsure = false;   // at rest, but something changed under it: SUPPORT-TEST due
         uint64_t look_id = 0;  // its mesh, drawn between physics ticks
@@ -227,18 +236,39 @@ private:
     struct Ground {
         Vector2i coords;
         RID body, shape;
-        uint32_t revision = 0;
-        bool used = false;
+        uint32_t revision = 0; // of the edits it shows
+        uint64_t faces = 0;    // hash of them: an edit elsewhere in the chunk builds nothing anew
+        uint64_t ticket = 0;   // of the worker that reads it now; 0 = none
+        bool ready = false, used = false;
         float idle = 0.0f; // seconds nobody needed it
     };
+    struct GroundMade { uint64_t ticket = 0, hash = 0; uint32_t revision = 0; PackedVector3Array faces; };
+    struct GroundTask;
+    std::vector<GroundMade> result_ground, laid; // laid: main thread, not in the physics world yet
+    uint64_t next_ticket = 1;
+    int ground_tasks = 0;
 
-    struct LandTile { // solid ground of one chunk as it is now, column by column
-        uint32_t revision = 0;
+    struct LandForm { // solid ground of one chunk, column by column
         std::vector<float> top;
         std::unordered_map<int, std::vector<std::pair<float, float>>> spans; // columns with air in them, bottom up
+    };
+    struct LandTile {
+        uint32_t revision = 0;
+        std::shared_ptr<const LandForm> form;
         bool ready = false, asked = false;
         float idle = 0.0f;
     };
+    struct LandView { // the land as the solver reads it: nothing in it changes any more
+        int chunk_size = 32;
+        Ref<VividBiomeData> biome;
+        std::unordered_map<int64_t, std::shared_ptr<const LandForm>> forms;
+        float at(const Vector3 &p_at) const;
+    };
+    struct BlocksJob;
+    std::shared_ptr<const LandView> land_view; // null: `land` has changed since
+    std::shared_ptr<BlocksJob> blocks_job;     // in flight; null: none
+    int blocks_due = 0;                        // physics ticks not stepped yet
+    float blocks_since = 0.0f, blocks_wait = 0.0f, blocks_every = 1.0f / 60.0f; // seconds shown of the last step, since the last answer, between answers
     struct LandTask;
     std::unordered_map<int64_t, LandTile> land;
     std::vector<std::pair<Vector2i, LandTile>> result_land;
@@ -266,7 +296,8 @@ private:
     static void _shape_block(const Solid &p_solid, const PackedVector3Array &p_normals, Built &r_piece);
     static void _read_land(void *p_userdata);
     void _update_land();
-    float _land_at(const Vector3 &p_at) const;
+    static void _run_blocks(void *p_userdata);
+    bool _take_blocks(); // true: the blocks are somewhere new
     void _step_blocks(int p_ticks);
     bool _in_block(const Vector3 &p_at) const;
     bool _lies_still(const RigidBody3D *p_body) const;
@@ -280,7 +311,13 @@ private:
     void _stir(const Vector2i &p_min, const Vector2i &p_max, float p_above = -1e9f);
     static void _smooth(Piece &p_piece, RigidBody3D *p_body, bool p_new_tick, float p_fraction, float p_passed);
     bool _ready_to_fall(Piece &p_piece);
+    static void _read_ground(void *p_userdata);
     void _update_ground();
+    // Revision of the edits of a chunk; `r_known` for one round of questions: a hundred pieces ask
+    // about the same few chunks, and every answer waits for whoever carves there.
+    uint32_t _revision_of(const Vector2i &p_chunk, std::unordered_map<int64_t, uint32_t> &r_known) const;
+    bool _fell_out(const Piece &p_piece, const Vector3 &p_at, float p_far) const;
+    void _lay_ground(Ground &r_ground, const PackedVector3Array &p_faces);
     void _free_ground(Ground &p_ground);
 
     VividTerrainManager *manager = nullptr;

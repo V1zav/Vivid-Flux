@@ -45,6 +45,7 @@ enum Section : uint8_t {
     COLLIDER,       // _setup_voxel_collision (deferred call, outside TERRAIN)
     FAR_SHELL,      // far terrain mask + mesh upload
     DEBRIS,         // hanging pieces: spawn, release, ground under them
+    BLOCKS,         // of DEBRIS: the solver of the big pieces
     BRUSH,          // _apply_brush CSG write + remesh requests
     PLAYER,         // VividPlayer::_physics_process (outside TERRAIN, like the two below)
     TRACES,         // VividGroundTraces::_process
