@@ -17,6 +17,7 @@ namespace {
 const char *const SECTION_NAMES[SECTION_COUNT] = {
     "terrain", "persist", "pregen", "gen_q", "stream", "hm_apply", "lod_scan",
     "vox_disp", "lod_disp", "vox_fin", "lod_fin", "sparse_free", "hm_col", "collider", "far", "debris", "brush",
+    "player", "traces", "weather",
 };
 
 struct SectionStats {
@@ -83,6 +84,13 @@ void write_summary(State &s, uint64_t p_window_us) {
                       s.r_setup.sum / n, s.r_setup.max);
         line += buf;
     }
+
+    const godot::Performance *perf = godot::Performance::get_singleton();
+    std::snprintf(buf, sizeof(buf), " draws %d objects %d bodies %d |",
+                  (int)perf->get_monitor(godot::Performance::RENDER_TOTAL_DRAW_CALLS_IN_FRAME),
+                  (int)perf->get_monitor(godot::Performance::RENDER_TOTAL_OBJECTS_IN_FRAME),
+                  (int)perf->get_monitor(godot::Performance::PHYSICS_3D_ACTIVE_OBJECTS));
+    line += buf;
 
     for (int i = 0; i < SECTION_COUNT; i++) {
         const SectionStats &st = s.sections[i];

@@ -30,6 +30,7 @@
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_input.h"
 #include "../../core/vivid_settings.h"
+#include "../../core/vivid_profiler.h"
 #include <godot_cpp/classes/resource_loader.hpp>
 
 using namespace godot;
@@ -363,6 +364,7 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
 
 void VividPlayer::_physics_process(double delta) {
     if (Engine::get_singleton()->is_editor_hint()) return;
+    VIVID_PROF_SCOPE(PLAYER);
 
     Input* input = Input::get_singleton();
     Vector3 velocity = get_velocity();

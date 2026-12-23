@@ -359,10 +359,11 @@ void VividTerrainManager::_editor_follow_save(double delta) {
 }
 
 void VividTerrainManager::set_ground_parameter(const StringName &p_name, const Variant &p_value) {
+    // GROUND-PARAM: callers say it every frame, the material hears it only when it changed. A texture
+    // set again, even the same one, makes the engine rebuild the material and everything drawn with it.
     const Ref<ShaderMaterial> near_material = terrain_material;
-    if (near_material.is_valid()) near_material->set_shader_parameter(p_name, p_value);
-    if (far_terrain.get_material().is_valid()) far_terrain.get_material()->set_shader_parameter(p_name, p_value);
-    if (debris.get_material().is_valid()) debris.get_material()->set_shader_parameter(p_name, p_value);
+    for (const Ref<ShaderMaterial> &m : { near_material, far_terrain.get_material(), debris.get_material() })
+        if (m.is_valid() && m->get_shader_parameter(p_name) != p_value) m->set_shader_parameter(p_name, p_value);
 }
 
 // ========================================================================

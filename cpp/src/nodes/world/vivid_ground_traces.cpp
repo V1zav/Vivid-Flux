@@ -1,5 +1,6 @@
 #include "vivid_ground_traces.h"
 #include "../terrain/vivid_terrain_manager.h"
+#include "../../core/vivid_profiler.h"
 
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
@@ -108,6 +109,7 @@ void VividGroundTraces::_fade(int p_amount) {
 }
 
 void VividGroundTraces::_process(double delta) {
+    VIVID_PROF_SCOPE(TRACES);
     VividTerrainManager *terrain = _terrain();
     if (!terrain) return;
     const Vector3 centre = terrain->get_player_position();

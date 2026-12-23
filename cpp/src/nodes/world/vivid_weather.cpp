@@ -3,6 +3,7 @@
 #include "../terrain/vivid_terrain_manager.h"
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_physics_layers.h"
+#include "../../core/vivid_profiler.h"
 
 #include <godot_cpp/classes/camera3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -152,6 +153,7 @@ void VividWeather::_update_roof(const Vector3 &p_eye, double delta) {
 }
 
 void VividWeather::_process(double delta) {
+    VIVID_PROF_SCOPE(WEATHER);
     VividTerrainManager *terrain = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"));
     const Camera3D *camera = get_viewport()->get_camera_3d();
     if (!terrain || !camera) return;

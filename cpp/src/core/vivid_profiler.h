@@ -15,6 +15,8 @@
 // RenderingServer draw. render cpu/gpu/setup are per-frame RenderingServer measurements of the
 // viewport given to set_render_viewport (GPU numbers lag a frame or two). frame - terrain is the
 // part this profiler does not see (scripts, physics, render submission, vsync).
+// draws / objects / bodies: what the last frame of the window drew (visible + shadow pass) and how
+// many physics bodies were awake: says whether a dearer frame simply had more in it.
 //
 // MAIN THREAD ONLY: plain counters, no atomics. Worker time belongs in the worker's own log.
 // Debug builds only (VIVID_VERBOSE): in release VIVID_PROF_SCOPE compiles to nothing.
@@ -44,6 +46,9 @@ enum Section : uint8_t {
     FAR_SHELL,      // far terrain mask + mesh upload
     DEBRIS,         // hanging pieces: spawn, release, ground under them
     BRUSH,          // _apply_brush CSG write + remesh requests
+    PLAYER,         // VividPlayer::_physics_process (outside TERRAIN, like the two below)
+    TRACES,         // VividGroundTraces::_process
+    WEATHER,        // VividWeather::_process
     SECTION_COUNT
 };
 
