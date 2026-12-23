@@ -12,7 +12,6 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
-#include <godot_cpp/templates/hash_map.hpp>
 
 namespace godot {
 
@@ -196,18 +195,6 @@ public:
     // Formula: base_height - y + cave_noise * 8.0 + overhang_offset
     virtual float get_density(float x, float y, float z) const;
     
-    // ===== PRECOMPUTED HEIGHTMAP (OPTIMIZATION) =====
-    // PROFESSIONAL NOTE: Precomputes 2D heightmap for chunk ONCE, returns cached result.
-    // Subsequent calls with same coords return cached data (O(1)).
-    // This avoids 274,625 calculate_height() calls per chunk!
-    // grid_size: number of vertices along each axis (chunk_size + 1)
-    // chunk_size: logical chunk size in voxels (e.g., 32, 64)
-    PackedFloat32Array precompute_heightmap_for_chunk(
-        const Vector2i& coords,
-        int grid_size,
-        int chunk_size
-    ) const;
-    
     // PROFESSIONAL NOTE: Fast density using precomputed surface height.
     // Called 274,625 times per chunk — MUST be < 50ns per call.
     // Uses precomputed heightmap for surface, cave noise ONLY below surface.
@@ -263,18 +250,6 @@ public:
         float *out
     ) const;
 
-    // PROFESSIONAL NOTE (pre-alpha-0.16 FINAL FIX): get_exact_surface_height
-    // Returns EXACT interpolated height from precomputed heightmap.
-    // Uses bilinear interpolation between 4 nearest heightmap samples.
-    // This ensures voxels EXACTLY match heightmap surface — no geometric mismatch!
-    float get_exact_surface_height(
-        const Vector2i& chunk_coords,
-        float local_x,
-        float local_z,
-        int grid_size,
-        int chunk_size
-    ) const;
-    
     // PROFESSIONAL NOTE: Cave noise accessor for external configuration
     void set_cave_noise(const Ref<FastNoiseLite> p_noise);
     Ref<FastNoiseLite> get_cave_noise() const { return cave_noise; }
@@ -303,13 +278,6 @@ private:
     // Capped at 4.0 to prevent caves from overwhelming surface terrain.
     // Exposed to Inspector for tuning. Formula: density = base + cave * cave_noise_strength * surface_falloff
     float cave_noise_strength = 4.0f;
-    
-    // ===== PRECOMPUTED HEIGHTMAP CACHE (thread-safe) =====
-    // PROFESSIONAL NOTE: Fast path — precompute 2D heightmap ONCE per chunk,
-    // then use it for density grid generation (avoids 274,625 calculate_height calls)
-    // Thread-safe: mutable with mutex protection
-    mutable HashMap<Vector2i, PackedFloat32Array> heightmap_cache;
-    mutable std::mutex heightmap_cache_mutex;
     
     // ===== FAST POLYNOMIAL APPROXIMATIONS =====
     // PROFESSIONAL NOTE: Replaces std::sin/exp with fast polynomials

@@ -150,7 +150,6 @@ public:
     // ===== CACHES (shared state, mutex-protected) =====
     HashMap<Vector2i, PackedFloat32Array> heightmap_cache;
     std::mutex heightmap_cache_mutex;
-    std::mutex cache_mutex;
     std::mutex chunk_data_mutex;
     static const int MAX_CACHE_SIZE = 2000;
     List<Vector2i> heightmap_cache_lru;

@@ -56,7 +56,7 @@
 1. **`VividBiomeData::calculate_height()`** — вычисляет высоту: форма из `vivid_landform::height_at` (рельеф × регионы) + три шума инспектора (base, erosion, detail).
    - Ключевая деталь: **`return std::max(0.0f, final_y)`** — clamp к нулю.
    - Плоские прибрежные регионы: `min_height == max_height == 0` на больших площадях.
-2. **`precompute_heightmap_for_chunk()`** — заполняет `heightmap_cache` (2D array [33×33]).
+2. **`VividTerrainManager::heightmap_cache`** — высоты чанка (2D array [33×33]); считает воркер `VividVoxelJobs::queue_heightmap` или предгенерация.
    - Edge-synced: `height_data_cache` используется как единый источник для границ между чанками.
 3. **`sync_chunk_edges()`** — синхронизирует высоты на границах соседних чанков.
    - **Только высоты, не меши** — при разном LOD соседей на границе видны разрывы.

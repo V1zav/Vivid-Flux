@@ -28,10 +28,11 @@ void VividWorldLifecycle::reset_for_new_seed(int64_t new_seed) {
     clear_all_chunks();
 
     {
-        std::lock_guard<std::mutex> lock(manager->cache_mutex);
+        std::lock_guard<std::mutex> elock(manager->edge_cache_mutex); // before the heightmap one: lock order
+        std::lock_guard<std::mutex> lock(manager->heightmap_cache_mutex);
         manager->heightmap_cache.clear();
         manager->edge_height_cache.clear();
-        VIVID_LOG("[SEED] manager->heightmap_cache + manager->edge_height_cache cleared (under manager->cache_mutex)");
+        VIVID_LOG("[SEED] manager->heightmap_cache + manager->edge_height_cache cleared");
     }
 
     if (manager->biome_data.is_valid()) {
@@ -79,7 +80,8 @@ void VividWorldLifecycle::reconfigure_all_chunks() {
     VIVID_LOG("[RECONFIG] reconfigure_all_chunks() — manager->chunk_size=", manager->chunk_size, " manager->voxel_grid_resolution=", manager->voxel_grid_resolution);
 
     {
-        std::lock_guard<std::mutex> lock(manager->cache_mutex);
+        std::lock_guard<std::mutex> elock(manager->edge_cache_mutex); // before the heightmap one: lock order
+        std::lock_guard<std::mutex> lock(manager->heightmap_cache_mutex);
         manager->heightmap_cache.clear();
         manager->edge_height_cache.clear();
     }
@@ -113,7 +115,7 @@ void VividWorldLifecycle::regenerate_all_visible_chunks() {
     VIVID_LOG("[REGEN] regenerate_all_visible_chunks() — forcing full re-spawn");
 
     {
-        std::lock_guard<std::mutex> lock(manager->cache_mutex);
+        std::lock_guard<std::mutex> lock(manager->heightmap_cache_mutex);
         if (!manager->heightmap_cache.is_empty()) {
             VIVID_LOG("[REGEN] WARNING: manager->heightmap_cache not empty after clear! Forcing clear again.");
             manager->heightmap_cache.clear();

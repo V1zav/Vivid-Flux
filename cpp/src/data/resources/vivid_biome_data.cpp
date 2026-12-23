@@ -1,7 +1,6 @@
 #include "vivid_biome_data.h"
 #include "vivid_ground_material.h"
 #include <godot_cpp/core/class_db.hpp>
-#include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <algorithm>
 #include <cmath>
@@ -184,12 +183,6 @@ void VividBiomeData::apply_refraction_mode() {
 
 void VividBiomeData::set_master_seed(int p_master_seed) {
     // PROFESSIONAL NOTE: Устанавливаем сиды всех шумов детерминировано от master seed + offset
-    // PROFESSIONAL NOTE (Phase 4): Clear heightmap cache on seed change to avoid stale data
-    {
-        std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-        heightmap_cache.clear();
-    }
-    
     seed = p_master_seed;
     if (base_noise.is_valid()) {
         base_noise->set_seed(p_master_seed + 0);
@@ -210,107 +203,6 @@ void VividBiomeData::set_master_seed(int p_master_seed) {
         cave_noise->set_seed(p_master_seed + 6);
     }
     _on_noise_changed();
-}
-
-// ===== PRECOMPUTED HEIGHTMAP =====
-// PROFESSIONAL NOTE: Precomputes 2D heightmap for chunk ONCE.
-// Returns PackedFloat32Array of size grid_size * grid_size.
-// This replaces 274,625 individual calculate_height() calls with ONE batch operation.
-// Expected time: ~5-10ms for 65x65 grid (vs 800-1100ms for individual calls).
-PackedFloat32Array VividBiomeData::precompute_heightmap_for_chunk(
-    const Vector2i& coords,
-    int grid_size,
-    int chunk_size
-) const {
-    // PROFESSIONAL NOTE (pre-alpha-0.16 FINAL FIX): Thread-safe cache lookup
-    std::lock_guard<std::mutex> lock(heightmap_cache_mutex);
-    
-    // Check cache first
-    if (heightmap_cache.has(coords)) {
-        const PackedFloat32Array& cached = heightmap_cache[coords];
-        if (cached.size() == grid_size * grid_size) {
-            return cached; // Cache hit — O(1)
-        }
-    }
-    
-    uint64_t start = Time::get_singleton()->get_ticks_msec();
-    
-    PackedFloat32Array heightmap;
-    heightmap.resize(grid_size * grid_size);
-    float* data = heightmap.ptrw();
-    
-    // PROFESSIONAL NOTE (pre-alpha-0.16 FINAL FIX): Chunk-centered coordinates
-    // This ensures voxels EXACTLY match heightmap surface
-    // World origin of chunk: (coords.x * chunk_size, 0, coords.y * chunk_size)
-    float world_ox = (float)coords.x * chunk_size;
-    float world_oz = (float)coords.y * chunk_size;
-    float scale = chunk_size / (float)(grid_size - 1);
-    
-    for (int gz = 0; gz < grid_size; gz++) {
-        for (int gx = 0; gx < grid_size; gx++) {
-            float world_x = world_ox + gx * scale;
-            float world_z = world_oz + gz * scale;
-            data[gz * grid_size + gx] = calculate_height(world_x, world_z);
-        }
-    }
-    
-    // Store in cache
-    heightmap_cache[coords] = heightmap;
-    
-    // PROFESSIONAL NOTE: Removed UtilityFunctions::print - this function may be called
-    // from WorkerThreadPool (via generate_density_grid). Time::get_singleton() is also
-    // unsafe from workers, so profiling was removed entirely for thread-safety.
-    
-    return heightmap;
-}
-
-// ===== EXACT SURFACE HEIGHT (pre-alpha-0.16 FINAL FIX) =====
-// PROFESSIONAL NOTE: Returns EXACT interpolated height from precomputed heightmap.
-// Uses bilinear interpolation between 4 nearest heightmap samples.
-// This ensures voxels EXACTLY match heightmap surface — no geometric mismatch!
-float VividBiomeData::get_exact_surface_height(
-    const Vector2i& chunk_coords,
-    float local_x,
-    float local_z,
-    int grid_size,
-    int chunk_size
-) const {
-    // Get precomputed heightmap (from cache)
-    PackedFloat32Array heightmap = precompute_heightmap_for_chunk(chunk_coords, grid_size, chunk_size);
-    if (heightmap.size() != grid_size * grid_size) {
-        return 0.0f;
-    }
-    
-    const float* data = heightmap.ptr();
-    
-    // Convert local coordinates [0, chunk_size] to grid coordinates [0, grid_size-1]
-    float scale = (float)(grid_size - 1) / (float)chunk_size;
-    float gx = local_x * scale;
-    float gz = local_z * scale;
-    
-    // Bilinear interpolation
-    int x0 = (int)std::floor(gx);
-    int z0 = (int)std::floor(gz);
-    int x1 = std::min(x0 + 1, grid_size - 1);
-    int z1 = std::min(z0 + 1, grid_size - 1);
-    
-    float fx = gx - (float)x0;
-    float fz = gz - (float)z0;
-    
-    // Clamp to valid range
-    x0 = std::max(0, std::min(x0, grid_size - 1));
-    z0 = std::max(0, std::min(z0, grid_size - 1));
-    
-    float h00 = data[z0 * grid_size + x0];
-    float h10 = data[z0 * grid_size + x1];
-    float h01 = data[z1 * grid_size + x0];
-    float h11 = data[z1 * grid_size + x1];
-    
-    // Bilinear interpolation
-    float h0 = h00 + (h10 - h00) * fx;
-    float h1 = h01 + (h11 - h01) * fx;
-    
-    return h0 + (h1 - h0) * fz;
 }
 
 // ===== FAST DENSITY FROM PRECOMPUTED HEIGHTMAP =====
@@ -429,7 +321,6 @@ void VividBiomeData::fill_density_column(
 
 // ===== VOXEL DENSITY (ORIGINAL — kept for backward compatibility) =====
 // PROFESSIONAL NOTE: Original get_density() — used when precomputed heightmap is NOT available.
-// For new code, prefer get_density_from_heightmap() with precompute_heightmap_for_chunk().
 float VividBiomeData::get_density(float x, float y, float z) const {
     // Layer 1: Base height surface — replicates original 2D terrain shape exactly.
     // base > 0 => below surface (solid); base <= 0 => at/above surface (air).

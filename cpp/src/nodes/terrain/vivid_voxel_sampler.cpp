@@ -131,9 +131,8 @@ VividVoxelGrid VividVoxelSampler::sample_chunk(const VividBiomeData *biome,
 // DENSITY GRID FILL
 // ============================================================================
 
-// PROFESSIONAL NOTE (Seam Fix): Overload that uses a caller-provided
-// heightmap (height_data_cache after sync_chunk_edges) instead of calling
-// precompute_heightmap_for_chunk(). This guarantees the same edge-synced
+// PROFESSIONAL NOTE (Seam Fix): uses a caller-provided heightmap
+// (height_data_cache after sync_chunk_edges). This guarantees the same edge-synced
 // heights are used for both heightmap mesh and voxel density.
 PackedFloat32Array VividVoxelSampler::build_density_grid(
     const VividBiomeData* biome_data,
