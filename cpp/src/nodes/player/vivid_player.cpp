@@ -19,9 +19,7 @@
 #include <godot_cpp/classes/physics_direct_space_state3d.hpp>
 #include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
-#include <godot_cpp/classes/area3d.hpp>
 #include <godot_cpp/classes/collision_shape3d.hpp>
-#include <godot_cpp/classes/box_shape3d.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <cmath>
@@ -198,23 +196,7 @@ void VividPlayer::_ready() {
     // Правильный каст узла в C++
     fps_label = Object::cast_to<Label>(get_node_or_null("FPSLabel/Display"));
 
-    // Melee hitbox: a sensor Area3D in front of the player (chest height). It only DEALS damage
-    // during the active window; it monitors the enemy layer.
-    hitbox = memnew(Area3D);
-    hitbox->set_name("MeleeHitbox");
-    hitbox->set_collision_layer(vivid_layers::NONE);      // не является телом-целью
-    hitbox->set_collision_mask(vivid_layers::ENEMY); // sees enemies
-    hitbox->set_monitoring(true);
-    add_child(hitbox);
-    hitbox->set_position(Vector3(0.0f, 1.0f, -1.2f)); // forward is -Z
-    {
-        Ref<BoxShape3D> box;
-        box.instantiate();
-        box->set_size(Vector3(1.4f, 1.4f, 1.8f));
-        CollisionShape3D *cs = memnew(CollisionShape3D);
-        cs->set_shape(box);
-        hitbox->add_child(cs);
-    }
+    melee.setup();
 
     workbench = memnew(VividWorkbench);
     workbench->set_name("Workbench");
@@ -350,7 +332,7 @@ void VividPlayer::_physics_process(double delta) {
     }
     if (observer) {
         _move_observer(input_dir, delta);
-        _update_attack(delta); // or a strike and the overload freeze where they were
+        melee.update(delta); // or a strike and the overload freeze where they were
         magic.update(delta);
         _update_buffer(delta);
         _update_debug_hud(delta);
@@ -407,7 +389,7 @@ void VividPlayer::_physics_process(double delta) {
     move_and_slide();
     _update_footsteps(delta);
 
-    _update_attack(delta);
+    melee.update(delta);
     magic.update(delta);
     _update_buffer(delta); // after the timers it waits for
 
@@ -651,9 +633,10 @@ void VividPlayer::_update_debug_hud(double delta) {
                       + " | ground=" + String::num((float)info["height"], 1);
             }
         }
-        const char *atk = attack_state == ATK_STARTUP ? " ATK:startup"
-                        : attack_state == ATK_ACTIVE  ? " ATK:ACTIVE"
-                        : attack_state == ATK_RECOVERY ? " ATK:recovery" : "";
+        const VividMelee::Phase swing = melee.get_phase();
+        const char *atk = swing == VividMelee::STARTUP ? " ATK:startup"
+                        : swing == VividMelee::ACTIVE  ? " ATK:ACTIVE"
+                        : swing == VividMelee::RECOVERY ? " ATK:recovery" : "";
         text += "\nHP: " + String::num((int)hp) + "/" + String::num((int)max_hp)
               + (is_dashing ? "  [DASH i-frames]" : "") + atk;
         text += "\nOverload: " + String::num((int)magic.get_overload()) + "/" + String::num((int)magic.get_overload_max())
@@ -829,48 +812,8 @@ void VividPlayer::_update_buffer(double delta) {
 }
 
 // ========================================================================
-// COMBAT (primitives): one melee swing with startup → active → recovery windows.
+// HEALTH
 // ========================================================================
-
-bool VividPlayer::start_attack() {
-    if (attack_state != ATK_IDLE) return false; // no cancels for now; the input buffer queues it
-    attack_state = ATK_STARTUP;
-    attack_timer = attack_startup;
-    return true;
-}
-
-void VividPlayer::_apply_hitbox_damage() {
-    if (!hitbox) return;
-    TypedArray<Node3D> bodies = hitbox->get_overlapping_bodies();
-    for (int i = 0; i < bodies.size(); i++) {
-        Object *b = bodies[i]; // Variant → Object*
-        if (!b) continue;
-        uint64_t id = b->get_instance_id();
-        if (attack_hits.find(id) != attack_hits.end()) continue; // once per target per swing
-        if (b->has_method("take_damage")) {
-            b->call("take_damage", attack_damage, this);
-            attack_hits.insert(id);
-        }
-    }
-}
-
-void VividPlayer::_update_attack(double delta) {
-    if (attack_state == ATK_IDLE) return;
-    attack_timer -= (float)delta;
-    switch (attack_state) {
-        case ATK_STARTUP:
-            if (attack_timer <= 0.0f) { attack_state = ATK_ACTIVE; attack_timer = attack_active_time; attack_hits.clear(); }
-            break;
-        case ATK_ACTIVE:
-            _apply_hitbox_damage();
-            if (attack_timer <= 0.0f) { attack_state = ATK_RECOVERY; attack_timer = attack_recovery; }
-            break;
-        case ATK_RECOVERY:
-            if (attack_timer <= 0.0f) { attack_state = ATK_IDLE; }
-            break;
-        default: break;
-    }
-}
 
 void VividPlayer::take_damage(float amount, Object *source) {
     (void)source;
@@ -889,7 +832,7 @@ void VividPlayer::_die() {
     emit_signal("player_died");
     abort_run();
     hp = max_hp;
-    attack_state = ATK_IDLE;
+    melee.cancel();
     buffered_command = CMD_NONE;
     _ensure_terrain_manager();
     Vector3 p = get_global_position();

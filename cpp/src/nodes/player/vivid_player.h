@@ -11,14 +11,13 @@
 #include <godot_cpp/classes/label.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include "../magic/vivid_spellcaster.h"
-#include <unordered_set>
+#include "vivid_melee.h"
 #include <cstdint>
 
 namespace godot {
 class VividBiomeData;
 class VividWorldSaveSystem;
 class VividTerrainManager;
-class Area3D;
 class VividWorkbench;
 class VividSettingsMenu;
 
@@ -64,18 +63,7 @@ private:
     // ===== COMBAT (primitives, no model) =====
     float max_hp = 100.0f;
     float hp = 100.0f;
-    // A single melee swing with readable windows: startup → active → recovery.
-    enum AttackState { ATK_IDLE, ATK_STARTUP, ATK_ACTIVE, ATK_RECOVERY };
-    int attack_state = ATK_IDLE;
-    float attack_timer = 0.0f;
-    float attack_startup = 0.12f;
-    float attack_active_time = 0.08f;
-    float attack_recovery = 0.22f;
-    float attack_damage = 12.0f;
-    Area3D *hitbox = nullptr;                     // child sensor in front of the player
-    std::unordered_set<uint64_t> attack_hits;     // one hit per target per swing
-    void _update_attack(double delta);
-    void _apply_hitbox_damage();
+    VividMelee melee{ *this };
     void _die();
 
     VividSpellcaster magic{ *this };
@@ -152,7 +140,7 @@ public:
     bool is_invulnerable() const { return is_dashing || observer; }
 
     // Combat
-    bool start_attack();
+    bool start_attack() { return melee.start(); }
     void take_damage(float amount, Object *source);
     float get_hp() const { return hp; }
     float get_max_hp() const { return max_hp; }
