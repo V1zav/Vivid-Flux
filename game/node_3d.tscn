@@ -84,7 +84,7 @@ full_voxel_distance = 2.0
 depth_aware_distance = 16.0
 voxel_lod_distance = 1.0
 voxel_mesh_algorithm = 1
-verbose_logging = true
+verbose_logging = false
 surface_nets_sharpness = 0.75
 
 [node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=2125071124]
