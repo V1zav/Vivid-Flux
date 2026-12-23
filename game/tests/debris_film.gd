@@ -4,6 +4,7 @@ extends SceneTree
 ## Writes logs/film/<name>/: a_0000.jpg + b_0000.jpg every 0.1 s, frames.csv (every frame), report.json.
 ## tools/film_sheet.py makes contact sheets of it. "perf": nothing is filmed, frame times are clean.
 ## mat: natural (what the place is made of), or every kind of ground replaced by soil / rock.
+## snow=12: it snows from the 12th second on; still=25: one picture of the window then (with perf too).
 ## world=: a copy of a real world with its edits (never run it against the player's own save folder).
 
 const SEED := 21 # not a world anybody plays: its edits are wiped
@@ -71,6 +72,7 @@ func _run() -> void:
 		return
 	var world := int(_args.get("world", SEED))
 	if not _args.has("world"): _wipe()
+	elif _args.has("fresh"): _wipe(world)
 	var scene: Node = load("res://node_3d.tscn").instantiate()
 	_m = scene.get_node("VividTerrainManager")
 	_p = scene.get_node("VividPlayer")
@@ -126,8 +128,8 @@ func _all(n: Node) -> Array:
 	for c in n.get_children(): out.append_array(_all(c))
 	return out
 
-func _wipe() -> void:
-	var dir := "user://saves/worlds/world_%d/voxel_deltas/" % SEED
+func _wipe(p_world := SEED) -> void:
+	var dir := "user://saves/worlds/world_%d/voxel_deltas/" % p_world
 	if not DirAccess.dir_exists_absolute(dir): return
 	for f in DirAccess.get_files_at(dir): DirAccess.remove_absolute(dir + f)
 
@@ -304,6 +306,19 @@ func _plan(what: String) -> void:
 			for i in x.size():
 				_do(11.0 + i * 1.6, _strike_down.bind(x[i]), "row at x=%d" % x[i])
 			_limit = float(_args.get("seconds", 34.0))
+		"slabs": # the author's worst minute: three wide cuts under one hill, it comes down in slabs. world=3716 fresh at=0,120
+			_toward = Vector3(1, 0, 0)
+			_half = 75.0
+			_focus = Vector3(5, 25, 120)
+			_dist = 120.0
+			_high = 45.0
+			var fell := func(at: float, p: Vector3, fwd: Vector3, slant: float) -> void:
+				var right := fwd.cross(Vector3.UP).normalized().rotated(fwd, deg_to_rad(slant))
+				_blade(at, p + fwd * (_half - 25.0), Vector2(_half, _half), Basis(right, right.cross(fwd), -fwd), fwd * 3e8)
+			fell.call(0.3, Vector3(47.9, 7.0, 121.9), Vector3(-1, 0, 0.05).normalized(), 0.0)
+			fell.call(2.7, Vector3(49.1, 7.3, 116.9), Vector3(-1, 0, 0.1).normalized(), 0.0)
+			fell.call(3.8, Vector3(46.0, 7.2, 114.9), Vector3(-1, 0, 0.1).normalized(), 24.0)
+			_limit = float(_args.get("seconds", 45.0))
 		"edge": # a hilltop is cut off, then all the ground under it but a ridge 4 m wide, off its middle
 			_focus = _hill - Vector3(0, 10, 0)
 			_dist = 70.0
@@ -315,6 +330,10 @@ func _plan(what: String) -> void:
 			_limit = float(_args.get("seconds", 2.0))
 			_strike_end = _limit
 		_: printerr("FILM unknown scene ", what)
+	if _args.has("snow"): _do(float(_args["snow"]), func():
+		current_scene.get_node("VividWeather").set("forced", 2)
+		current_scene.get_node("VividWeather").call("set_snow_cover", 1.0), "snow")
+	if _args.has("still"): _do(float(_args["still"]), func(): root.get_texture().get_image().save_png(_dir + "still.png"), "still")
 	_script.sort_custom(func(a, b): return a[0] < b[0])
 
 func _strike_down(x: float) -> void: # a row of three into the flank of whatever is there, seen from the south

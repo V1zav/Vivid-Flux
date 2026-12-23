@@ -38,12 +38,16 @@ uniform float trace_window = 64.0;
 
 varying vec3 world_pos;
 varying vec3 world_normal;
+varying vec3 sky_normal; // как поверхность лежит сейчас: снег и вода знают только это
+varying float sky_height;
 varying vec4 cover;
 varying vec2 cut; // x — поверхность создана срезом, y — x * время среза
 
 void vertex() {
     world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
     world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
+    sky_normal = world_normal;
+    sky_height = world_pos.y;
     cover = COLOR;
     cut = far_shell ? vec2(0.0) : vec2(UV.x, UV.x * UV.y);
     if (detached) {
@@ -77,6 +81,7 @@ vec3 tri2(sampler2D p_tex, vec3 p_pos, vec3 p_dx, vec3 p_dy, vec3 p_w, float p_s
 void fragment() {
     vec3 n = normalize(world_normal);
     float up = clamp(n.y, 0.0, 1.0);
+    float open_up = detached ? clamp(normalize(sky_normal).y, 0.0, 1.0) : up;
     vec3 w = pow(abs(n), vec3(6.0));
     w = max(w - 0.01, 0.0);
     w /= (w.x + w.y + w.z);
@@ -131,14 +136,14 @@ void fragment() {
 
     // Мокрая порода темнее и глаже; лёд и кристалл и так гладкие.
     if (wetness > 0.0) {
-        float soak = wetness * (0.45 + 0.55 * up);
+        float soak = wetness * (0.45 + 0.55 * open_up);
         ground *= 1.0 - 0.38 * soak * (1.0 - max(k.g, k.b));
         rough = mix(rough, 0.38, soak * 0.8);
         spec = mix(spec, 0.4, soak);
     }
 
-    float level = up > 0.5 ? smoothstep(0.55, 0.80, up) : 0.0;
-    float snow = smoothstep(snow_level, snow_level + snow_band, world_pos.y + grain * 14.0);
+    float level = open_up > 0.5 ? smoothstep(0.55, 0.80, open_up) : 0.0;
+    float snow = smoothstep(snow_level, snow_level + snow_band, sky_height + grain * 14.0);
     // Выпавший снег ложится пятнами: сперва в низинах рельефа породы, потом сплошь.
     snow = max(snow, smoothstep(0.0, 0.35, snow_cover * 1.35 - 0.35 - grain * 1.2)) * level;
     // Снег, лежавший до удара, срезан вместе с землёй; новый ложится только с неба.

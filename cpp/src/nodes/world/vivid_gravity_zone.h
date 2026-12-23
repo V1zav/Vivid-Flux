@@ -16,9 +16,12 @@ class VividGravityZone : public Area3D {
 private:
     float radius = 8.0f;
     float lifetime = 0.0f; // seconds; 0 = stays
+    Vector3 told; // where the ground was last told of it
+    void _tell_ground();
 
 protected:
     static void _bind_methods();
+    void _notification(int p_what);
 
 public:
     VividGravityZone();

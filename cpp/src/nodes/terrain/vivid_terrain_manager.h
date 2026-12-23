@@ -237,6 +237,8 @@ public:
     // around the player.
     bool aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const;
     int get_debris_count() const { return debris.count(); }
+    // Whoever changes gravity somewhere says so (VividGravityZone does): the ground lying there is static.
+    void pull_changed(const Vector3 &p_centre, float p_radius) { debris.pull_changed(p_centre, p_radius); }
     // Tests: columns two neighbours both sample and answer differently for (a slit you see the sky
     // through). Loaded chunks only.
     int count_seam_faults() const;

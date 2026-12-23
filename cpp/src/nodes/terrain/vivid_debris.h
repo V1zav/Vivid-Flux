@@ -9,6 +9,7 @@
 #include <godot_cpp/classes/physics_material.hpp>
 #include <godot_cpp/classes/rigid_body3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
@@ -17,6 +18,7 @@
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -86,6 +88,8 @@ public:
     void request_check(const Vector2i &p_min, const Vector2i &p_max, const VividBlow &p_blow = VividBlow());
     // The same brush on the pieces (shape: VividTerrainManager's BRUSH_*).
     void strike(int p_shape, const Vector3 &p_centre, const Vector3 &p_extents, const Basis &p_basis, double p_time, const VividBlow &p_blow);
+    // Gravity is no longer what it was in this sphere: what lies there is let go to feel it (PULL).
+    void pull_changed(const Vector3 &p_centre, float p_radius);
     void process(double delta);
     void clear();
     int count() const { return (int)pieces.size(); }
@@ -98,18 +102,25 @@ private:
     static constexpr int CRUMB_SAMPLES = 4;      // m3; smaller than this is dust: no body at all
     static constexpr int SMALL_SAMPLES = 40;     // m3; smaller pieces are cleaned up once at rest and out of sight
     static constexpr float SMALL_LIFETIME = 45.0f;
-    static constexpr uint64_t SUPPORT_BUDGET_USEC = 1500;
+    static constexpr float PROP_SLIP = 0.12f;    // metres a support may shift before it counts as gone; a hundredth of its radius more for a big piece
+    static constexpr int MOST_PROPS = 24;
     static constexpr uint64_t GROUND_BUDGET_USEC = 2000;
     static constexpr float GROUND_EVERY = 0.2f, GROUND_KEEP = 20.0f; // seconds
     static constexpr uint64_t SPAWN_BUDGET_USEC = 2000; // bodies made per frame, at least one
     // SETTLE: a piece this slow for this long becomes static. Jolt keeps a whole heap awake while
     // any body in it twitches: 48 stacked pieces cost 5-20 ms per physics step, for good.
     // LANDING: a big piece that hits the ground hard breaks. How hard: stronger and smaller ones bear more.
-    static constexpr int CRACK_SAMPLES = 60, BRUSH_CRACK = -1;
+    static constexpr int CRACK_SAMPLES = 30, BRUSH_CRACK = -1;
+    // ROOM: past this many the smallest pieces at rest become part of the land, a few at a time. At the
+    // limit itself one has to vanish, often in plain sight, and nothing may break any more.
+    static constexpr int CROWD = MAX_PIECES * 3 / 4, CROWD_SAMPLES = 400, AT_ONCE = 3;
     // BEND: ground bears a quick blow better than a load that stays; and a piece is a few big shards, never a cloud.
     static constexpr float SNAP_STRENGTH = 1.5f, SNAP_PAUSE = 0.35f;
     static constexpr int SNAP_SHARDS = 10;
     static constexpr float SETTLE_SPEED = 0.25f, SETTLE_SPIN = 0.1f, SETTLE_SECONDS = 0.6f;
+    // DRIFT: a piece in a heap trembles or creeps faster than that for ever. What does not leave the spot
+    // for a while is at rest as well (the way Jolt judges sleep); what tips over does leave it.
+    static constexpr float DRIFT = 0.12f, DRIFT_SECONDS = 1.2f; // metres; more with patience
     static constexpr float BLOCK_STILL = 0.06f; // m/s, of its furthest point
     static constexpr float BLOCK_PATIENCE = 4.0f; // seconds awake after which a block may rest though it creeps a little; three times that at most
     // CRUSH-ONCE: the solver knows by itself how deep a block has gone in; the land is told when it
@@ -155,6 +166,7 @@ private:
         PackedFloat32Array rest;              // world position at rest, for the shader
         PackedInt32Array indices;
         Ref<ArrayMesh> look;                  // made by the worker: nobody else knows it yet
+        Ref<ArrayMesh> lines;                 // edges of its hulls, only while the engine shows collision shapes
         std::vector<PackedVector3Array> hulls;
         std::shared_ptr<const vivid_blocks::Shape> block; // only a big one has it
         std::shared_ptr<const Solid> solid;
@@ -188,6 +200,13 @@ private:
     static void _crack(const Solid &p_solid, const StrikeTask &p_task, const std::vector<Hit> &p_hits, bool p_changed, std::vector<int32_t> &r_label, std::unordered_map<int32_t, Vector3> &r_seeds);
     static void _stamp(void *p_userdata);
 
+    // PROPS: a point a piece at rest lies on. It is woken only when enough of them are gone.
+    struct Prop {
+        uint64_t with = 0;  // body of a piece; 0 = the land
+        Vector3 at, local;  // in the world; in the frame of that piece
+        Vector3 into;       // of the support, from its face inwards
+    };
+
     struct Piece {
         uint64_t body_id = 0;
         int samples = 0;
@@ -197,6 +216,8 @@ private:
         float stir = 0.0f; // seconds left during which it may not fall asleep
         float still = 0.0f;
         float restless = 0.0f; // seconds awake
+        Transform3D anchor;    // DRIFT: where it was `anchored` seconds ago
+        float anchored = 0.0f;
         double wait = 0.0;
         bool grounded = false; // the land it will fall on has colliders
         bool lost = false;
@@ -230,7 +251,9 @@ private:
         bool handled = false;  // the main thread moved or stopped it while a worker stepped it: that counts
         float load = 0.0f;     // impulse of a step it is used to bearing at rest: a knock is well above it
         float peak = 0.0f;     // m/s, lately: a mountain does not stop within one step
-        bool unsure = false;   // at rest, but something changed under it: SUPPORT-TEST due
+        bool unsure = false;   // at rest, but something changed under it: PROPS are to be looked at
+        bool dug = false;      // the ground near it was edited since its props were looked at
+        std::vector<Prop> props; // what it lies on; none = whatever stirs beside it wakes it
         uint64_t look_id = 0;  // its mesh, drawn between physics ticks
         Transform3D before, now;
         Vector3 slack;         // how far the drawn piece is behind its body: EASE-OUT
@@ -297,12 +320,17 @@ private:
     void _snap(Piece &p_piece, RigidBody3D *p_body, int p_section);
     bool _seen(const Piece &p_piece) const; // could the player see it go?
     bool _in_ground(const RigidBody3D *p_body) const;
-    bool _supported(const Piece &p_piece, RigidBody3D *p_body) const;
+    Piece *_piece_of(uint64_t p_body_id);
+    void _make_room();
+    int _expected() const; // pieces there will be once all that is being broken has come apart
+    void _note_props(Piece &p_piece, RigidBody3D *p_body);
+    bool _props_hold(Piece &p_piece, RigidBody3D *p_body);
     // BLOCKS
     static void _shape_block(const Solid &p_solid, const PackedVector3Array &p_normals, Built &r_piece);
     static void _read_land(void *p_userdata);
     void _update_land();
     static void _run_blocks(void *p_userdata);
+    Vector3 _pull_on(const Piece &p_piece, const RigidBody3D *p_body) const;
     bool _take_blocks(); // true: the blocks are somewhere new
     void _step_blocks(int p_ticks);
     bool _in_block(const Vector3 &p_at) const;
@@ -328,6 +356,8 @@ private:
 
     VividTerrainManager *manager = nullptr;
     Ref<ShaderMaterial> material;
+    Ref<StandardMaterial3D> line_material;
+    static inline std::atomic<bool> hulls_shown{ false }; // "Visible Collision Shapes"
     std::vector<Region> pending;
     std::vector<std::vector<VividVoxelEdits::Layer>> slides; // steps of a slump still to be shown
     float slide_wait = 0.0f;

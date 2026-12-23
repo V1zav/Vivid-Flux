@@ -161,7 +161,8 @@ void VividFarTerrain::_request(const Vector2i &p_center) {
         t->edits[{ c.x, c.y }] = copy;
     }
     building_stamp = stamp;
-    stale = stale_in_sight = false;
+    stale = stale_in_sight = in_a_hurry = false;
+    asked_usec = vivid_prof::now_usec();
     manager->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
     WorkerThreadPool::get_singleton()->add_native_task(&VividFarTerrain::_build, t);
 }
@@ -244,7 +245,8 @@ void VividFarTerrain::process(const Vector3 &p_player_pos) {
 
     const Vector2i chunk = manager->world_to_chunk_coords(p_player_pos.x, p_player_pos.z);
     const bool far_off = std::abs(chunk.x - center.x) > BLOCK || std::abs(chunk.y - center.y) > BLOCK;
-    const bool edits_wait = stale && (stale_in_sight || vivid_prof::now_usec() - edited_usec > EDIT_PAUSE_USEC);
+    const uint64_t now = vivid_prof::now_usec();
+    const bool edits_wait = stale && (in_a_hurry || (stale_in_sight && now - asked_usec > SIGHT_PAUSE_USEC) || now - edited_usec > EDIT_PAUSE_USEC);
     if (requested && !far_off && built_seed == manager->seed && !edits_wait) return;
     auto snap = [](int v) { return (int)std::lround((float)v / (float)BLOCK) * BLOCK; };
     _request(Vector2i(snap(chunk.x), snap(chunk.y)));

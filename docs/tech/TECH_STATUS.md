@@ -31,7 +31,7 @@
 | `vivid_collision_manager` | heightmap-коллизия (своё состояние — образец владения) |
 | `vivid_terrain_persistence` / `vivid_world_save_system` | хранилища правок и их запись на воркере (SAVE-WORKER), отложенные save-джобы / раскладка файлов, диск |
 | `vivid_world_lifecycle` | смена сида/размера, полная пересборка мира |
-| `vivid_debris` | отрезанная земля (ISLANDS): поиск висящих кусков на воркере, их `RigidBody3D`, опора вдали от игрока (слой `FAR_GROUND`), улёгшиеся куски статичны (SETTLE); кусок хранит воксели — режется, колется, вливается в землю, вдавливает её (PIECE-VOXELS) |
+| `vivid_debris` | отрезанная земля (ISLANDS): поиск висящих кусков на воркере, их `RigidBody3D`, опора вдали от игрока (слой `FAR_GROUND`), улёгшиеся куски статичны (SETTLE) и помнят точки опоры (PROPS); кусок хранит воксели — режется, колется, вливается в землю, вдавливает её (PIECE-VOXELS) |
 | `vivid_ground_statics` | чистый C++: держит ли земля свой вес (STATICS), осыпание почвы (SLUMP), сцепление (COHESION) |
 | `vivid_blocks` | чистый C++: как лежит, скользит, опрокидывается и сминает опору глыба от 8 м (BLOCKS, CRUSH), где она переламывается (BEND); `VividDebris` ведёт её вместо Jolt на воркере (`_step_blocks` → `_run_blocks` → `_take_blocks`, BLOCKS-WORKER) |
 | `vivid_fissures` | трещина от лезвия, которое ничего не отделило (FISSURE), сигнал `fissure_opened` |

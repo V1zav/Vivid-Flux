@@ -1,9 +1,11 @@
 #include "vivid_gravity_zone.h"
 #include "../../core/vivid_physics_layers.h"
+#include "../terrain/vivid_terrain_manager.h"
 
 #include <godot_cpp/classes/collision_shape3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/sphere_mesh.hpp>
 #include <godot_cpp/classes/sphere_shape3d.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
@@ -35,6 +37,22 @@ void VividGravityZone::set_pull(const Vector3 &p_pull) {
     const float g = p_pull.length();
     set_gravity(g);
     set_gravity_direction(g > 0.0f ? p_pull / g : Vector3(0, -1, 0));
+}
+
+// Pieces of ground at rest are static, no area reaches them: they are let go when the zone comes, moves
+// or goes.
+void VividGravityZone::_tell_ground() {
+    told = get_global_position();
+    if (auto *terrain = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"))) terrain->pull_changed(told, radius);
+}
+
+void VividGravityZone::_notification(int p_what) {
+    if (Engine::get_singleton()->is_editor_hint()) return;
+    if (p_what == NOTIFICATION_READY) {
+        set_notify_transform(true);
+        add_to_group("gravity_zone"); // big blocks weigh how much of them is inside
+    }
+    if (p_what == NOTIFICATION_READY || p_what == NOTIFICATION_EXIT_TREE || (p_what == NOTIFICATION_TRANSFORM_CHANGED && is_node_ready() && told.distance_to(get_global_position()) > 0.5f)) _tell_ground();
 }
 
 void VividGravityZone::_ready() {

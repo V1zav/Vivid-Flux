@@ -74,6 +74,7 @@ if [ $SMOKE = 1 ]; then
   godot --fixed-fps 60 -s res://tests/world_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke world (gravity, movement, weather, traces, settings)" smoke
   godot --fixed-fps 60 -s res://tests/debris_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke debris (cut-off ground falls, materials)" smoke
   godot --fixed-fps 60 -s res://tests/pieces_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke pieces (cut, shatter, merge, press in, slide)" smoke
+  godot --fixed-fps 60 -s res://tests/bubble_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke bubble (gravity picks up ground at rest, it falls and breaks)" smoke
   godot --fixed-fps 60 -s res://tests/far_smoke.gd -- settings=user://smoke_settings.cfg keep >> "$OUT/smoke.txt" 2>&1 || fail "smoke far (far land does not show a felled mountain)" smoke
   godot --fixed-fps 60 -s res://tests/far_smoke.gd -- settings=user://smoke_settings.cfg reload >> "$OUT/smoke.txt" 2>&1 || fail "smoke far reload" smoke
   godot --fixed-fps 60 -s res://tests/walk_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke walk (cracks stay open and are stepped over, nobody is buried)" smoke
