@@ -37,10 +37,13 @@ Button *make_toggle(const String &p_text) {
 }
 } // namespace
 
-VividPlayer *VividWorkbench::_player() const { return Object::cast_to<VividPlayer>(get_parent()); }
+VividSpellcaster *VividWorkbench::_magic() const {
+    VividPlayer *player = Object::cast_to<VividPlayer>(get_parent());
+    return player ? &player->get_magic() : nullptr;
+}
 
 void VividWorkbench::toggle() {
-    if (!_player()) return;
+    if (!_magic()) return;
     if (!preview) _build();
     set_visible(!is_visible());
     Input::get_singleton()->set_mouse_mode(is_visible() ? Input::MOUSE_MODE_VISIBLE : Input::MOUSE_MODE_CAPTURED);
@@ -50,7 +53,7 @@ void VividWorkbench::toggle() {
 }
 
 void VividWorkbench::_build() {
-    const VividPlayer *player = _player();
+    const VividSpellcaster *magic = _magic();
 
     CenterContainer *centre = memnew(CenterContainer);
     add_child(centre);
@@ -79,7 +82,7 @@ void VividWorkbench::_build() {
 
     HBoxContainer *row = memnew(HBoxContainer);
     box->add_child(row);
-    const TypedArray<VividElementData> elements = player->get_elements();
+    const TypedArray<VividElementData> elements = magic->get_elements();
     for (int i = 0; i < elements.size(); i++) {
         const Ref<VividElementData> e = elements[i];
         Button *b = make_toggle(e.is_valid() ? e->get_element_name() : String("-"));
@@ -91,7 +94,7 @@ void VividWorkbench::_build() {
 
     parts_label = memnew(Label);
     box->add_child(parts_label);
-    const TypedArray<VividSpellFilter> filters = player->get_filters();
+    const TypedArray<VividSpellFilter> filters = magic->get_filters();
     for (int i = 0; i < filters.size(); i++) {
         const Ref<VividSpellFilter> f = filters[i];
         Button *b = make_toggle(f.is_valid() ? f->get_filter_name() + ":  " + f->describe() : String("-"));
@@ -108,51 +111,51 @@ void VividWorkbench::_build() {
 }
 
 void VividWorkbench::_refresh() {
-    const VividPlayer *player = _player();
-    const int element = element_buttons.empty() ? 0 : player->get_cast_element() % (int)element_buttons.size();
+    const VividSpellcaster *magic = _magic();
+    const int element = element_buttons.empty() ? 0 : magic->get_cast_element() % (int)element_buttons.size();
     for (int i = 0; i < (int)element_buttons.size(); i++) element_buttons[i]->set_pressed_no_signal(i == element);
 
-    const TypedArray<VividSpellFilter> filters = player->get_filters(), equipped = player->get_equipped_filters();
-    const bool full = equipped.size() >= player->get_scheme_capacity();
+    const TypedArray<VividSpellFilter> filters = magic->get_filters(), equipped = magic->get_equipped_filters();
+    const bool full = equipped.size() >= magic->get_scheme_capacity();
     for (int i = 0; i < (int)filter_buttons.size(); i++) {
         const bool on = i < filters.size() && equipped.has(filters[i]);
         filter_buttons[i]->set_pressed_no_signal(on);
         filter_buttons[i]->set_disabled(full && !on);
     }
     parts_label->set_text("Filters: " + String::num_int64(equipped.size()) + " of " +
-                          String::num_int64(player->get_scheme_capacity()));
+                          String::num_int64(magic->get_scheme_capacity()));
 
-    const Ref<VividSpellFilter> s = player->get_scheme();
-    const float cost = player->get_beam_overload() * s->get_overload_scale();
-    String text = "Damage " + String::num(player->get_beam_damage() * s->get_damage_scale(), 1);
+    const Ref<VividSpellFilter> s = magic->get_scheme();
+    const float cost = magic->get_beam_overload() * s->get_overload_scale();
+    String text = "Damage " + String::num(magic->get_beam_damage() * s->get_damage_scale(), 1);
     if (s->get_beam_count() > 1) text += " x " + String::num_int64(s->get_beam_count());
-    text += "    Range " + String::num(player->get_beam_range() * s->get_range_scale(), 0) + " m";
-    text += "    Overload " + String::num(cost, 0) + " of " + String::num(player->get_overload_max(), 0);
-    if (cost >= player->get_overload_max()) text += "  (every cast OVERHEATS)";
+    text += "    Range " + String::num(magic->get_beam_range() * s->get_range_scale(), 0) + " m";
+    text += "    Overload " + String::num(cost, 0) + " of " + String::num(magic->get_overload_max(), 0);
+    if (cost >= magic->get_overload_max()) text += "  (every cast OVERHEATS)";
     result_label->set_text(text);
     preview->queue_redraw();
 }
 
 void VividWorkbench::_on_element(int p_index) {
-    _player()->set_cast_element(p_index);
+    _magic()->set_cast_element(p_index);
     _refresh();
 }
 
 void VividWorkbench::_on_filter(bool p_on, int p_index) {
-    VividPlayer *player = _player();
-    const TypedArray<VividSpellFilter> filters = player->get_filters();
+    VividSpellcaster *magic = _magic();
+    const TypedArray<VividSpellFilter> filters = magic->get_filters();
     if (p_index >= filters.size()) return;
-    if (p_on) player->equip_filter(filters[p_index]);
-    else player->unequip_filter(filters[p_index]);
+    if (p_on) magic->equip_filter(filters[p_index]);
+    else magic->unequip_filter(filters[p_index]);
     _refresh();
 }
 
 // The spell seen from above, by the same fan() the cast uses: length = range, thickness = damage,
 // a ring where the beam would carve the ground.
 void VividWorkbench::_draw_preview() {
-    const VividPlayer *player = _player();
-    const Ref<VividSpellFilter> s = player->get_scheme();
-    const Ref<VividElementData> element = player->get_element_data(player->get_cast_element());
+    const VividSpellcaster *magic = _magic();
+    const Ref<VividSpellFilter> s = magic->get_scheme();
+    const Ref<VividElementData> element = magic->get_element_data(magic->get_cast_element());
     const Color tint = element.is_valid() ? element->get_albedo_color() : Color(1, 1, 1);
     const Vector2 size = preview->get_size();
     const Vector2 lens(40.0f, size.y * 0.5f);

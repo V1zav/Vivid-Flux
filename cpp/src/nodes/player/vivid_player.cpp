@@ -5,8 +5,6 @@
 #include "data/resources/vivid_biome_data.h"
 #include "../terrain/vivid_world_save_system.h"
 #include "../terrain/vivid_terrain_manager.h"
-#include "../magic/vivid_magic_wall.h"
-#include "../magic/vivid_beam_optics.h"
 #include "../magic/vivid_workbench.h"
 #include "../world/vivid_gravity_zone.h"
 #include "../world/vivid_weather.h"
@@ -30,7 +28,6 @@
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_input.h"
 #include "../../core/vivid_settings.h"
-#include <godot_cpp/classes/resource_loader.hpp>
 
 using namespace godot;
 
@@ -177,35 +174,6 @@ void VividPlayer::_ready() {
     }
     VividSettingsMenu::apply_display(get_window());
 
-    // ELEMENT-DATA: the scene may set `elements`; otherwise the spectrum set from disk.
-    if (elements.is_empty()) {
-        static const char *const DEFAULT_ELEMENTS[] = {
-            "res://resources/elements/spectrum/0_light.tres",
-            "res://resources/elements/spectrum/1_inferno.tres",
-            "res://resources/elements/spectrum/2_tide.tres",
-            "res://resources/elements/spectrum/3_squall.tres",
-            "res://resources/elements/spectrum/4_monolith.tres",
-        };
-        for (const char *path : DEFAULT_ELEMENTS) {
-            Ref<VividElementData> e = ResourceLoader::get_singleton()->load(path);
-            if (e.is_valid()) elements.push_back(e);
-            else VIVID_ERR("[PLAYER] missing element resource ", path);
-        }
-    }
-
-    if (filters.is_empty()) {
-        static const char *const DEFAULT_FILTERS[] = {
-            "res://resources/filters/1_shatter.tres",
-            "res://resources/filters/2_focus.tres",
-            "res://resources/filters/3_burn.tres",
-        };
-        for (const char *path : DEFAULT_FILTERS) {
-            Ref<VividSpellFilter> f = ResourceLoader::get_singleton()->load(path);
-            if (f.is_valid()) filters.push_back(f);
-            else VIVID_ERR("[PLAYER] missing filter resource ", path);
-        }
-    }
-
     add_to_group("player"); // how enemies and VFX find the player
 
     camera = memnew(Camera3D);
@@ -216,6 +184,7 @@ void VividPlayer::_ready() {
     // Camera Z-Far: Increase far plane to make sure terrain is visible
     camera->set_far(2000.0f);
     apply_user_settings();
+    magic.setup(camera);
 
     collision_shape = memnew(CollisionShape3D);
     add_child(collision_shape);
@@ -330,8 +299,7 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     else if (event->is_action_pressed(act::CAST)) _press_command(CMD_CAST);
     else if (event->is_action_pressed(act::INTERACT)) _try_interact();          // pick up loot / POI
     else if (event->is_action_pressed(act::CAST_WALL)) _press_command(CMD_WALL); // magic form 2
-    else if (event->is_action_pressed(act::CYCLE_ELEMENT) && !elements.is_empty())
-        cast_element = (cast_element + 1) % (int)elements.size();
+    else if (event->is_action_pressed(act::CYCLE_ELEMENT)) magic.cycle_element();
     else if (event->is_action_pressed(act::DASH)) _press_command(CMD_DASH);      // i-frames while dashing
     else if (event->is_action_pressed(act::EXTRACT)) extract_run();             // TEMP stub (no Hub yet)
     else if (event->is_action_pressed(act::ABORT_RUN)) abort_run();             // TEMP fail-run stub
@@ -383,7 +351,7 @@ void VividPlayer::_physics_process(double delta) {
     if (observer) {
         _move_observer(input_dir, delta);
         _update_attack(delta); // or a strike and the overload freeze where they were
-        _update_magic(delta);
+        magic.update(delta);
         _update_buffer(delta);
         _update_debug_hud(delta);
         update_camera(delta);
@@ -440,7 +408,7 @@ void VividPlayer::_physics_process(double delta) {
     _update_footsteps(delta);
 
     _update_attack(delta);
-    _update_magic(delta);
+    magic.update(delta);
     _update_buffer(delta); // after the timers it waits for
 
     // Debug HUD (FPS + world/chunk/biome readout) on the existing FPSLabel/Display.
@@ -642,12 +610,6 @@ void VividPlayer::_ensure_terrain_manager() {
 
 String VividPlayer::_key_label(const char *p_action) { return vivid_input::key_label(p_action); }
 
-Ref<VividElementData> VividPlayer::get_element_data(int p_index) const {
-    if (elements.is_empty()) return Ref<VividElementData>();
-    const int n = (int)elements.size();
-    return elements[((p_index % n) + n) % n];
-}
-
 void VividPlayer::_update_debug_hud(double delta) {
     if (!fps_label) return;
     // Building and shaping the text every tick costs more than anyone can read.
@@ -658,13 +620,13 @@ void VividPlayer::_update_debug_hud(double delta) {
     fps_label->set_visible(hud_mode != HUD_OFF);
     if (hud_mode == HUD_OFF) return;
 
-    const Ref<VividElementData> el = get_element_data(cast_element);
+    const Ref<VividElementData> el = magic.get_element_data(magic.get_cast_element());
     const String spell = (el.is_valid() ? el->get_element_name() : String("-"))
-          + " [" + _key_label(vivid_input::CYCLE_ELEMENT) + "]   Beam: " + get_scheme()->get_filter_name()
+          + " [" + _key_label(vivid_input::CYCLE_ELEMENT) + "]   Beam: " + magic.get_scheme()->get_filter_name()
           + " [" + _key_label(vivid_input::WORKBENCH) + "]";
     if (hud_mode == HUD_PLAY) {
-        String text = "HP " + String::num_int64((int)hp) + "    Overload " + String::num_int64((int)overload)
-              + (overheat_timer > 0.0f ? "  OVERHEAT" : "") + "\n" + spell;
+        String text = "HP " + String::num_int64((int)hp) + "    Overload " + String::num_int64((int)magic.get_overload())
+              + (magic.is_overheated() ? "  OVERHEAT" : "") + "\n" + spell;
         if (run_loot.size() > 0) text += "\nCarrying: " + String::num_int64(run_loot.size());
         if (observer) text += "\nObserver [" + _key_label(vivid_input::DEBUG_FLY) + "]";
         fps_label->set_text(text);
@@ -694,8 +656,8 @@ void VividPlayer::_update_debug_hud(double delta) {
                         : attack_state == ATK_RECOVERY ? " ATK:recovery" : "";
         text += "\nHP: " + String::num((int)hp) + "/" + String::num((int)max_hp)
               + (is_dashing ? "  [DASH i-frames]" : "") + atk;
-        text += "\nOverload: " + String::num((int)overload) + "/" + String::num((int)overload_max)
-              + (overheat_timer > 0.0f ? "  [OVERHEAT]" : "")
+        text += "\nOverload: " + String::num((int)magic.get_overload()) + "/" + String::num((int)magic.get_overload_max())
+              + (magic.is_overheated() ? "  [OVERHEAT]" : "")
               + "   Element: " + spell;
         if (const VividWeather *weather = Object::cast_to<VividWeather>(get_tree()->get_first_node_in_group("weather")))
             text += "\nWeather: " + weather->get_kind_name() + (weather->get_forced() >= 0 ? " (forced)" : "")
@@ -936,153 +898,6 @@ void VividPlayer::_die() {
         set_global_position(Vector3(p.x, h, p.z));
     }
     set_velocity(Vector3());
-}
-
-// ========================================================================
-// MAGIC (refraction): one form — a piercing light beam. Resource = a single OVERLOAD meter that
-// fills per cast and vents over time; hitting the cap = a short OVERHEAT lockout (greedy-cast risk).
-// No terrain edits here (that lands with the voxel-mod foundation); no VFX (GDScript draws the beam
-// from the magic_beam signal endpoints).
-// ========================================================================
-
-bool VividPlayer::equip_filter(const Ref<VividSpellFilter> &p_filter) {
-    if (p_filter.is_null()) return false;
-    if (equipped_filters.has(p_filter)) return true;
-    if (equipped_filters.size() >= scheme_capacity) return false;
-    equipped_filters.push_back(p_filter);
-    return true;
-}
-
-void VividPlayer::unequip_filter(const Ref<VividSpellFilter> &p_filter) {
-    equipped_filters.erase(p_filter);
-}
-
-void VividPlayer::set_equipped_filters(const TypedArray<VividSpellFilter> &p_filters) {
-    equipped_filters = TypedArray<VividSpellFilter>(); // not clear(): the array may be shared
-    for (int64_t i = 0; i < p_filters.size(); i++) equip_filter(p_filters[i]);
-}
-
-void VividPlayer::set_scheme_capacity(int p_capacity) {
-    scheme_capacity = MAX(p_capacity, 0);
-    if (equipped_filters.size() > scheme_capacity) equipped_filters.resize(scheme_capacity);
-}
-
-bool VividPlayer::cast_magic() {
-    if (overheat_timer > 0.0f) return false;   // overheated → locked out
-    if (cast_cd_timer > 0.0f) return false;    // per-cast cadence
-    if (!camera) return false;
-    Ref<World3D> world = get_world_3d();
-    if (world.is_null()) return false;
-    PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
-    if (!space) return false;
-
-    const Ref<VividSpellFilter> filter = get_scheme();
-
-    const Basis view = camera->get_global_transform().basis;
-    const Vector3 from = camera->get_global_position();
-    const Ref<VividElementData> element = get_element_data(cast_element);
-    int segments = 0, targets = 0;
-    for (int b = 0; b < filter->get_beam_count(); b++) {
-        const Vector3 dir = vivid_optics::fan(-view.get_column(2), view.get_column(1), b, filter->get_beam_count(),
-                                              Math::deg_to_rad(filter->get_beam_spread()));
-        const vivid_optics::Trace trace = vivid_optics::trace_beam(
-                space, get_rid(), from, dir, magic_range * filter->get_range_scale(),
-                magic_damage * filter->get_damage_scale(), element);
-        for (const vivid_optics::Hit &h : trace.hits) {
-            // Re-resolve: a target's damage handler may have freed another one.
-            if (Object *target = ObjectDB::get_instance(h.target)) target->call("take_damage", h.damage, this);
-        }
-        for (size_t i = 0; i < trace.segments.size(); i++) {
-            const vivid_optics::Segment &seg = trace.segments[i];
-            // A wall may carry an element that is not in the caster's list: keep the cast's look.
-            const int found = (int)elements.find(seg.element);
-            emit_signal("magic_beam", seg.from, seg.to, found >= 0 ? found : cast_element, (int)i,
-                        seg.end != vivid_optics::Segment::END_RANGE);
-            if (seg.end == vivid_optics::Segment::END_TERRAIN) _burn_terrain(seg.to, filter->get_burn_radius());
-        }
-        segments += (int)trace.segments.size();
-        targets += (int)trace.hits.size();
-    }
-    _add_overload(overload_per_cast * filter->get_overload_scale());
-    VIVID_LOG("[MAGIC] ", filter->get_filter_name(), " beam: ", segments, " segment(s), ",
-        targets, " hit(s). Overload ", (int)overload, "/", (int)overload_max);
-    return true;
-}
-
-// "Cutting mountains" as a property of the build (SPELLCRAFT §2): the hotter the caster already is,
-// the bigger the bite, up to twice the filter's radius at the cap.
-void VividPlayer::_burn_terrain(const Vector3 &p_at, float p_radius) {
-    if (p_radius <= 0.0f) return;
-    _ensure_terrain_manager();
-    if (terrain_manager) terrain_manager->deform_sphere(p_at, p_radius * (1.0f + overload / overload_max));
-}
-
-// Every cast ends here: heat, cadence, and the lockout when the cap is reached.
-void VividPlayer::_add_overload(float p_cost) {
-    overload += p_cost;
-    cast_cd_timer = cast_cooldown;
-    if (overload < overload_max) return;
-    overload = overload_max;
-    overheat_timer = overheat_lockout;
-    emit_signal("overheated");
-    VIVID_LOG("[MAGIC] OVERHEAT — locked out ", overheat_lockout, "s");
-}
-
-void VividPlayer::_update_magic(double delta) {
-    if (cast_cd_timer > 0.0f) cast_cd_timer -= (float)delta;
-    if (overheat_timer > 0.0f) overheat_timer -= (float)delta;
-    if (overload > 0.0f) {
-        overload -= overload_vent * (float)delta;
-        if (overload < 0.0f) overload = 0.0f;
-    }
-}
-
-// Magic form 2: conjure a short-lived wall ahead of the player (space control). Same OVERLOAD
-// resource, higher cost. The wall takes the current element, which decides what it does to beams.
-bool VividPlayer::cast_wall() {
-    if (overheat_timer > 0.0f) return false;
-    if (cast_cd_timer > 0.0f) return false;
-    if (!camera) return false;
-    Ref<World3D> world = get_world_3d();
-    if (world.is_null()) return false;
-    PhysicsDirectSpaceState3D *space = world->get_direct_space_state();
-    if (!space) return false;
-
-    Vector3 fwd = -camera->get_global_transform().basis.get_column(2);
-    fwd.y = 0.0f;
-    if (fwd.length() < 0.01f) return false;
-    fwd = fwd.normalized();
-
-    Vector3 base = get_global_position() + fwd * wall_distance;
-    // Drop the wall onto the ground under the target point.
-    Ref<PhysicsRayQueryParameters3D> gq =
-        PhysicsRayQueryParameters3D::create(base + Vector3(0, 5, 0), base - Vector3(0, 30, 0));
-    gq->set_collision_mask(vivid_layers::TERRAIN);
-    TypedArray<RID> excl; excl.push_back(get_rid());
-    gq->set_exclude(excl);
-    Dictionary ghit = space->intersect_ray(gq);
-    float ground_y = base.y;
-    if (!ghit.is_empty()) { Vector3 gp = ghit["position"]; ground_y = gp.y; }
-
-    SceneTree *st = Object::cast_to<SceneTree>(get_tree());
-    Node *scene = st ? st->get_current_scene() : nullptr;
-    if (!scene) return false;
-
-    VividMagicWall *wall = memnew(VividMagicWall);
-    wall->set_wall_size(wall_size);
-    wall->set_lifetime(wall_lifetime);
-    wall->set_element(get_element_data(cast_element));
-    // Placed BEFORE entering the tree: a body added at the origin and moved afterwards spends a
-    // physics step there and shoves whoever stands near (0, 0, 0). Thin axis blocks `fwd`.
-    Transform3D xf(Basis(Vector3(0.0f, 1.0f, 0.0f), get_rotation().y),
-                   Vector3(base.x, ground_y + wall_size.y * 0.5f, base.z));
-    if (const Node3D *root3d = Object::cast_to<Node3D>(scene)) xf = root3d->get_global_transform().affine_inverse() * xf;
-    wall->set_transform(xf);
-    scene->add_child(wall);
-
-    _add_overload(wall_overload_cost);
-    VIVID_LOG("[MAGIC] Conjured wall. Overload ", (int)overload, "/", (int)overload_max);
-    return true;
 }
 
 // ========================================================================

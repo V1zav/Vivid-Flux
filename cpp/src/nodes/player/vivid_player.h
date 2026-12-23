@@ -10,9 +10,7 @@
 #include <godot_cpp/core/binder_common.hpp>
 #include <godot_cpp/classes/label.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
-#include <godot_cpp/variant/typed_array.hpp>
-#include "../../data/elements/vivid_element_data.h"
-#include "../../data/elements/vivid_spell_filter.h"
+#include "../magic/vivid_spellcaster.h"
 #include <unordered_set>
 #include <cstdint>
 
@@ -80,40 +78,10 @@ private:
     void _apply_hitbox_damage();
     void _die();
 
-    // ===== MAGIC (refraction) — one form: a piercing light BEAM =====
-    // Not a mana bar: the resource is a single OVERLOAD meter that fills per cast and vents over
-    // time; hitting the cap triggers a short OVERHEAT lockout (the greedy-cast tension). Params
-    // (range/damage/costs) are the tunables that later distinguish magic FORMS.
-    float magic_range = 30.0f;
-    float magic_damage = 18.0f;
-    float overload = 0.0f;
-    float overload_max = 100.0f;
-    float overload_per_cast = 34.0f;
-    float overload_vent = 22.0f;      // per second
-    float overheat_lockout = 1.5f;
-    float overheat_timer = 0.0f;      // >0 = locked out
-    float cast_cooldown = 0.25f;
-    float cast_cd_timer = 0.0f;
-    // Element of the cast — drives the (GDScript/shader) VFX colour + form. Kept as an int so runes
-    // / attunement can set it later. 0=Light 1=Inferno(fire) 2=Tide(ice) 3=Squall(storm) 4=Monolith(earth).
-    int cast_element = 0;                       // index into `elements`
-    TypedArray<VividElementData> elements;      // ELEMENT-DATA; empty → DEFAULT_ELEMENTS loaded in _ready
-    // Filter parts of the beam spell (SPELLCRAFT §2), put together in the workbench.
-    TypedArray<VividSpellFilter> filters;          // parts the player has; empty → DEFAULT_FILTERS in _ready
-    TypedArray<VividSpellFilter> equipped_filters; // parts in the scheme: distinct, at most scheme_capacity
-    int scheme_capacity = 2;                       // later: from the Prism's purity (SPELLCRAFT §5)
+    VividSpellcaster magic{ *this };
     VividWorkbench *workbench = nullptr;           // child UI, created in _ready
     VividSettingsMenu *settings_menu = nullptr;    // Esc menu, created in _ready
     bool _ui_open() const;
-    void _update_magic(double delta);
-    void _add_overload(float p_cost);
-    void _burn_terrain(const Vector3 &p_at, float p_radius);
-
-    // Form 2 — conjured wall (space control). Costs more overload than the beam.
-    float wall_distance = 3.5f;         // metres ahead of the player
-    float wall_overload_cost = 55.0f;
-    Vector3 wall_size = Vector3(4.0f, 3.0f, 0.5f);
-    float wall_lifetime = 6.0f;
 
     // INPUT-BUFFER (VISION §3.6): a command pressed a moment too early (recovery, cooldown) fires on
     // the first tick it can. One slot: the newest press wins.
@@ -189,31 +157,27 @@ public:
     float get_hp() const { return hp; }
     float get_max_hp() const { return max_hp; }
 
-    // Magic (refraction beam + wall)
-    bool cast_magic();
-    bool cast_wall();
-    void set_cast_element(int e) { cast_element = e < 0 ? 0 : e; }
-    void set_elements(const TypedArray<VividElementData> &p_elements) { elements = p_elements; }
-    TypedArray<VividElementData> get_elements() const { return elements; }
-    // Element at index (wraps); null if the list is empty. The VFX reads colour/form from it.
-    Ref<VividElementData> get_element_data(int p_index) const;
-    int get_cast_element() const { return cast_element; }
-    void set_filters(const TypedArray<VividSpellFilter> &p_filters) { filters = p_filters; }
-    TypedArray<VividSpellFilter> get_filters() const { return filters; }
-    // False if the scheme is full (or the part is null); equipping twice is a no-op.
-    bool equip_filter(const Ref<VividSpellFilter> &p_filter);
-    void unequip_filter(const Ref<VividSpellFilter> &p_filter);
-    void set_equipped_filters(const TypedArray<VividSpellFilter> &p_filters);
-    TypedArray<VividSpellFilter> get_equipped_filters() const { return equipped_filters; }
-    void set_scheme_capacity(int p_capacity);
-    int get_scheme_capacity() const { return scheme_capacity; }
-    Ref<VividSpellFilter> get_scheme() const { return VividSpellFilter::combine(equipped_filters); }
-    float get_beam_damage() const { return magic_damage; }
-    float get_beam_range() const { return magic_range; }
-    float get_beam_overload() const { return overload_per_cast; }
-    float get_overload() const { return overload; }
-    float get_overload_max() const { return overload_max; }
-    bool is_overheated() const { return overheat_timer > 0.0f; }
+    // Magic belongs to VividSpellcaster; below is what scenes, VFX and tests reach by name.
+    VividSpellcaster &get_magic() { return magic; }
+    bool cast_magic() { return magic.cast_beam(); }
+    bool cast_wall() { return magic.cast_wall(); }
+    void set_cast_element(int e) { magic.set_cast_element(e); }
+    int get_cast_element() const { return magic.get_cast_element(); }
+    void set_elements(const TypedArray<VividElementData> &p_elements) { magic.set_elements(p_elements); }
+    TypedArray<VividElementData> get_elements() const { return magic.get_elements(); }
+    Ref<VividElementData> get_element_data(int p_index) const { return magic.get_element_data(p_index); }
+    void set_filters(const TypedArray<VividSpellFilter> &p_filters) { magic.set_filters(p_filters); }
+    TypedArray<VividSpellFilter> get_filters() const { return magic.get_filters(); }
+    bool equip_filter(const Ref<VividSpellFilter> &p_filter) { return magic.equip_filter(p_filter); }
+    void unequip_filter(const Ref<VividSpellFilter> &p_filter) { magic.unequip_filter(p_filter); }
+    void set_equipped_filters(const TypedArray<VividSpellFilter> &p_filters) { magic.set_equipped_filters(p_filters); }
+    TypedArray<VividSpellFilter> get_equipped_filters() const { return magic.get_equipped_filters(); }
+    void set_scheme_capacity(int p_capacity) { magic.set_scheme_capacity(p_capacity); }
+    int get_scheme_capacity() const { return magic.get_scheme_capacity(); }
+    Ref<VividSpellFilter> get_scheme() const { return magic.get_scheme(); }
+    float get_overload() const { return magic.get_overload(); }
+    float get_overload_max() const { return magic.get_overload_max(); }
+    bool is_overheated() const { return magic.is_overheated(); }
 
     // ===== RUN LAYER (extraction) =====
     // run_loot is the TEMPORARY carry for the current Arca run. Extract → committed (kept);
