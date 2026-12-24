@@ -80,6 +80,7 @@ env.Append(CPPPATH=[
     "#src/nodes/spawner",
     "#src/nodes/poi",
     "#src/nodes/enemy",
+    "#src/nodes/combat",
     "#src/nodes/magic",
     "#src/nodes/world",
     "#src/tests",
@@ -102,6 +103,7 @@ sources += Glob("src/nodes/flux/*.cpp")
 sources += Glob("src/nodes/spawner/*.cpp")
 sources += Glob("src/nodes/poi/*.cpp")
 sources += Glob("src/nodes/enemy/*.cpp")
+sources += Glob("src/nodes/combat/*.cpp")
 sources += Glob("src/nodes/magic/*.cpp")
 sources += Glob("src/nodes/world/*.cpp")
 sources += Glob("src/tests/*.cpp")  # in-engine unit tests; compiled empty unless VIVID_VERBOSE

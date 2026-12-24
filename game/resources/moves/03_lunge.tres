@@ -1,0 +1,12 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Lunge"
+nature = 0
+action = &"attack"
+direction = 1
+gives = 17
+likes = 2
+mass = 4.0
+speed = 8.0
+contact_time = 0.014

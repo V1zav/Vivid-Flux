@@ -1,0 +1,12 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Back kick"
+nature = 3
+action = &"kick"
+from = 64
+gives = 2
+likes = 4
+mass = 12.0
+speed = 8.0
+contact_time = 0.04

@@ -1,0 +1,13 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Elbow"
+nature = 1
+action = &"attack"
+direction = 3
+hold = true
+gives = 20
+likes = 5
+mass = 5.0
+speed = 10.0
+contact_time = 0.015

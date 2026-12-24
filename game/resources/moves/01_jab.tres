@@ -1,0 +1,11 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Jab"
+nature = 0
+action = &"attack"
+gives = 4
+likes = 5
+mass = 2.0
+speed = 7.0
+contact_time = 0.012

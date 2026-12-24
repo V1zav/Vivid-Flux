@@ -1,0 +1,12 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Shove"
+nature = 2
+action = &"shove"
+gives = 2
+likes = 17
+mass = 0.0
+speed = 0.0
+contact_time = 0.3
+push_force = 400.0

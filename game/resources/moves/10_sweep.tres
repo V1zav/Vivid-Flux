@@ -1,0 +1,12 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Sweep"
+nature = 2
+action = &"kick"
+direction = 2
+gives = 12
+likes = 12
+mass = 4.0
+speed = 8.0
+contact_time = 0.02

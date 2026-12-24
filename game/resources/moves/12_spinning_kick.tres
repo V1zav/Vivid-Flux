@@ -1,0 +1,13 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Spinning kick"
+nature = 1
+action = &"kick"
+direction = 3
+hold = true
+gives = 70
+likes = 4
+mass = 5.0
+speed = 12.0
+contact_time = 0.015

@@ -1,0 +1,12 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Backfist"
+nature = 1
+action = &"attack"
+from = 64
+gives = 4
+likes = 4
+mass = 2.5
+speed = 11.0
+contact_time = 0.012

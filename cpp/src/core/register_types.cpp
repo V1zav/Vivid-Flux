@@ -6,6 +6,7 @@
 #include "../data/resources/vivid_biome_data.h"
 #include "../data/resources/vivid_enemy_data.h"
 #include "../data/resources/vivid_ground_material.h"
+#include "../data/resources/vivid_move.h"
 #include "../data/resources/vivid_rune.h"
 
 // Ноды (Nodes)
@@ -62,6 +63,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     ClassDB::register_class<VividGroundMaterial>();
     ClassDB::register_class<VividRune>();
     ClassDB::register_class<VividEnemyData>();
+    ClassDB::register_class<VividMove>();
 
     // 2. Затем компоненты и логика
     ClassDB::register_class<VividInventoryComponent>();

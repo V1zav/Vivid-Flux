@@ -1,0 +1,12 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Axe kick"
+nature = 3
+action = &"kick"
+hold = true
+gives = 8
+likes = 3
+mass = 8.0
+speed = 9.0
+contact_time = 0.025

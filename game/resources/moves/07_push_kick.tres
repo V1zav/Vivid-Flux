@@ -1,0 +1,11 @@
+[gd_resource type="VividMove" format=3]
+
+[resource]
+display_name = "Push kick"
+nature = 2
+action = &"kick"
+gives = 2
+likes = 4
+mass = 8.0
+speed = 5.0
+contact_time = 0.05

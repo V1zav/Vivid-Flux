@@ -8,6 +8,7 @@
 #include <godot_cpp/classes/input_map.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 
 #ifdef VIVID_VERBOSE
@@ -16,6 +17,8 @@
 #include "../nodes/enemy/vivid_enemy_path.h"
 #include "../nodes/magic/vivid_beam_optics.h"
 #include "../data/resources/vivid_landform.h"
+#include "../data/resources/vivid_move.h"
+#include "../nodes/combat/vivid_strike.h"
 #include "../nodes/world/vivid_weather.h"
 #include "../data/elements/vivid_spell_filter.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
@@ -1209,6 +1212,105 @@ void test_weather_schedule() {
     check(VividWeather::kind_at(3715, 10.0, 180.0f, 1.0f, 0.0f) == VividWeather::CLEAR, "weather.starts_clear");
 }
 
+// The beast of COMBAT.md 8 and the numbers of its tables; the table is rounded to 1 J.
+constexpr float BEAST_MASS = 35.0f, EARTH = 9.8f, HIDE = 800.0f, STONE = 2500.0f;
+const vivid_strike::Stance BEAST = { 0.55f, 0.30f, 0.5f };
+
+void test_combat_strike() {
+    using namespace vivid_strike;
+    char buf[96];
+    const auto near = [](float a, float b, float tolerance) { return std::abs(a - b) <= tolerance; };
+
+    // The worked example of COMBAT 7: a power straight.
+    const Contact c = collide(5.0f, 9.5f, 0.014f, BEAST_MASS);
+    std::snprintf(buf, sizeof(buf), "J %.2f E %.1f F %.0f", c.impulse, c.energy, c.force);
+    check(near(c.impulse, 49.9f, 0.1f) && near(c.energy, 189.5f, 0.2f) && near(c.force, 3562.5f, 2.0f), "combat.example_of_the_design", buf);
+    // Momentum and energy balance of the collision itself, with nothing taken from the formulas above.
+    const float limb_after = 9.5f - c.impulse / 5.0f;
+    check(near(c.speed - limb_after, BOUNCE * 9.5f, 1e-3f), "combat.they_part_with_the_restitution");
+    const float before = 0.5f * 5.0f * 9.5f * 9.5f;
+    const float after = 0.5f * 5.0f * limb_after * limb_after + 0.5f * BEAST_MASS * c.speed * c.speed;
+    check(near(before - after, c.energy, 0.01f), "combat.cracks_take_only_the_lost_energy");
+
+    // The target jumping at the fist at 3 m/s: force grows with the speed, energy with its square.
+    const Contact met = collide(5.0f, closing_speed(9.5f, 0.0f, -3.0f), 0.014f, BEAST_MASS);
+    check(near(met.force / c.force, 12.5f / 9.5f, 1e-3f) && near(met.energy / c.energy, 1.7313f, 1e-3f), "combat.meeting_blow_is_heavier");
+    check(near(crack(met, HIDE), 272.1f, 0.5f), "combat.meeting_blow_cracks_more");
+    const Contact away = collide(5.0f, closing_speed(9.5f, 0.0f, 10.0f), 0.014f, BEAST_MASS);
+    check(away.impulse == 0.0f && crack(away, HIDE) == 0.0f && crack(away, 0.0f) == 0.0f, "combat.no_blow_if_the_target_outruns_it");
+}
+
+void test_combat_balance() {
+    using namespace vivid_strike;
+    const auto near = [](float a, float b, float tolerance) { return std::abs(a - b) <= tolerance; };
+    // A shove: 400 N for 0.3 s less what the feet hold.
+    const float ready = shove(400.0f, 0.3f, 1.0f, BEAST_MASS, EARTH), stance = shove(400.0f, 0.3f, 0.5f, BEAST_MASS, EARTH),
+                caught = shove(400.0f, 0.3f, 0.1f, BEAST_MASS, EARTH);
+    check(near(ready, 37.7f, 0.1f) && near(stance, 78.8f, 0.1f) && near(caught, 111.8f, 0.1f), "combat.shove_against_the_brace");
+    check(balance(ready / BEAST_MASS, BEAST, EARTH) == STANDS && balance(stance / BEAST_MASS, BEAST, EARTH) == STEPS,
+          "combat.shove_moves_only_the_unready");
+    check(shove(400.0f, 0.3f, 1.0f, 70.0f, EARTH) == 0.0f, "combat.ready_man_does_not_budge");
+
+    // Capture point against the pendulum it stands for: x'' = x g/h, foot at d from the centre.
+    const float d = capture_distance(2.0f, 1.0f, EARTH);
+    // It is the edge itself: a foot 2% nearer is passed over, one 2% farther sends the body back.
+    const auto ends_past_the_foot = [d](double share) {
+        double x = -d * share, v = 2.0;
+        for (int i = 0; i < 30000; i++) { v += x * EARTH * 1e-4; x += v * 1e-4; }
+        return x > 0.0;
+    };
+    check(near(d, 0.639f, 0.001f) && ends_past_the_foot(0.98) && !ends_past_the_foot(1.02), "combat.capture_point_stops_the_body");
+
+    // Edges, in m/s: beast 1.27 / 3.38, man 0.38 / 2.57, man on one leg 0.25 / 0.88.
+    const struct { Stance stance; float steps, falls; } EDGES[] = {
+        { BEAST, 1.266f, 3.377f }, { { 1.0f, 0.12f, 0.7f }, 0.376f, 2.567f }, { { 1.0f, 0.08f, 0.2f }, 0.250f, 0.877f } };
+    bool ok = true;
+    for (const auto &e : EDGES)
+        ok = ok && balance(e.steps - 0.01f, e.stance, EARTH) == STANDS && balance(e.steps + 0.01f, e.stance, EARTH) == STEPS &&
+             balance(e.falls - 0.01f, e.stance, EARTH) == STEPS && balance(e.falls + 0.01f, e.stance, EARTH) == FALLS;
+    check(ok, "combat.balance_edges");
+    check(balance(0.0f, BEAST, 0.0f) == STANDS && balance(0.5f, BEAST, 0.0f) == FALLS, "combat.balance_without_weight");
+}
+
+// The moves in the game against the table of COMBAT.md 4: change a number there and here together.
+void test_combat_moves() {
+    using namespace vivid_strike;
+    const struct { const char *file; int hide, stone; Balance beast; } TABLE[] = {
+        { "01_jab", 18, 0, STANDS }, { "02_power_straight", 147, 57, STEPS }, { "03_lunge", 74, 0, STANDS },
+        { "04_uppercut", 85, 0, STANDS }, { "05_hook", 52, 0, STANDS }, { "06_elbow", 162, 60, STEPS },
+        { "07_push_kick", 0, 0, STANDS }, { "08_axe_kick", 181, 28, STEPS }, { "09_knee", 62, 0, STEPS },
+        { "10_sweep", 59, 0, STANDS }, // by its push alone; what it really does is take the support away
+        { "11_roundhouse", 202, 104, STEPS }, { "12_spinning_kick", 245, 122, STEPS },
+        { "19_backfist", 93, 4, STANDS }, { "20_back_kick", 172, 0, STEPS } };
+    const String folder = "res://resources/moves/";
+    char buf[128];
+    for (const auto &row : TABLE) {
+        const Ref<VividMove> move = ResourceLoader::get_singleton()->load(folder + String(row.file) + ".tres");
+        if (move.is_null()) {
+            check(false, "combat.move_is_missing", row.file);
+            continue;
+        }
+        const Contact c = collide(move->get_mass(), move->get_speed(), move->get_contact_time(), BEAST_MASS);
+        const float hide = crack(c, HIDE), stone = crack(c, STONE);
+        std::snprintf(buf, sizeof(buf), "%s: hide %.1f stone %.1f", row.file, hide, stone);
+        check(std::abs(hide - row.hide) < 0.6f && std::abs(stone - row.stone) < 0.6f && balance(c.speed, BEAST, EARTH) == row.beast,
+              "combat.move_matches_the_table", buf);
+    }
+    // No two moves may answer to the same input from the same position.
+    const PackedStringArray files = DirAccess::get_files_at(folder);
+    std::vector<Ref<VividMove>> moves;
+    bool distinct = true;
+    for (int64_t i = 0; i < files.size(); i++) {
+        const Ref<VividMove> m = ResourceLoader::get_singleton()->load(folder + files[i]);
+        if (m.is_null()) continue;
+        for (const Ref<VividMove> &o : moves)
+            distinct = distinct && !(m->get_action() == o->get_action() && m->get_chord() == o->get_chord() && m->get_direction() == o->get_direction() &&
+                                     m->get_hold() == o->get_hold() && m->get_from() == o->get_from());
+        moves.push_back(m);
+    }
+    check(distinct && moves.size() == 15, "combat.every_move_has_its_own_input");
+}
+
 } // namespace
 
 int VividSelfTest::run() {
@@ -1232,6 +1334,9 @@ int VividSelfTest::run() {
     test_landform_shares();
     test_landform_walls();
     test_weather_schedule();
+    test_combat_strike();
+    test_combat_balance();
+    test_combat_moves();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);
     return g_failures;
