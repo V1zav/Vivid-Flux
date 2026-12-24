@@ -36,4 +36,25 @@ Balance balance(float p_speed, const Stance &p_stance, float p_gravity) {
     return d <= p_stance.support + p_stance.step ? STEPS : FALLS;
 }
 
+float support_along(float p_lengthwise, float p_sideways, float p_along) {
+    if (p_lengthwise <= 0.0f || p_sideways <= 0.0f) return 0.0f;
+    const float c = std::min(1.0f, std::fabs(p_along)), a = c / p_lengthwise, b2 = (1.0f - c * c) / (p_sideways * p_sideways);
+    return 1.0f / std::sqrt(a * a + b2);
+}
+
+float settle_rate(float p_centre_height, float p_gravity) {
+    return std::sqrt(std::max(p_gravity, 0.001f) / std::max(p_centre_height, 0.01f));
+}
+
+float step_speed(float p_distance, float p_time, float p_at) {
+    if (p_time <= 0.0f || p_at <= 0.0f || p_at >= p_time) return 0.0f;
+    const float x = p_at / p_time;
+    return 6.0f * p_distance / p_time * x * (1.0f - x);
+}
+
+float bend_to(float p_reach, float p_rise, float p_target) {
+    const float reach = std::max(p_reach, 0.05f);
+    return std::min(MOST_BENT, std::max(0.0f, std::atan2(p_rise, reach) - std::atan2(p_target, reach)));
+}
+
 } // namespace vivid_strike

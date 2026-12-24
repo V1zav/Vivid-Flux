@@ -1,5 +1,12 @@
 [gd_resource type="VividMove" format=3]
 
+[sub_resource type="Curve3D" id="limb"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 0, 0, 0, -0.2049, 1.1394, -0.2857, 0, 0, 0, 0, 0, 0, -0.1929, 1.1785, -0.3303, 0, 0, 0, 0, 0, 0, -0.1446, 1.2464, -0.3986, 0, 0, 0, 0, 0, 0, -0.0684, 1.3149, -0.4615, 0, 0, 0, 0, 0, 0, -0.0101, 1.3535, -0.5047, 0, 0, 0, 0, 0, 0, 0.0173, 1.3641, -0.5264, 0, 0, 0, 0, 0, 0, 0.0303, 1.3619, -0.5411, 0, 0, 0, 0, 0, 0, 0.0339, 1.3484, -0.5501),
+"tilts": PackedFloat32Array(0, 0, 0, 0, 0, 0, 0, 0)
+}
+point_count = 8
+
 [resource]
 display_name = "Hook"
 nature = 1
@@ -10,3 +17,9 @@ likes = 20
 mass = 2.0
 speed = 10.0
 contact_time = 0.012
+clip = &"hook"
+windup_time = 0.15
+strike_time = 0.07
+recovery_time = 0.36
+limb_path = SubResource("limb")
+limb_radius = 0.09

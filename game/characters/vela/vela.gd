@@ -23,6 +23,7 @@ const TRUNK := 1.38               # .. and from afar
 const NARROW := 40.0              # field of view at the face, or it would be bent as in a door viewer
 const Look := preload("res://characters/vela/vela_look.gd")
 const Moves := preload("res://characters/vela/vela_moves.gd")
+const Trail := preload("res://vfx/strike_trail.gd")
 const SWIMS_FROM := 0.62           # of the body under water (vivid_fluid.h)
 const GLIDE_FROM := 13.0          # m/s: no legs run faster, here she lets the wind carry her ..
 const GLIDE_TO := 11.5            # .. and here she runs again. A stand-in until fast travel is a skill
@@ -32,6 +33,8 @@ const LONG_IDLE: Array[StringName] = [&"idle_look", &"idle_weight", &"idle_stret
 const OWN_LOOK: Array[StringName] = [&"idle_look", &"idle_stretch_arms", &"idle_stretch_legs"]
 const MET_AT := 72.0              # degrees aside of her chest: a camera nearer to the middle meets her eyes ..
 const LEFT_AT := 79.0             # .. and loses them here, the end of her reach (vivid_gaze.h)
+## The ends of what strikes, near and far: between them the trail is drawn.
+const LIMB := {&"jab": ["LeftMiddleProximal"], &"hook": ["LeftMiddleProximal"], &"kick": ["RightLowerLeg", "RightToes"], &"shove": []}
 const NEAR := 1.6                 # metres: a camera that looks into her face, not at her
 ## To judge joints and springs by eye: a key plays its clip, the same key or a step ends it. 0 .. 3 are the teleports.
 const TRIALS := {&"test_arms": KEY_4, &"test_legs": KEY_5, &"test_trunk": KEY_6, &"test_jiggle": KEY_7, &"test_head": KEY_8}
@@ -72,6 +75,9 @@ var _trial := &""                  # the clip a key asked for
 var _strike := &""                 # the clip of the blow that runs
 var _strike_time := 0.0            # since it began
 var _strike_length := 0.0
+var _blow: VividMove                # that blow
+var _trail: Trail
+var _trail_on := false
 var _struck := false               # it began since the last frame
 var _fists_up := 0.0               # seconds she still keeps the fighting stance; 0 she stands at ease
 var _facing := Vector3.FORWARD
@@ -129,6 +135,10 @@ func _ready() -> void:
 	_springs = VividBodySprings.new()
 	_skeleton.add_child(_springs)
 	_springs.setup(data["springs"])
+	_trail = Trail.new()
+	add_child(_trail)
+	_skeleton.skeleton_updated.connect(_draw_trail)
+	_player.connect(&"strike_landed", _trail.burst)
 
 
 func _physics_process(delta: float) -> void:
@@ -192,6 +202,7 @@ func _on_strike_started(move: VividMove) -> void:
 	if not _moves.has(move.clip):
 		return
 	_strike = move.clip
+	_blow = move
 	_strike_time = 0.0
 	_strike_length = move.windup_time + move.strike_time + move.recovery_time
 	_struck = true
@@ -207,7 +218,9 @@ func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
 	if Input.is_action_pressed(&"attack") or Input.is_action_pressed(&"cast_wall"):
 		_aim_time = 0.6
 	var way := _facing
-	if _aim_time > 0.0 or _fists_up > 0.0 and pace < STANDS_BELOW:
+	if _strike != &"":
+		way = _player.call(&"get_strike_way") # she turns to the one she strikes
+	elif _aim_time > 0.0 or _fists_up > 0.0 and pace < STANDS_BELOW:
 		way = -_player.global_basis.z
 	elif pace > 0.4:
 		way = v
@@ -220,6 +233,7 @@ func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
 	_moves.tick(delta)
 	_choose_move(pace, delta)
 	_live(v, up, pace)
+	_show_blow()
 
 
 func _choose_move(pace: float, delta: float) -> void:
@@ -234,7 +248,7 @@ func _choose_move(pace: float, delta: float) -> void:
 		_trial = &""
 	if pace > 0.3 or in_air or _trial != &"":
 		_still_time = 0.0
-	if _strike != &"" and _strikes_standing(walks or in_air or swims or pace > STANDS_BELOW, delta):
+	if _strike != &"" and _strikes_standing(not _blow.plants and (walks or in_air or swims or pace > STANDS_BELOW), delta):
 		return
 	if walks or in_air or swims:
 		_fists_up = 0.0
@@ -292,11 +306,29 @@ func _fly(pace: float, delta: float) -> void:
 
 
 ## Breath, blinks, faces and lean go on whatever clip plays (VividBodyLife). Here only: what is she busy with?
+## She bends to a low target by the moment of the touch, and the air shows the way of the fist.
+func _show_blow() -> void:
+	if _strike == &"":
+		_life.set_bow(0.0)
+		return
+	var touches := _blow.windup_time + _blow.strike_time
+	var bent := smoothstep(0.0, _blow.windup_time, _strike_time) * (1.0 - smoothstep(touches + 0.06, _strike_length, _strike_time))
+	_life.set_bow(_player.call(&"get_strike_bend") * bent)
+	_trail_on = _strike_time > _blow.windup_time and _strike_time < touches + 0.05 and _blow.push_force == 0.0
+
+
+## The bones stand as they are drawn only now, after all the modifiers.
+func _draw_trail() -> void:
+	var on := _trail_on and _strike != &""
+	_trail.follow(LIMB[_strike].map(func(bone): return _skeleton.global_transform * _skeleton.get_bone_global_pose(_skeleton.find_bone(bone)).origin) if on else [], get_process_delta_time())
+
+
 func _live(v: Vector3, up: Vector3, pace: float) -> void:
 	var gravity := _player.get_gravity()
 	if gravity.length_squared() < 0.01:
 		gravity = -up * 0.05 # none: nothing to lean against
 	var steps := _air_time <= 0.2 and _trial == &"" and pace > 0.3
+	v -= _player.call(&"get_strike_step") # the clip of a shove leans by itself
 	_life.move(v if _air_time <= 0.2 else Vector3.ZERO, gravity, 0.25 if _gliding else clampf(pace / 6.0, 0.0, 1.0), _moves.get_stride() if steps else -1.0, _moves.get_stride_seconds())
 	var busy := _aim_time > 0.0 or _fists_up > 0.0
 	var own := _trial != &"" or LONG_IDLE.has(_moves.clip) # these clips have a face of their own

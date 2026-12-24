@@ -2,5 +2,26 @@
 
 [ext_resource type="Script" path="res://vfx/enemy_beast_body.gd" id="1_body"]
 
+[sub_resource type="CapsuleShape3D" id="trunk"]
+radius = 0.25
+height = 1.2
+
+[sub_resource type="CapsuleShape3D" id="head"]
+radius = 0.17
+height = 0.75
+
 [node name="BeastBody" type="Node3D"]
 script = ExtResource("1_body")
+
+[node name="Hit" type="Area3D" parent="."]
+collision_layer = 4
+collision_mask = 0
+monitoring = false
+
+[node name="Trunk" type="CollisionShape3D" parent="Hit"]
+transform = Transform3D(1, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0.76, 0.08)
+shape = SubResource("trunk")
+
+[node name="Head" type="CollisionShape3D" parent="Hit"]
+transform = Transform3D(1, 0, 0, 0, 0, -1, 0, 1, 0, 0, 1.06, -0.84)
+shape = SubResource("head")

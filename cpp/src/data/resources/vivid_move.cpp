@@ -66,4 +66,16 @@ void VividMove::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_limb_path", "p_v"), &VividMove::set_limb_path);
     ClassDB::bind_method(D_METHOD("get_limb_path"), &VividMove::get_limb_path);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "limb_path", PROPERTY_HINT_RESOURCE_TYPE, "Curve3D"), "set_limb_path", "get_limb_path");
+    ClassDB::bind_method(D_METHOD("set_limb_radius", "p_v"), &VividMove::set_limb_radius);
+    ClassDB::bind_method(D_METHOD("get_limb_radius"), &VividMove::get_limb_radius);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "limb_radius", PROPERTY_HINT_RANGE, "0.01,1,0.01,suffix:m"), "set_limb_radius", "get_limb_radius");
+    ClassDB::bind_method(D_METHOD("set_plants", "p_v"), &VividMove::set_plants);
+    ClassDB::bind_method(D_METHOD("get_plants"), &VividMove::get_plants);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "plants"), "set_plants", "get_plants");
+    ClassDB::bind_method(D_METHOD("set_step_distance", "p_v"), &VividMove::set_step_distance);
+    ClassDB::bind_method(D_METHOD("get_step_distance"), &VividMove::get_step_distance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "step_distance", PROPERTY_HINT_RANGE, "-3,3,0.01,suffix:m"), "set_step_distance", "get_step_distance");
+    ClassDB::bind_method(D_METHOD("set_step_time", "p_v"), &VividMove::set_step_time);
+    ClassDB::bind_method(D_METHOD("get_step_time"), &VividMove::get_step_time);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "step_time", PROPERTY_HINT_RANGE, "0,2,0.01,suffix:s"), "set_step_time", "get_step_time");
 }

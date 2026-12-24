@@ -5,8 +5,11 @@
 
 #include <godot_cpp/classes/character_body3d.hpp>
 
+#include <vector>
+
 namespace godot {
 
+class CollisionShape3D;
 class Node3D;
 class VividEnemyDirector;
 class VividTerrainManager;
@@ -26,7 +29,9 @@ class VividEnemy : public CharacterBody3D {
     GDCLASS(VividEnemy, CharacterBody3D)
 
 public:
-    enum State { STATE_IDLE, STATE_ALERT, STATE_CHASE, STATE_TELEGRAPH, STATE_ATTACK, STATE_RECOVERY, STATE_DYING, STATE_ASLEEP };
+    enum State { STATE_IDLE, STATE_ALERT, STATE_CHASE, STATE_TELEGRAPH, STATE_ATTACK, STATE_RECOVERY, STATE_DYING, STATE_ASLEEP,
+        STATE_STAGGER, // pushed out of its stance: steps after its own weight
+        STATE_DOWN };  // fell, lies, gets up
     enum Role {
         ROLE_GUARDIAN, // stands at its place and does not go far from it
         ROLE_PATROL,   // walks around its place
@@ -75,7 +80,15 @@ private:
     float travel = 0.0f;        // metres walked: drives the gait of the body
     bool far_mode = false;
 
+    // PUSH: what blows and shoves gave it and its feet have not taken back yet (vivid_strike, COMBAT 8). Pushes add up.
+    Vector3 reel;               // m/s
+    Vector3 press;              // m/s2 of a shove that still goes on ..
+    float press_time = 0.0f;    // .. for so long
+    void _reel(float p_delta, float p_gravity);
+
     // The body is drawn between two poses (physics is 60 Hz, far enemies move at 10 Hz).
+    struct Part { CollisionShape3D *node; float half, radius; }; // a capsule along the y of its node
+    std::vector<Part> parts;    // the body brings areas in its own shape for blows (layer HITBOX); valid while in the tree
     Node3D *body = nullptr;     // child, valid while in the tree
     Transform3D pose_from, pose_to;
     uint64_t pose_tick = 0;
@@ -117,6 +130,16 @@ public:
     void _process(double delta) override;
 
     void take_damage(float amount, Object *source);
+    // A blow (N*s, at once) or a shove (the same over p_seconds); p_hurt takes hp. Returns vivid_strike::Balance.
+    int take_strike(const Vector3 &p_impulse, float p_seconds, float p_hurt, Object *p_source);
+    float brace_against(const Vector3 &p_from) const; // how ready it is for a push from there, see vivid_strike::shove
+    float get_mass() const { return _kind()->get_mass(); }
+    Vector3 get_reel() const { return reel; }
+    float get_sway() const; // m: how far aside of its feet the push takes its weight
+    // Where a blow from there would go: the nearest place inside the body, r_radius deep under the skin.
+    Vector3 aim_point(const Vector3 &p_from, float &r_radius) const;
+    bool can_be_struck() const { return hp > 0.0f && state != STATE_ASLEEP; } // the areas of a pooled or a dead one stay where they were
+    bool has_hitbox() const { return !parts.empty(); }
     float get_hp() const { return hp; }
     float get_max_hp() const { return max_hp; }
     void set_max_hp(float v) { max_hp = v < 1.0f ? 1.0f : v; hp = max_hp; }

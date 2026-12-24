@@ -39,7 +39,13 @@ private:
     float strike_time = 0.08f;
     float recovery_time = 0.22f;
     StringName clip;              // of the body that shows it; empty = none yet
-    Ref<Curve3D> limb_path;       // during the strike, in the space of the body, right side
+    // What strikes, 60 points a second from the moment it sets off: metres from the ground under the body,
+    // -Z ahead. It goes on a little past the touch, for a target that stands farther (LIMB-PATH).
+    Ref<Curve3D> limb_path;
+    float limb_radius = 0.1f;
+    bool plants = false;          // the feet are busy: the body stops for it, no matter what is pressed
+    float step_distance = 0.0f;   // the body goes so far ahead ..
+    float step_time = 0.0f;       // .. in so long from the beginning, softly at both ends
 
 protected:
     static void _bind_methods();
@@ -81,6 +87,14 @@ public:
     float get_recovery_time() const { return recovery_time; }
     void set_limb_path(const Ref<Curve3D> &p_v) { limb_path = p_v; }
     Ref<Curve3D> get_limb_path() const { return limb_path; }
+    void set_limb_radius(float p_v) { limb_radius = p_v < 0.01f ? 0.01f : p_v; }
+    float get_limb_radius() const { return limb_radius; }
+    void set_plants(bool p_v) { plants = p_v; }
+    bool get_plants() const { return plants; }
+    void set_step_distance(float p_v) { step_distance = p_v; }
+    float get_step_distance() const { return step_distance; }
+    void set_step_time(float p_v) { step_time = p_v < 0.0f ? 0.0f : p_v; }
+    float get_step_time() const { return step_time; }
     bool is_shove() const { return push_force > 0.0f; }
 };
 

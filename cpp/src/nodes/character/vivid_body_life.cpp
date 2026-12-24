@@ -47,6 +47,8 @@ void VividBodyLife::setup(const Dictionary &p_numbers) {
     Skeleton3D *skeleton = get_skeleton();
     ERR_FAIL_NULL_MSG(skeleton, "VividBodyLife must be a child of a Skeleton3D");
     root_bone = skeleton->find_bone("Root");
+    spine_bone = skeleton->find_bone("Spine");
+    chest_bone = skeleton->find_bone("Chest");
     neck_bone = skeleton->find_bone("Neck");
     head_bone = skeleton->find_bone("Head");
     breath_ways = _read(skeleton, p_numbers["breath"]);
@@ -109,6 +111,17 @@ void VividBodyLife::_tilt(Skeleton3D *p_skeleton) {
     }
 }
 
+// Bone poses above are read after the one below has turned: each takes half of the way.
+void VividBodyLife::_bow(Skeleton3D *p_skeleton) {
+    if (std::abs(bow) < 1e-3f) return;
+    const Quaternion half(Vector3(1, 0, 0), -0.5f * bow); // she looks along -Z
+    for (const int bone : { spine_bone, chest_bone }) {
+        if (bone < 0) continue;
+        const Quaternion above = p_skeleton->get_bone_global_pose(p_skeleton->get_bone_parent(bone)).basis.get_rotation_quaternion();
+        p_skeleton->set_bone_pose_rotation(bone, above.inverse() * half * above * p_skeleton->get_bone_pose_rotation(bone));
+    }
+}
+
 void VividBodyLife::_process_modification() {
     VIVID_PROF_SCOPE(SPRINGS);
     Skeleton3D *skeleton = get_skeleton();
@@ -133,6 +146,7 @@ void VividBodyLife::_process_modification() {
         }
     }
     for (const Way &way : blink_ways) _add(skeleton, way, shut);
+    _bow(skeleton);
     _tilt(skeleton);
 }
 
@@ -152,6 +166,7 @@ Dictionary VividBodyLife::probe() const {
 
 void VividBodyLife::_bind_methods() {
     ClassDB::bind_method(D_METHOD("setup", "numbers"), &VividBodyLife::setup);
+    ClassDB::bind_method(D_METHOD("set_bow", "angle"), &VividBodyLife::set_bow);
     ClassDB::bind_method(D_METHOD("move", "velocity", "gravity", "work", "stride", "stride_seconds"), &VividBodyLife::move);
     ClassDB::bind_method(D_METHOD("set_face", "name", "much"), &VividBodyLife::set_face);
     ClassDB::bind_method(D_METHOD("set_blinking", "often"), &VividBodyLife::set_blinking);

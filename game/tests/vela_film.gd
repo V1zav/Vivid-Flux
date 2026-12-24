@@ -316,7 +316,7 @@ func _run() -> void:
 					if what == "halt": Input.action_press(&"move_forward")
 					else: Input.action_release(&"move_forward")
 					await wait(1.3)
-				player.call("start_attack"); var from := Time.get_ticks_usec(); var t := 0.0; var was := {}; var fastest := 0.0; var fast_at := 0.0; var farthest := 0.0; var far_at := 0.0; var slid := {"Right": 0.0, "Left": 0.0}; var n := 0; var turned := 0.0; var hand := Vector3.ZERO; var jerk := 0.0
+				player.call("start_move", &"attack"); var from := Time.get_ticks_usec(); var t := 0.0; var was := {}; var fastest := 0.0; var fast_at := 0.0; var farthest := 0.0; var far_at := 0.0; var slid := {"Right": 0.0, "Left": 0.0}; var n := 0; var turned := 0.0; var hand := Vector3.ZERO; var jerk := 0.0
 				while t < .8:
 					await process_frame; var dt := root.get_process_delta_time(); t += dt
 					if t > .1 and what == "halt": Input.action_release(&"move_forward")
@@ -340,6 +340,22 @@ func _run() -> void:
 			Input.action_release(&"move_forward")
 			if what == "stance": await wait(4.6); print("[FILM] after the stance ", moves.clip); await wait(.8); print("[FILM] .. ", moves.clip)
 			await wait(.6)
+	if "beast" in ask: # the four blows at the dummy of the key L, as the player sees them: out of ease, then on the run
+		let_go(); player.rotation = Vector3.ZERO
+		for blow in [["jab", &"attack", &"", .1], ["hook", &"attack", &"move_left", .35], ["kick", &"trial_kick", &"", 0.0], ["shove", &"trial_shove", &"", .1], ["run_jab", &"attack", &"move_forward", 0.0], ["run_kick", &"trial_kick", &"move_forward", 0.0]]:
+			vela.set("_fists_up", 0.0); player.velocity = Vector3.ZERO; await wait(.5)
+			var press := func(action: StringName, down: bool): var e := InputEventAction.new(); e.action = action; e.pressed = down; Input.parse_input_event(e)
+			press.call(&"debug_dummy", true); press.call(&"debug_dummy", false); await wait(.8)
+			var runs: bool = blow[0].begins_with("run")
+			player.global_position += player.global_basis.z * (4.0 if runs else -blow[3]); await wait(.4)
+			if runs: player.set("speed", 6.0); press.call(blow[2], true); await wait(.55 if blow[0] == "run_jab" else .4)
+			elif blow[2]: press.call(blow[2], true); await process_frame
+			press.call(blow[1], true); press.call(blow[1], false); await process_frame
+			if blow[2] and not runs: press.call(blow[2], false)
+			for n in 16:
+				await shot("beast_%s_%02d" % [blow[0], n])
+				for i in 2 if n < 10 else 8: await process_frame
+			if runs: press.call(blow[2], false); await wait(.5)
 	if "cost" in ask: # what she and the smoothing of edges cost: GPU ms, frames a second
 		let_go(); vela.set("_zoom", 1.6); vela.set("shift", Vector2(.18, .1)); RenderingServer.viewport_set_measure_render_time(root.get_viewport_rid(), true)
 		for m in ["without", "her", "her_smaa", "her_msaa2", "her_msaa4"]:

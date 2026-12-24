@@ -45,6 +45,22 @@ enum Balance { STANDS, STEPS, FALLS };
 float capture_distance(float p_speed, float p_centre_height, float p_gravity);
 Balance balance(float p_speed, const Stance &p_stance, float p_gravity);
 
+// Half the width of the feet along a push. They stand in an ellipse; p_along: cosine between the push and the body.
+float support_along(float p_lengthwise, float p_sideways, float p_along);
+
+// How fast the foot-high pendulum above comes to rest over the foot it put out: its speed goes as e^(-rate t),
+// and all it still travels is the capture distance.
+float settle_rate(float p_centre_height, float p_gravity);
+
+// Speed of a body that goes p_distance in p_time, softly at both ends (the clips are drawn with the same step).
+float step_speed(float p_distance, float p_time, float p_at);
+
+// How far down the fighter bends from the waist, radians, for a limb that ends p_reach ahead and p_rise above
+// the waist to come to a target p_target above it. Up nobody bends: the head and the chest of a person are in reach.
+constexpr float WAIST = 1.0f;    // m above the ground
+constexpr float MOST_BENT = 0.52f;
+float bend_to(float p_reach, float p_rise, float p_target);
+
 } // namespace vivid_strike
 
 #endif // VIVID_STRIKE_H

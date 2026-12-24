@@ -11,6 +11,9 @@
 #include "../../core/vivid_settings.h"
 #include "../../data/resources/vivid_biome_data.h"
 
+#include "../enemy/vivid_enemy.h"
+
+#include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -58,6 +61,7 @@ void VividPlayerDebug::handle_input(const Ref<InputEvent> &p_event) {
     namespace act = vivid_input;
     if (p_event->is_action_pressed(act::DEBUG_WEATHER)) _next_weather();
     else if (p_event->is_action_pressed(act::DEBUG_GRAVITY)) _spawn_gravity_zone();
+    else if (p_event->is_action_pressed(act::DEBUG_DUMMY)) _place_dummy();
     else if (p_event->is_action_pressed(act::DEBUG_HUD)) set_hud_mode((hud_mode + 1) % HUD_MODE_COUNT);
     else if (p_event->is_action_pressed(act::DEBUG_TP_PLAINS)) _teleport_to_nearest_biome(0);
     else if (p_event->is_action_pressed(act::DEBUG_TP_HILLS)) _teleport_to_nearest_biome(1);
@@ -176,7 +180,7 @@ void VividPlayerDebug::update(double delta) {
               + key_label(act::DEBUG_UNSTUCK) + "]Unstuck [" + key_label(act::DEBUG_HUD) + "]HUD";
         text += "\n[" + key_label(act::DEBUG_CARVE) + "]Carve sphere r4  [" + key_label(act::DEBUG_CUT) + "]Blade cut  [" + key_label(act::DEBUG_FELL_FLAT) + "]Fell flat  [" + key_label(act::DEBUG_FELL_SLANT) + "]Fell slanted  [" + key_label(act::DEBUG_REWIND) + "]Rewind the last blow (+" + key_label(act::SPRINT) + ": all)";
         text += "\n[" + key_label(act::DEBUG_FLY) + "]Observer" + (player.is_observer() ? " ON, wheel = speed " + String::num(player.get_observer_speed(), 0) : String(""))
-              + "  [" + key_label(act::DEBUG_GRAVITY) + "]Gravity bubble  [" + key_label(act::DEBUG_WEATHER) + "]Weather  ["
+              + "  [" + key_label(act::DEBUG_DUMMY) + "]Dummy beast  [" + key_label(act::DEBUG_GRAVITY) + "]Gravity bubble  [" + key_label(act::DEBUG_WEATHER) + "]Weather  ["
               + key_label(act::TOGGLE_FULLSCREEN) + "]Fullscreen  [" + key_label(act::TOGGLE_MOUSE) + "]Settings";
     }
 
@@ -195,6 +199,22 @@ void VividPlayerDebug::_spawn_gravity_zone() {
     zone->set_lifetime(12.0f);
     zone->set_position(player.get_global_position() - player.get_global_transform().basis.get_column(2) * 10.0f);
     scene->add_child(zone);
+}
+
+// A beast that only stands and takes blows, two metres ahead with its face to the player. One at a time.
+void VividPlayerDebug::_place_dummy() {
+    Node *scene = player.get_parent();
+    if (!scene) return;
+    if (Node *old = Object::cast_to<Node>(ObjectDB::get_instance(dummy_id))) old->queue_free();
+    VividEnemy *dummy = memnew(VividEnemy);
+    dummy->set_data(ResourceLoader::get_singleton()->load("res://resources/enemies/inugami.tres"));
+    dummy->set_enable_attack(false);
+    dummy->set_max_hp(100000.0f);
+    const Transform3D at = player.get_global_transform();
+    const Vector3 up = player.get_up_direction(), ahead = -at.basis.get_column(2);
+    dummy->set_transform(Transform3D(Basis::looking_at(-ahead, up), at.origin + ahead * 2.0f + up * 0.3f));
+    scene->add_child(dummy);
+    dummy_id = dummy->get_instance_id();
 }
 
 // By the clock → clear → rain → snow → by the clock.

@@ -1,5 +1,12 @@
 [gd_resource type="VividMove" format=3]
 
+[sub_resource type="Curve3D" id="limb"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 0, 0, 0, 0.0179, 1.3255, -0.4359, 0, 0, 0, 0, 0, 0, 0.0348, 1.3365, -0.4873, 0, 0, 0, 0, 0, 0, 0.0441, 1.3394, -0.5818, 0, 0, 0, 0, 0, 0, 0.0242, 1.323, -0.6725, 0, 0, 0, 0, 0, 0, -0.0059, 1.3073, -0.7096, 0, 0, 0, 0, 0, 0, -0.002, 1.3045, -0.715, 0, 0, 0, 0, 0, 0, 0.0117, 1.2963, -0.6999),
+"tilts": PackedFloat32Array(0, 0, 0, 0, 0, 0, 0)
+}
+point_count = 7
+
 [resource]
 display_name = "Jab"
 nature = 0
@@ -13,3 +20,5 @@ clip = &"jab"
 windup_time = 0.11
 strike_time = 0.055
 recovery_time = 0.305
+limb_path = SubResource("limb")
+limb_radius = 0.09

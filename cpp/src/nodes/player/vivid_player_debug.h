@@ -41,6 +41,8 @@ private:
 
     VividTerrainManager *_terrain() const; // do not keep between frames
     void _spawn_gravity_zone();
+    void _place_dummy();
+    uint64_t dummy_id = 0;
     void _next_weather();
     void _teleport_to_origin();
     void _unstuck();

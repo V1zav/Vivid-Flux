@@ -1,5 +1,12 @@
 [gd_resource type="VividMove" format=3]
 
+[sub_resource type="Curve3D" id="limb"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 0, 0, 0, 0.4018, 0.6219, -0.5859, 0, 0, 0, 0, 0, 0, 0.3655, 0.6872, -0.7125, 0, 0, 0, 0, 0, 0, 0.313, 0.7483, -0.8229, 0, 0, 0, 0, 0, 0, 0.2455, 0.8003, -0.9197, 0, 0, 0, 0, 0, 0, 0.1602, 0.8449, -1.0045, 0, 0, 0, 0, 0, 0, 0.0612, 0.8824, -1.0726, 0, 0, 0, 0, 0, 0, -0.043, 0.9118, -1.1171, 0, 0, 0, 0, 0, 0, -0.1322, 0.9293, -1.1354, 0, 0, 0, 0, 0, 0, -0.2057, 0.937, -1.1369, 0, 0, 0, 0, 0, 0, -0.2678, 0.9349, -1.1276),
+"tilts": PackedFloat32Array(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+point_count = 10
+
 [resource]
 display_name = "Roundhouse"
 nature = 1
@@ -10,3 +17,10 @@ likes = 6
 mass = 4.0
 speed = 12.0
 contact_time = 0.012
+clip = &"kick"
+windup_time = 0.22
+strike_time = 0.1
+recovery_time = 0.53
+limb_path = SubResource("limb")
+limb_radius = 0.16
+plants = true

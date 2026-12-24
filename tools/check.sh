@@ -88,7 +88,8 @@ if [ $SMOKE = 1 ]; then
   for m in lab land; do
     godot --fixed-fps 60 -s res://tests/enemy_smoke.gd -- $m settings=user://smoke_settings.cfg >> "$OUT/enemy.txt" 2>&1 || fail "smoke enemies $m (contract, ways, budget / far ones on the land)" enemy
   done
+  godot --fixed-fps 60 -s res://tests/strike_smoke.gd >> "$OUT/enemy.txt" 2>&1 || fail "smoke strikes (who is hit, how far the beast goes)" enemy
   grep -q "SCRIPT ERROR" "$OUT/enemy.txt" && fail "smoke enemies: GDScript runtime error" enemy
-  echo "ok   enemies ($(grep -c "ENEMY PASS" "$OUT/enemy.txt") checks)"
+  echo "ok   enemies ($(grep -cE "(ENEMY|STRIKE) PASS" "$OUT/enemy.txt") checks, strikes among them)"
 fi
 echo "ALL GREEN"

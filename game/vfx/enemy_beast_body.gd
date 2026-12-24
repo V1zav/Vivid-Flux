@@ -6,6 +6,9 @@ extends Node3D
 
 const DANGER := Color(1.0, 0.22, 0.12)
 const BODY_LAYER := 1 << 1 # visual layer of enemy bodies: the strip must not paint them
+const SHOULDER := 0.9 # m: what sways is up there
+const FALLS_IN := 0.38 # s, a fall from its height
+const GETS_UP_IN := 0.6
 const SHADER := preload("res://vfx/enemy_beast.gdshader")
 
 static var _mesh: ArrayMesh
@@ -22,6 +25,11 @@ var _tween: Tween
 var _now := {} # shader parameters as last set
 var _was := 0.0
 var _moving := 0.0
+var _hit: Node3D # its shape for blows, goes over with it
+var _sway := Vector3.ZERO # which way and how far a push tips it, radians, in its own axes
+var _fallen := 0.0 # 0 stands .. 1 lies on its side
+var _side := 1.0 # which one
+var _rises := 0.0 # seconds left until it begins to get up
 
 func _ready() -> void:
 	_enemy = get_parent() as VividEnemy
@@ -37,6 +45,7 @@ func _ready() -> void:
 	_look.extra_cull_margin = 0.5
 	_look.visibility_range_end = 160.0
 	add_child(_look)
+	_hit = get_node_or_null(^"Hit")
 	_set_look(&"glow_color", glow_color)
 	if _enemy == null:
 		return
@@ -47,6 +56,7 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	if _enemy == null:
 		return
+	_tip(delta)
 	var walked := _enemy.get_travel()
 	if walked == _was and _moving == 0.0:
 		return
@@ -55,6 +65,25 @@ func _process(delta: float) -> void:
 	_moving = move_toward(_moving, clampf(speed / 5.0, 0.0, 1.0), delta * 6.0)
 	_set_look(&"gait", walked)
 	_set_look(&"moving", _moving)
+
+## A push tips it over its feet; if they do not hold, it goes down on the side it was pushed to.
+func _tip(delta: float) -> void:
+	var reel := global_basis.orthonormalized().inverse() * _enemy.get_reel()
+	var tilt := atan(_enemy.get_sway() / SHOULDER)
+	var wanted := Vector3(reel.z, 0.0, -reel.x).normalized() * minf(tilt, 0.45) if tilt > 0.002 else Vector3.ZERO
+	_sway = _sway.lerp(wanted, 1.0 - exp(-18.0 * delta))
+	if _enemy.get_state() == VividEnemy.STATE_DOWN:
+		_rises -= delta
+		_fallen = move_toward(_fallen, 1.0 if _rises > 0.0 else 0.0, delta / (FALLS_IN if _rises > 0.0 else GETS_UP_IN))
+	else:
+		_fallen = move_toward(_fallen, 0.0, delta / GETS_UP_IN)
+	var over := _fallen * _fallen if _rises > 0.0 else smoothstep(0.0, 1.0, _fallen) # falls ever faster
+	var at := Transform3D(Basis(Vector3(0, 0, 1), -_side * over * 1.5), Vector3(-_side * 0.35, 0.24, 0.0) * over)
+	if _sway.length_squared() > 1e-6:
+		at = Transform3D(Basis(_sway.normalized(), _sway.length() * (1.0 - over)), Vector3.ZERO) * at
+	if _hit:
+		_hit.transform = at
+	_look.transform = at.scaled_local(Vector3.ONE * size)
 
 func _set_look(what: StringName, value: Variant) -> void:
 	_now[what] = value
@@ -96,6 +125,17 @@ func _on_state(state: int, duration: float) -> void:
 			_to(&"stretch", 0.0, 0.15)
 			_to(&"crouch", 0.7, 0.2)
 			_to(&"heat", 0.05, 0.2)
+		VividEnemy.STATE_STAGGER: # its feet look for the ground
+			_to(&"crouch", 0.35, 0.1)
+			_to(&"stretch", 0.0, 0.1)
+			_to(&"heat", 0.3, 0.2)
+		VividEnemy.STATE_DOWN:
+			_rises = duration - GETS_UP_IN
+			var pushed := global_basis.x.dot(_enemy.get_reel())
+			if absf(pushed) > 0.05: _side = signf(pushed)
+			_to(&"crouch", 0.0, 0.1)
+			_to(&"stretch", 0.0, 0.1)
+			_to(&"heat", 0.1, 0.2)
 		VividEnemy.STATE_DYING:
 			_set_look(&"wounds", 1.0)
 			_to(&"heat", 2.0, time * 0.3)

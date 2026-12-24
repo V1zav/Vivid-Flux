@@ -9,6 +9,7 @@
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/input_map.hpp>
+#include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/audio_server.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
@@ -23,6 +24,8 @@
 #include "../data/resources/vivid_landform.h"
 #include "../data/resources/vivid_move.h"
 #include "../nodes/combat/vivid_strike.h"
+#include "../nodes/combat/vivid_strike_sound.h"
+#include "../data/resources/vivid_enemy_data.h"
 #include "../nodes/world/vivid_weather.h"
 #include "../nodes/character/vivid_gaze.h"
 #include "../nodes/character/vivid_life.h"
@@ -1497,6 +1500,60 @@ void test_combat_moves() {
     check(distinct && moves.size() == 15, "combat.every_move_has_its_own_input");
 }
 
+// The body that is pushed, walks and bends: pure formulas with answers known beforehand.
+void test_combat_body() {
+    using namespace vivid_strike;
+    char buf[128];
+    const auto near = [](float a, float b, float tolerance) { return std::abs(a - b) <= tolerance; };
+    check(near(support_along(0.3f, 0.2f, 1.0f), 0.3f, 1e-4f) && near(support_along(0.3f, 0.2f, 0.0f), 0.2f, 1e-4f) &&
+              near(support_along(0.3f, 0.2f, 0.70711f), 0.2353f, 1e-3f), "combat.feet_are_an_ellipse");
+    // A body that stumbles goes the capture distance and no farther.
+    float v = 2.25f, x = 0.0f;
+    for (int i = 0; i < 6000; i++) { x += v * 1e-3f; v *= std::exp(-settle_rate(0.55f, EARTH) * 1e-3f); }
+    std::snprintf(buf, sizeof(buf), "%.3f m, capture point %.3f", x, capture_distance(2.25f, 0.55f, EARTH));
+    check(near(x, capture_distance(2.25f, 0.55f, EARTH), 0.005f), "combat.stumble_ends_over_the_foot", buf);
+    float walked = 0.0f, most = 0.0f;
+    for (int i = 0; i < 30; i++) { const float s = step_speed(0.34f, 0.5f, i / 60.0f); walked += s / 60.0f; most = std::max(most, s); }
+    check(near(walked, 0.34f, 0.002f) && near(most, 1.5f * 0.34f / 0.5f, 1e-3f) && step_speed(0.34f, 0.5f, 0.6f) == 0.0f, "combat.step_goes_its_distance");
+    // The end of a limb turned by the bend comes to the height that was asked for.
+    const float reach = 0.71f, up = 0.31f, b = bend_to(reach, up, 0.1f), r = std::sqrt(reach * reach + up * up), a = std::atan2(up, reach) - b;
+    check(near(std::atan2(0.1f, reach), a, 1e-4f) && r * std::sin(a) < 0.12f && bend_to(reach, up, 0.8f) == 0.0f && bend_to(reach, up, -5.0f) == MOST_BENT,
+          "combat.bends_to_a_low_target");
+
+    // The beast of the game is the beast of the tables; from the side a shove it did not expect throws it down.
+    const Ref<VividEnemyData> beast = ResourceLoader::get_singleton()->load("res://resources/enemies/inugami.tres");
+    const float caught = shove(400.0f, 0.3f, 0.1f, BEAST_MASS, EARTH) / BEAST_MASS;
+    const Stance side = { beast->get_centre_height(), support_along(beast->get_support(), beast->get_support_side(), 0.0f), beast->get_step() };
+    check(beast->get_mass() == BEAST_MASS && beast->get_centre_height() == BEAST.centre_height && beast->get_support() == BEAST.support && beast->get_step() == BEAST.step &&
+              balance(caught, BEAST, EARTH) == STEPS && balance(caught, side, EARTH) == FALLS, "combat.shove_from_the_side_throws_down");
+
+    // LIMB-PATH: the moves carry what the clips of today show. Else: python tools/moves_from_vela.py
+    const Dictionary vela = JSON::parse_string(FileAccess::get_file_as_string("res://characters/vela/vela.json"));
+    const Dictionary paths = vela["strike_path"], marks = vela["strike_s"], travels = vela["travel"];
+    for (const char *file : { "01_jab", "05_hook", "11_roundhouse", "13_shove" }) {
+        const Ref<VividMove> m = ResourceLoader::get_singleton()->load(String("res://resources/moves/") + file + ".tres");
+        const Array path = paths.get(m->get_clip(), Array()), mark = marks.get(m->get_clip(), Array()), travel = travels.get(m->get_clip(), Array());
+        bool same = m->get_limb_path().is_valid() && path.size() > 2 && path.size() == m->get_limb_path()->get_point_count() && mark.size() == 3;
+        for (int i = 0; same && i < path.size(); i++) {
+            const Array p = path[i];
+            same = m->get_limb_path()->get_point_position(i).distance_to(Vector3(p[0], p[1], p[2])) < 1e-3f;
+        }
+        same = same && near(m->get_windup_time(), mark[0], 1e-3f) && near(m->get_windup_time() + m->get_strike_time(), mark[1], 1e-3f) &&
+               near(m->get_windup_time() + m->get_strike_time() + m->get_recovery_time(), mark[2], 1e-3f) &&
+               near(m->get_step_distance(), travel.size() == 2 ? (float)travel[0] : 0.0f, 1e-3f) && near(m->get_step_time(), travel.size() == 2 ? (float)travel[1] : 0.0f, 1e-3f);
+        check(same, "combat.moves_agree_with_the_clips", file);
+    }
+
+    // A long soft contact is duller than a short one, and nothing begins or ends with a click.
+    using namespace vivid_strike_sound;
+    const std::vector<int16_t> blow = bake(BLOW), push = bake(PUSH), swing = bake(SWING);
+    const float b_low = share_below(blow, 150.0f), p_low = share_below(push, 150.0f), s_low = share_below(swing, 150.0f);
+    std::snprintf(buf, sizeof(buf), "below 150 Hz: blow %.2f push %.2f swing %.2f", b_low, p_low, s_low);
+    bool clean = true;
+    for (const auto *w : { &blow, &push, &swing }) clean = clean && std::abs(w->front()) < 3000 && std::abs(w->back()) < 300;
+    check(p_low > b_low && b_low > s_low && s_low < 0.1f && clean, "combat.sound_of_a_blow", buf);
+}
+
 // ---- life: breath, blinks and lean of a character against measured people and Newton.
 
 void test_life() {
@@ -2201,6 +2258,7 @@ int VividSelfTest::run() {
     test_combat_strike();
     test_combat_balance();
     test_combat_moves();
+    test_combat_body();
     test_hydrology();
     test_water_settles();
     test_water_bodies();

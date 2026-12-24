@@ -2,6 +2,7 @@
 #include "../../core/vivid_fluid.h"
 #include "vivid_enemy_director.h"
 #include "vivid_enemy_path.h"
+#include "../combat/vivid_strike.h"
 #include "../terrain/vivid_terrain_manager.h"
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_physics_layers.h"
@@ -11,6 +12,7 @@
 #include <godot_cpp/classes/capsule_shape3d.hpp>
 #include <godot_cpp/classes/collision_shape3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/geometry3d.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/physics_direct_space_state3d.hpp>
 #include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
@@ -36,6 +38,8 @@ constexpr float HEARING = 0.4f;       // share of aggro_range where walls do not
 constexpr float DEATH_TIME = 0.7f;    // for the body to fall apart
 constexpr float HOP_HEIGHT = 1.5f;    // it jumps over what is lower than this
 constexpr float WANDER_RADIUS = 12.0f;
+constexpr float STAGGER_TIME = 0.7f;  // until it stands again: three times what its pendulum needs (settle_rate)
+constexpr float DOWN_TIME = 1.9f;     // falls, lies, gets up
 constexpr float FAR_SLOPE = 1.2f;     // rise per metre a far enemy walks up (about 50 degrees)
 
 Vector3 planar(const Vector3 &p_v, const Vector3 &p_up) { return p_v - p_up * p_v.dot(p_up); }
@@ -53,6 +57,9 @@ VividEnemy::~VividEnemy() {}
 
 void VividEnemy::_bind_methods() {
     ClassDB::bind_method(D_METHOD("take_damage", "amount", "source"), &VividEnemy::take_damage);
+    ClassDB::bind_method(D_METHOD("take_strike", "impulse", "seconds", "hurt", "source"), &VividEnemy::take_strike);
+    ClassDB::bind_method(D_METHOD("get_reel"), &VividEnemy::get_reel);
+    ClassDB::bind_method(D_METHOD("get_sway"), &VividEnemy::get_sway);
     ClassDB::bind_method(D_METHOD("get_hp"), &VividEnemy::get_hp);
     ClassDB::bind_method(D_METHOD("get_state"), &VividEnemy::get_state);
     ClassDB::bind_method(D_METHOD("is_far"), &VividEnemy::is_far);
@@ -100,6 +107,8 @@ void VividEnemy::_bind_methods() {
     BIND_ENUM_CONSTANT(STATE_RECOVERY);
     BIND_ENUM_CONSTANT(STATE_DYING);
     BIND_ENUM_CONSTANT(STATE_ASLEEP);
+    BIND_ENUM_CONSTANT(STATE_STAGGER);
+    BIND_ENUM_CONSTANT(STATE_DOWN);
     BIND_ENUM_CONSTANT(ROLE_GUARDIAN);
     BIND_ENUM_CONSTANT(ROLE_PATROL);
     BIND_ENUM_CONSTANT(ROLE_AMBUSH);
@@ -185,6 +194,16 @@ void VividEnemy::_build() {
     if (body) {
         body->set_name("Body");
         add_child(body);
+        const TypedArray<Node> areas = body->find_children("*", "Area3D", true, false);
+        for (int i = 0; i < areas.size(); i++) {
+            const TypedArray<Node> shapes = Object::cast_to<Node>(areas[i])->find_children("*", "CollisionShape3D", true, false);
+            for (int k = 0; k < shapes.size(); k++) {
+                CollisionShape3D *node = Object::cast_to<CollisionShape3D>(shapes[k]);
+                const Ref<CapsuleShape3D> cap = node->get_shape();
+                if (cap.is_valid()) parts.push_back({ node, MAX(0.0f, cap->get_height() * 0.5f - cap->get_radius()), cap->get_radius() });
+                else VIVID_ERR("[ENEMY] a hitbox must be made of capsules: ", node->get_name());
+            }
+        }
     }
 }
 
@@ -195,7 +214,8 @@ void VividEnemy::wake(const Vector3 &p_at, int p_role, VividEnemyDirector *p_dir
     hp = max_hp;
     cooldown = stuck_time = air_time = 0.0f;
     going_home = false;
-    wish = last_way = Vector3();
+    wish = last_way = reel = Vector3();
+    press_time = 0.0f;
     up = Vector3(0, 1, 0);
     heading = Vector3(1, 0, 0).rotated(up, _roll() * (float)Math_TAU);
     set_velocity(Vector3());
@@ -248,6 +268,71 @@ void VividEnemy::take_damage(float amount, Object *source) {
         going_home = false;
         _enter(STATE_CHASE);
         if (VividEnemyDirector *director = _director()) director->alarm(this);
+    }
+}
+
+Vector3 VividEnemy::aim_point(const Vector3 &p_from, float &r_radius) const {
+    r_radius = data.is_valid() ? data->get_body_radius() : 0.5f;
+    const float height = data.is_valid() ? data->get_body_height() : 1.8f;
+    const Vector3 feet = get_global_position();
+    Vector3 best = Geometry3D::get_singleton()->get_closest_point_to_segment(p_from, feet + up * MIN(r_radius, height * 0.5f), feet + up * MAX(height - r_radius, height * 0.5f));
+    float nearest = 1e9f;
+    for (const Part &part : parts) {
+        const Transform3D t = part.node->get_global_transform();
+        const Vector3 end = t.basis.get_column(1).normalized() * part.half;
+        const Vector3 at = Geometry3D::get_singleton()->get_closest_point_to_segment(p_from, t.origin - end, t.origin + end);
+        const float away = at.distance_to(p_from) - part.radius;
+        if (away >= nearest) continue;
+        nearest = away;
+        best = at;
+        r_radius = part.radius;
+    }
+    return best;
+}
+
+float VividEnemy::get_sway() const {
+    return reel.length() / vivid_strike::settle_rate(_kind()->get_centre_height(), get_gravity().length());
+}
+
+float VividEnemy::brace_against(const Vector3 &p_from) const {
+    if (state == STATE_STAGGER || state == STATE_DOWN || state == STATE_RECOVERY || state == STATE_ATTACK) return 0.1f;
+    const Vector3 to = planar(p_from - get_global_position(), up);
+    if (to.length_squared() > 1e-4f && heading.dot(to.normalized()) < 0.3f) return 0.1f; // from behind, from the side
+    return state == STATE_TELEGRAPH ? 1.0f : 0.5f;
+}
+
+int VividEnemy::take_strike(const Vector3 &p_impulse, float p_seconds, float p_hurt, Object *p_source) {
+    using namespace vivid_strike;
+    if (!can_be_struck()) return STANDS;
+    const VividEnemyData *kind = _kind();
+    const Vector3 gains = planar(p_impulse, up) / kind->get_mass(), all = reel + gains;
+    const float speed = all.length();
+    const Stance stance{ kind->get_centre_height(),
+                         support_along(kind->get_support(), kind->get_support_side(), speed > 1e-4f ? heading.dot(all / speed) : 1.0f), kind->get_step() };
+    const Balance ends = state == STATE_DOWN ? FALLS : balance(speed, stance, get_gravity().length());
+    if (p_seconds > 0.0f) {
+        press = gains / p_seconds;
+        press_time = p_seconds;
+    } else {
+        reel = all;
+    }
+    take_damage(p_hurt, p_source);
+    if (hp <= 0.0f || far_mode || state == STATE_DOWN) return ends;
+    if (ends == STANDS) set_velocity(get_velocity() + (p_seconds > 0.0f ? Vector3() : gains)); // its feet take it back at once
+    else _enter(ends == FALLS ? STATE_DOWN : STATE_STAGGER, ends == FALLS ? DOWN_TIME : STAGGER_TIME + p_seconds); // and whatever it was about to do is over
+    return ends;
+}
+
+// The pendulum over the foot it put out: all the way it goes is the capture distance. Lying it slides.
+void VividEnemy::_reel(float p_delta, float p_gravity) {
+    if (press_time > 0.0f) {
+        reel += press * MIN(p_delta, press_time);
+        press_time -= p_delta;
+    } else if (state == STATE_DOWN) {
+        reel = reel.move_toward(Vector3(), vivid_strike::GRIP * p_gravity * p_delta);
+    } else {
+        reel *= std::exp(-vivid_strike::settle_rate(_kind()->get_centre_height(), p_gravity) * p_delta);
+        if (reel.length_squared() < 1e-4f) reel = Vector3();
     }
 }
 
@@ -468,6 +553,10 @@ void VividEnemy::_run_attack(Node3D *p_player, float p_delta) {
             }
             if (state_timer <= 0.0f) _enter(STATE_RECOVERY, kind->get_recovery_time());
             break;
+        case STATE_STAGGER:
+        case STATE_DOWN:
+            if (state_timer <= 0.0f) _enter(enable_attack ? STATE_CHASE : STATE_IDLE);
+            break;
         case STATE_RECOVERY:
             if (state_timer <= 0.0f) {
                 cooldown = kind->get_attack_cooldown();
@@ -479,7 +568,7 @@ void VividEnemy::_run_attack(Node3D *p_player, float p_delta) {
 }
 
 void VividEnemy::_near_tick(float p_delta) {
-    const bool still = state == STATE_IDLE && wish == Vector3() && air_time == 0.0f && get_velocity().length_squared() < 0.05f;
+    const bool still = state == STATE_IDLE && wish == Vector3() && reel == Vector3() && press_time <= 0.0f && air_time == 0.0f && get_velocity().length_squared() < 0.05f;
     if (still && tick % 10 != 0) return; // stands: looks now and then whether the ground is still there
 
     const Vector3 pull = get_gravity(); // world + any gravity zone (GRAVITY)
@@ -502,7 +591,10 @@ void VividEnemy::_near_tick(float p_delta) {
     rise = floor && rise <= 0.0f ? -0.1f : rise + pull.dot(up) * p_delta;
     air_time = floor ? 0.0f : air_time + p_delta;
 
-    if (state == STATE_ATTACK) {
+    _reel(p_delta, pull.length());
+    if (state == STATE_STAGGER || state == STATE_DOWN) {
+        along = reel; // its own run is lost in the stumble
+    } else if (state == STATE_ATTACK) {
         along = heading * (_kind()->get_lunge_distance() / _kind()->get_lunge_time());
     } else {
         const bool walks = state == STATE_IDLE || state == STATE_CHASE;

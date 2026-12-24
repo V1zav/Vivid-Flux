@@ -36,6 +36,9 @@ extern const char *const ATTACK, *const CAST, *const CAST_WALL, *const CYCLE_ELE
 extern const char *const PLACE_UP, *const PLACE_DOWN;
 extern const char *const INTERACT, *const EXTRACT, *const ABORT_RUN, *const TOGGLE_MOUSE,
     *const TOGGLE_FULLSCREEN;
+// Until the controls of the moves are built (COMBAT_PLAN, stage 3): `kick` and `shove` keep their names
+// free for then, or the bindings of today would stay in the settings of whoever has run this.
+extern const char *const TRIAL_KICK, *const TRIAL_SHOVE, *const DEBUG_DUMMY;
 extern const char *const DEBUG_HUD, *const DEBUG_TP_PLAINS, *const DEBUG_TP_HILLS,
     *const DEBUG_TP_MOUNTAINS, *const DEBUG_TP_ORIGIN, *const DEBUG_UNSTUCK,
     *const DEBUG_CARVE, *const DEBUG_CUT, *const DEBUG_FLY, *const FLY_DOWN, *const DEBUG_GRAVITY,

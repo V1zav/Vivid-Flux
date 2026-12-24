@@ -22,6 +22,13 @@ class VividEnemyData : public Resource {
     float max_hp = 30.0f;
     float body_radius = 0.45f;
     float body_height = 1.2f;
+    // How it stands against a push (COMBAT 8): height of the centre of mass, from under it to the edge of the
+    // feet along the body and across, how far a foot can be put out in time.
+    float mass = 35.0f;
+    float centre_height = 0.55f;
+    float support = 0.3f;
+    float support_side = 0.2f;
+    float step = 0.5f;
     float move_speed = 3.5f;
     float turn_speed = 540.0f;
     float aggro_range = 18.0f; // notices the player: in sight, or closer than 0.4 of it
@@ -56,6 +63,16 @@ public:
     float get_body_radius() const { return body_radius; }
     void set_body_height(float p_v) { body_height = p_v < 0.2f ? 0.2f : p_v; }
     float get_body_height() const { return body_height; }
+    void set_mass(float p_v) { mass = p_v < 1.0f ? 1.0f : p_v; }
+    float get_mass() const { return mass; }
+    void set_centre_height(float p_v) { centre_height = p_v < 0.05f ? 0.05f : p_v; }
+    float get_centre_height() const { return centre_height; }
+    void set_support(float p_v) { support = p_v < 0.0f ? 0.0f : p_v; }
+    float get_support() const { return support; }
+    void set_support_side(float p_v) { support_side = p_v < 0.0f ? 0.0f : p_v; }
+    float get_support_side() const { return support_side; }
+    void set_step(float p_v) { step = p_v < 0.0f ? 0.0f : p_v; }
+    float get_step() const { return step; }
     void set_move_speed(float p_v) { move_speed = p_v < 0.0f ? 0.0f : p_v; }
     float get_move_speed() const { return move_speed; }
     void set_turn_speed(float p_v) { turn_speed = p_v < 30.0f ? 30.0f : p_v; }

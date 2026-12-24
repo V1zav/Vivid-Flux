@@ -87,12 +87,17 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_is_dashing"), &VividPlayer::get_is_dashing);
     ClassDB::bind_method(D_METHOD("is_invulnerable"), &VividPlayer::is_invulnerable);
 
-    ClassDB::bind_method(D_METHOD("start_attack"), &VividPlayer::start_attack);
+    ClassDB::bind_method(D_METHOD("start_move", "action"), &VividPlayer::start_move);
+    ClassDB::bind_method(D_METHOD("get_strike_way"), &VividPlayer::get_strike_way);
+    ClassDB::bind_method(D_METHOD("get_strike_step"), &VividPlayer::get_strike_step);
+    ClassDB::bind_method(D_METHOD("get_strike_bend"), &VividPlayer::get_strike_bend);
     ClassDB::bind_method(D_METHOD("take_damage", "amount", "source"), &VividPlayer::take_damage);
     ClassDB::bind_method(D_METHOD("get_hp"), &VividPlayer::get_hp);
     ClassDB::bind_method(D_METHOD("get_max_hp"), &VividPlayer::get_max_hp);
     ADD_SIGNAL(MethodInfo("player_damaged", PropertyInfo(Variant::FLOAT, "amount"), PropertyInfo(Variant::FLOAT, "hp")));
     ADD_SIGNAL(MethodInfo("player_died"));
+    // The limb met somebody or a wall (push is zero then). balance: how the target stands, vivid_strike::Balance.
+    ADD_SIGNAL(MethodInfo("strike_landed", PropertyInfo(Variant::OBJECT, "move", PROPERTY_HINT_RESOURCE_TYPE, "VividMove"), PropertyInfo(Variant::VECTOR3, "at"), PropertyInfo(Variant::VECTOR3, "push"), PropertyInfo(Variant::INT, "balance")));
     ADD_SIGNAL(MethodInfo("strike_started", PropertyInfo(Variant::OBJECT, "move", PROPERTY_HINT_RESOURCE_TYPE, "VividMove")));
 
     ClassDB::bind_method(D_METHOD("cast_magic"), &VividPlayer::cast_magic);
@@ -274,6 +279,8 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     // Edge-triggered actions (is_action_pressed without echo: one fire per press).
     if (event->is_action_pressed(act::DEBUG_FLY)) set_observer(!observer);
     else if (event->is_action_pressed(act::ATTACK)) _press_command(CMD_ATTACK);
+    else if (event->is_action_pressed(act::TRIAL_KICK)) _press_command(CMD_KICK);
+    else if (event->is_action_pressed(act::TRIAL_SHOVE)) _press_command(CMD_SHOVE);
     else if (event->is_action_pressed(act::CAST)) _press_command(CMD_CAST);
     else if (event->is_action_pressed(act::INTERACT)) _try_interact();          // pick up loot / POI
     else if (event->is_action_pressed(act::CAST_WALL)) magic.aim_wall(); // cast on release
@@ -306,7 +313,7 @@ void VividPlayer::_physics_process(double delta) {
     }
     if (observer) {
         _move_observer(input_dir, delta);
-        melee.update(delta); // or a strike and the overload freeze where they were
+        melee.update(delta, _sole(), up); // or a strike and the overload freeze where they were
         magic.update(delta);
         _update_buffer(delta);
         debug.update(delta);
@@ -372,6 +379,11 @@ void VividPlayer::_physics_process(double delta) {
         is_dashing = false;
     }
 
+    const Vector3 recoil = melee.take_recoil();
+    if (!grounded) slide += recoil / BODY_MASS; // on the ground her feet take it
+    const Vector3 step = is_dashing ? Vector3() : melee.get_way() * melee.step_speed();
+    slide -= strike_step; // the walk alone
+    strike_step = step;
     if (is_dashing) {
         // Dash overrides horizontal control with a fixed burst (gravity/jump still apply via `rise`).
         slide = dash_dir * dash_speed;
@@ -382,8 +394,12 @@ void VividPlayer::_physics_process(double delta) {
 
         // Интерполяция движения (Lerp)
         float accel = grounded ? 10.0f : (swims ? 4.0f : 3.0f);
+        if (melee.holds_feet()) { // a kick stands on one leg, a shove walks by itself
+            move_speed = 0.0f;
+            if (grounded) accel = 20.0f;
+        }
         const Vector3 stream = water.flow * vivid_fluid::carried(sunk);
-        slide = slide.lerp(direction * move_speed + stream, MIN(1.0f, accel * (float)delta));
+        slide = slide.lerp(direction * move_speed + stream, MIN(1.0f, accel * (float)delta)) + step;
     }
 
     if (over_crack && rise < 0.0f) rise = 0.0f;
@@ -396,7 +412,7 @@ void VividPlayer::_physics_process(double delta) {
         }
     _update_footsteps(delta);
 
-    melee.update(delta);
+    melee.update(delta, _sole(), up);
     magic.update(delta);
     _update_buffer(delta); // after the timers it waits for
 
@@ -616,7 +632,9 @@ bool VividPlayer::start_dash() {
 
 bool VividPlayer::_try_command(int p_command) {
     switch (p_command) {
-        case CMD_ATTACK: return start_attack();
+        case CMD_ATTACK: return start_move("attack");
+        case CMD_KICK: return start_move("kick");
+        case CMD_SHOVE: return start_move("shove");
         case CMD_CAST: return cast_magic();
         case CMD_WALL: return cast_wall();
         case CMD_DASH: return start_dash();
@@ -640,8 +658,12 @@ void VividPlayer::_update_buffer(double delta) {
     if (_try_command(buffered_command) || buffer_timer <= 0.0f) buffered_command = CMD_NONE;
 }
 
-bool VividPlayer::start_attack() {
-    if (!melee.start()) return false;
+bool VividPlayer::start_move(const StringName &p_action) {
+    namespace act = vivid_input;
+    // The key held with the button chooses the move: left or right goes before ahead or back.
+    const Vector2 held = is_ui_open() ? Vector2() : Input::get_singleton()->get_vector(act::MOVE_LEFT, act::MOVE_RIGHT, act::MOVE_FORWARD, act::MOVE_BACK);
+    const int direction = std::fabs(held.x) > 0.3f ? VividMove::SIDE : held.y < -0.3f ? VividMove::FORWARD : held.y > 0.3f ? VividMove::BACK : VividMove::ANY_WAY;
+    if (!melee.start(p_action, direction, _sole(), up)) return false;
     emit_signal("strike_started", melee.get_move());
     return true;
 }

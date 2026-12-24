@@ -69,6 +69,9 @@ private:
     float max_hp = 100.0f;
     float hp = 100.0f;
     VividMelee melee{ *this };
+    Vector3 strike_step; // what the running blow added to the velocity in the last tick
+    static constexpr float BODY_MASS = 70.0f; // kg, the person of COMBAT 8
+    Vector3 _sole() const { return get_global_position() - up * (capsule_shape->get_height() * 0.5f); }
     void _die();
 
     VividSpellcaster magic{ *this };
@@ -77,7 +80,7 @@ private:
 
     // INPUT-BUFFER (VISION §3.6): a command pressed a moment too early (recovery, cooldown) fires on
     // the first tick it can. One slot: the newest press wins.
-    enum Command { CMD_NONE, CMD_ATTACK, CMD_CAST, CMD_WALL, CMD_DASH };
+    enum Command { CMD_NONE, CMD_ATTACK, CMD_CAST, CMD_WALL, CMD_DASH, CMD_KICK, CMD_SHOVE };
     int buffered_command = CMD_NONE;
     float buffer_timer = 0.0f;
     bool _try_command(int p_command);    // true = it happened
@@ -148,7 +151,10 @@ public:
     bool is_invulnerable() const { return is_dashing || observer; }
 
     // Combat
-    bool start_attack();
+    bool start_move(const StringName &p_action); // "attack", "kick", "shove", with the direction that is held
+    Vector3 get_strike_way() const { return melee.get_way(); }
+    Vector3 get_strike_step() const { return strike_step; } // m/s: what the blow walks by itself
+    float get_strike_bend() const { return melee.get_bend(); }
     VividMelee::Phase get_attack_phase() const { return melee.get_phase(); }
     void take_damage(float amount, Object *source);
     float get_hp() const { return hp; }
