@@ -34,6 +34,9 @@
 #include "../nodes/world/vivid_gravity_zone.h"
 #include "../nodes/world/vivid_ground_traces.h"
 #include "../nodes/world/vivid_weather.h"
+#include "../nodes/character/vivid_body_gaze.h"
+#include "../nodes/character/vivid_body_life.h"
+#include "../nodes/character/vivid_body_springs.h"
 #include "../tests/vivid_self_test.h"
 
 
@@ -98,6 +101,11 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     ClassDB::register_class<VividGravityZone>();
     ClassDB::register_class<VividGroundTraces>();
     ClassDB::register_class<VividWeather>();
+
+    // Characters
+    ClassDB::register_class<VividBodySprings>();
+    ClassDB::register_class<VividBodyLife>();
+    ClassDB::register_class<VividBodyGaze>();
 #ifdef VIVID_VERBOSE
     ClassDB::register_class<VividSelfTest>(); // debug-only unit tests (tests/unit_tests.gd)
 #endif

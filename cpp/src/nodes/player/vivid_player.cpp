@@ -459,6 +459,7 @@ void VividPlayer::_move_observer(const Vector2 &p_dir, double delta) {
 }
 
 void VividPlayer::_update_footsteps(double delta) {
+    if (delta <= 0.0) return; // time stands still: get_real_velocity() is 0 / 0 and would stay in step_distance
     if (!(is_on_floor() || over_crack) || is_dashing) return;
     const Vector3 v = get_real_velocity();
     const float pace = v.length();

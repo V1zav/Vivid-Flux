@@ -20,6 +20,9 @@
 #include "../data/resources/vivid_move.h"
 #include "../nodes/combat/vivid_strike.h"
 #include "../nodes/world/vivid_weather.h"
+#include "../nodes/character/vivid_gaze.h"
+#include "../nodes/character/vivid_life.h"
+#include "../nodes/character/vivid_springs.h"
 #include "../data/elements/vivid_spell_filter.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
@@ -1311,6 +1314,330 @@ void test_combat_moves() {
     check(distinct && moves.size() == 15, "combat.every_move_has_its_own_input");
 }
 
+// ---- life: breath, blinks and lean of a character against measured people and Newton.
+
+void test_life() {
+    using namespace vivid_life;
+    const float dt = 1.0f / 60.0f;
+    // Standing: 14.6 breaths a minute, 42 % of each the way in, a quarter as deep as it goes
+    Breath calm;
+    int breaths = 0;
+    float most = 0.0f, in = 0.0f, before = 0.0f;
+    for (int i = 0; i < 60 * 600; i++) {
+        const float phase = calm.phase;
+        calm.advance(0.0f, -1.0f, 1.0f, dt);
+        breaths += calm.phase < phase;
+        in += calm.air() > before ? dt : 0.0f;
+        before = calm.air();
+        most = std::max(most, before);
+    }
+    check(std::abs(breaths / 10.0f - 14.6f) < 0.3f, "life.breath_at_rest_is_15_a_minute");
+    check(std::abs(in / 600.0f - 0.42f) < 0.01f, "life.breath_in_is_shorter_than_out");
+    check(most > REST_DEPTH && most < REST_DEPTH * 1.15f, "life.breath_at_rest_is_shallow");
+
+    // A run with strides of 0.6 s: two of them for a breath, and each breath begins with the same foot
+    Breath run;
+    float stride = 0.3f, worst = 0.0f, jump = 0.0f;
+    before = 0.0f;
+    for (int i = 0; i < 60 * 90; i++) {
+        stride = std::fmod(stride + dt / 0.6f, 1.0f);
+        const float phase = run.phase;
+        run.advance(1.0f, stride, 0.6f, dt);
+        jump = std::max(jump, std::abs(run.air() - before));
+        before = run.air();
+        if (run.phase < phase && i > 60 * 60) worst = std::max(worst, std::min(stride, 1.0f - stride));
+    }
+    check(run.ratio == 2 && worst < 0.04f, "life.breath_keeps_time_with_the_legs");
+    check(run.effort > 0.99f && jump < 0.06f, "life.breath_never_jumps");
+    check(strides_for_breath(0.6f) == 2 && strides_for_breath(0.34f) == 3 && strides_for_breath(0.25f) == 4, "life.fast_legs_more_strides_a_breath");
+    // It is still heavy when she stops, and calm a minute later
+    for (int i = 0; i < 60 * 5; i++) run.advance(0.0f, -1.0f, 1.0f, dt);
+    const float after = run.effort;
+    for (int i = 0; i < 60 * 55; i++) run.advance(0.0f, -1.0f, 1.0f, dt);
+    check(after > 0.6f && run.effort < 0.02f, "life.breath_stays_after_a_run");
+
+    // Blinks: 17 a minute at uneven intervals, a third of a second, shut at once and open slowly
+    Blink eyes;
+    int blinks = 0;
+    float shortest = 100.0f, longest = 0.0f, last = 0.0f;
+    for (int i = 0; i < 60 * 3600; i++) {
+        const float since = eyes.since;
+        eyes.advance(1.0f, dt);
+        if (eyes.since >= since) continue;
+        if (blinks++) {
+            shortest = std::min(shortest, i * dt - last);
+            longest = std::max(longest, i * dt - last);
+        }
+        last = i * dt;
+    }
+    check(std::abs(blinks / 60.0f - 17.0f) < 1.5f, "life.blinks_17_a_minute");
+    check(shortest > 0.6f && shortest < 1.2f && longest > 8.0f, "life.blinks_come_unevenly");
+    check(Blink::shut_at(BLINK_CLOSE) > 0.99f && Blink::shut_at(BLINK_CLOSE * 0.5f) > 0.6f && Blink::shut_at(BLINK_CLOSE + BLINK_OPEN * 0.2f) > 0.6f && Blink::shut_at(0.34f) == 0.0f,
+          "life.lid_falls_fast_and_rises_slowly");
+
+    // Lean: atan(a / g). A steady circle of 3 m/s and radius 9 m pushes with 1 m/s2 to its middle: 5.8 degrees that way
+    const Vector3 up(0, 1, 0);
+    Lean lean;
+    float angle = 0.0f;
+    for (int i = 0; i < 60 * 6; i++) {
+        angle += 3.0f / 9.0f * dt;
+        lean.advance(Vector3(std::cos(angle), 0, std::sin(angle)) * 3.0f, up, 9.81f, dt);
+    }
+    const Vector3 to_middle(-std::sin(angle), 0, std::cos(angle));
+    check(std::abs(lean.at.length() - std::atan(1.0f / 9.81f)) < 0.008f && lean.at.normalized().dot(to_middle) > 0.98f, "life.lean_into_a_turn");
+    for (int i = 0; i < 60 * 3; i++) lean.advance(Vector3(3, 0, 0), up, 9.81f, dt);
+    check(lean.at.length() < 0.002f, "life.no_lean_at_a_steady_run");
+    check(lean_for(Vector3(200, 0, 0), 9.81f).length() <= MOST_LEAN && lean_for(Vector3(1, 0, 0), 0.0f) == Vector3(), "life.lean_has_a_limit");
+    // The same at 30 and 240 frames a second
+    Lean slow, fast;
+    for (int i = 0; i < 9; i++) slow.advance(Vector3(i ? 2.0f : 0.0f, 0, 0), up, 9.81f, 1.0f / 30.0f);
+    fast.advance(Vector3(), up, 9.81f, 1.0f / 30.0f);
+    for (int i = 0; i < 64; i++) fast.advance(Vector3(2, 0, 0), up, 9.81f, 1.0f / 240.0f);
+    check((slow.at - fast.at).length() < 0.03f, "life.lean_same_at_any_frame_rate");
+}
+
+// ---- gaze: the eyes must meet the point, wherever it is within reach
+void test_gaze() {
+    using namespace vivid_gaze;
+    const Vector2 there(33.0f, -14.0f);
+    check((angles_of(way_of(there)) - there).length() < 1e-3f, "gaze.angles_and_way_agree");
+    check(turn_of(there).xform(Vector3(0, 0, -1)).angle_to(way_of(there)) < 1e-4f, "gaze.turn_leads_along_the_way");
+    // Her left is -X when she looks along -Z. An eye 40 mm to the right of the middle turns in by atan(.04 / d)
+    const Vector2 in = eye_turn(Vector3(0, 0, -0.4f), Vector3(0.04f, 0, 0));
+    check(std::abs(in.x - std::atan(0.1f * MEET) * 57.29578f) < 1e-3f && std::abs(in.y) < 1e-3f, "gaze.eyes_meet_at_a_near_point");
+    float lost = 0.0f; // the nearest the camera comes, from every side: both eyes still have room
+    for (float side = -60.0f; side <= 60.0f; side += 1.0f) {
+        const float near = std::atan(0.04f * MEET / 0.24f) * 57.29578f;
+        const Share s = share_of(Vector2(side, 0), near);
+        for (float eye : { -near, near }) {
+            const float left = side - s.chest.x - s.head.x + eye;
+            lost = std::max(lost, std::abs(left - (float)within(Vector2(left, 0)).x));
+        }
+    }
+    check(lost < 1e-3f, "gaze.both_eyes_have_room_when_near");
+    // Chest, head and eyes together come to the target for everything within reach
+    float worst = 0.0f, chest_early = 0.0f;
+    for (float side = -REACH + 0.5f; side < REACH; side += 0.5f) {
+        const Share s = share_of(Vector2(side, 0));
+        worst = std::max(worst, std::abs(side - s.chest.x - s.head.x));
+        if (std::abs(side) < NECK_EASY) chest_early = std::max(chest_early, std::abs(s.chest.x));
+    }
+    check(worst <= EYE_SIDE + 1e-3f && chest_early == 0.0f, "gaze.nothing_within_reach_is_missed");
+    check(share_of(Vector2(4, 2)).head == Vector2(), "gaze.near_targets_are_for_the_eyes_alone");
+    Follow slow, fast;
+    float past = 0.0f;
+    for (int i = 0; i < 15; i++) slow.advance(Vector2(30, 0), 9.0f, 1.0f / 30.0f);
+    for (int i = 0; i < 120; i++) {
+        fast.advance(Vector2(30, 0), 9.0f, 1.0f / 240.0f);
+        past = std::max(past, (float)fast.at.x - 30.0f);
+    }
+    check((slow.at - fast.at).length() < 1e-3f && past <= 0.0f, "gaze.head_same_at_any_frame_rate_never_past");
+    // 1 - (1 + wt) e^-wt of the way
+    check(std::abs(fast.at.x - 30.0f * (1.0f - 5.5f * std::exp(-4.5f))) < 1e-2f, "gaze.head_moves_by_the_formula");
+}
+
+// ---- springs: hair and soft parts of a character against the textbook (free and driven oscillator, hanging chain).
+
+vivid_springs::Soft soft_part(float p_hertz, float p_damping, float p_limit = 10.0f) {
+    vivid_springs::Soft s;
+    s.hertz = p_hertz;
+    s.damping = p_damping;
+    s.limit = p_limit;
+    s.sag = 0.0f;
+    s.rest = Transform3D(Basis(Quaternion(Vector3(1, 0, 0), (float)Math_PI * 0.5f)), Vector3()); // points ahead
+    s.level = s.rest.basis.get_rotation_quaternion();
+    vivid_springs::settle(s, Transform3D());
+    return s;
+}
+
+// Largest offset up while the base goes up and down, after it has settled.
+float soft_driven(float p_hertz, float p_damping, float p_drive, float p_high, float p_rate) {
+    vivid_springs::Soft s = soft_part(p_hertz, p_damping);
+    float most = 0.0f;
+    for (int i = 1; i < (int)(p_rate * 6.0f); i++) {
+        const Transform3D base(Basis(), Vector3(0, p_high * std::sin((float)Math_TAU * p_drive * i / p_rate), 0));
+        vivid_springs::step_soft(s, vivid_springs::Air(), base, Vector3(0, 1, 0), Vector3(), 1.0f / p_rate);
+        if (i > p_rate * 3.0f) most = std::max(most, std::abs((float)s.off.y));
+    }
+    return most;
+}
+
+void test_springs_soft() {
+    char buf[160];
+    const vivid_springs::Air air;
+    for (float rate : { 30.0f, 60.0f, 144.0f }) { // let go from aside: period and decrement by the formulas
+        const float z = 0.2f;
+        vivid_springs::Soft s = soft_part(4.0f, z);
+        s.off = Vector3(0, 0.01f, 0);
+        float last = 0.01f, first_cross = 0.0f, cross = 0.0f;
+        int crossed = 0;
+        for (int i = 1; i < (int)(rate * 1.5f); i++) {
+            vivid_springs::step_soft(s, air, Transform3D(), Vector3(0, 1, 0), Vector3(), 1.0f / rate);
+            const float y = s.off.y;
+            if ((last > 0.0f) != (y > 0.0f)) {
+                cross = (i - 1 + last / (last - y)) / rate;
+                if (!crossed) first_cross = cross;
+                crossed++;
+            }
+            last = y;
+        }
+        const float period = 2.0f * (cross - first_cross) / (crossed - 1), should = 1.0f / (4.0f * std::sqrt(1.0f - z * z));
+        std::snprintf(buf, sizeof(buf), "at %d frames a second: %.4f s, by the formula %.4f", (int)rate, period, should);
+        check(std::abs(period - should) < 0.03f * should, "springs.soft_period", buf);
+    }
+    { // one whole period: the offset falls by exp(-tau z / sqrt(1 - z2))
+        const float z = 0.35f, hz = 4.0f, period = 1.0f / (hz * std::sqrt(1.0f - z * z));
+        vivid_springs::Soft s = soft_part(hz, z);
+        s.off = Vector3(0.01f, 0, 0);
+        for (int i = 0; i < 20; i++) vivid_springs::step_soft(s, air, Transform3D(), Vector3(0, 1, 0), Vector3(), period / 20.0f);
+        const float should = 0.01f * std::exp(-(float)Math_TAU * z / std::sqrt(1.0f - z * z));
+        std::snprintf(buf, sizeof(buf), "%.5f, by the formula %.5f", s.off.x, should);
+        check(std::abs(s.off.x - should) < 0.02f * 0.01f, "springs.soft_decrement", buf);
+    }
+    for (float rate : { 60.0f, 144.0f }) { // a run: r2 / sqrt((1 - r2)2 + (2 z r)2) of the way of the body
+        const float r = 2.7f / 4.0f, z = 0.35f, should = 0.02f * r * r / std::sqrt((1 - r * r) * (1 - r * r) + 4 * z * z * r * r);
+        const float got = soft_driven(4.0f, z, 2.7f, 0.02f, rate);
+        std::snprintf(buf, sizeof(buf), "at %d frames a second: %.2f mm, by the formula %.2f", (int)rate, got * 1000, should * 1000);
+        check(std::abs(got - should) < 0.05f * should, "springs.soft_in_a_run", buf);
+    }
+    { // lies on its back: the weight pulls it aside by share x g / w2 along each of the two axes, and it rests there
+        vivid_springs::Soft s = soft_part(4.0f, 0.35f);
+        s.sag = 0.5f;
+        const Transform3D lies(Basis(Quaternion(Vector3(1, 0, 0), -(float)Math_PI * 0.5f)), Vector3());
+        vivid_springs::settle(s, lies);
+        for (int i = 0; i < 240; i++) vivid_springs::step_soft(s, air, lies, Vector3(0, 1, 0), Vector3(), 1.0f / 60.0f);
+        const float w = (float)Math_TAU * 4.0f, should = std::sqrt(2.0f) * 0.5f * air.gravity / (w * w);
+        std::snprintf(buf, sizeof(buf), "%.2f mm, by the formula %.2f", s.off.length() * 1000, should * 1000);
+        check(std::abs(s.off.length() - should) < 0.02f * should, "springs.soft_leans", buf);
+    }
+    { // a blow of any strength, at any length of a frame: never past the limit, never without end
+        float most = 0.0f, rest = 0.0f;
+        for (float rate : { 5.0f, 24.0f, 240.0f }) {
+            vivid_springs::Soft s = soft_part(4.0f, 0.35f, 0.2f);
+            for (int i = 0; i < (int)(rate * 4.0f); i++) {
+                vivid_springs::step_soft(s, air, Transform3D(), Vector3(0, 1, 0), i < rate * 2.0f ? Vector3(300, -900, 100) : Vector3(), 1.0f / rate);
+                most = std::max(most, (float)s.turn.get_angle());
+            }
+            rest = std::max(rest, (float)s.turn.get_angle());
+        }
+        std::snprintf(buf, sizeof(buf), "largest turn %.3f of 0.2, two seconds later %.5f", most, rest);
+        check(most <= 0.2001f && most > 0.15f && rest < 1e-3f, "springs.soft_limit", buf);
+    }
+}
+
+vivid_springs::Lock hanging_lock(int p_pieces, float p_length, float p_bend) {
+    vivid_springs::Lock k;
+    const Quaternion down(Vector3(1, 0, 0), (float)Math_PI);
+    for (int i = 0; i < p_pieces; i++) {
+        k.rest.push_back(down);
+        k.dirs.push_back(Vector3(0, -1, 0));
+        k.length.push_back(p_length);
+        k.bend.push_back(p_bend);
+        k.limit.push_back(3.0f);
+        k.least.push_back({});
+    }
+    vivid_springs::hang(k, Transform3D());
+    return k;
+}
+
+// Seconds of a small swing without air.
+float lock_period(int p_pieces, float p_length) {
+    vivid_springs::Lock k = hanging_lock(p_pieces, p_length, 0.0f);
+    vivid_springs::Air air;
+    air.damp = 0.0f;
+    air.terminal = 1e6f;
+    for (Vector3 &p : k.at) p = Vector3(std::sin(0.02f) * -p.y, std::cos(0.02f) * p.y, 0);
+    k.before = k.at;
+    float last = 1.0f, first = -1.0f, cross = 0.0f;
+    int crossed = 0;
+    for (int i = 1; i < 1500; i++) {
+        vivid_springs::step_lock(k, air, Transform3D(), Transform3D(), vivid_springs::Blow(), {});
+        const float x = k.at.back().x;
+        if (last < 0.0f && x >= 0.0f) {
+            cross = i - 1 + last / (last - x);
+            if (first < 0.0f) first = cross;
+            else crossed++;
+        }
+        last = x;
+    }
+    return crossed ? (cross - first) / crossed * vivid_springs::STEP : 0.0f;
+}
+
+void test_springs_hair() {
+    char buf[200];
+    const vivid_springs::Air air;
+    { // one piece: 2 pi sqrt(l / g). Two of the same: the slow swing of a double pendulum, w2 = (2 - sqrt 2) g / l
+        const float one = lock_period(1, 0.25f), one_should = (float)Math_TAU * std::sqrt(0.25f / 9.81f);
+        const float two = lock_period(2, 0.125f), two_should = (float)Math_TAU / std::sqrt((2.0f - std::sqrt(2.0f)) * 9.81f / 0.125f);
+        std::snprintf(buf, sizeof(buf), "%.3f s and %.3f, by the formulas %.3f and %.3f", one, two, one_should, two_should);
+        check(std::abs(one - one_should) < 0.02f * one_should && std::abs(two - two_should) < 0.02f * two_should, "springs.hair_period", buf);
+    }
+    for (float v : { 2.0f, 4.5f }) { // steady wind: tan of the lean = (wind / terminal)2. Gusts are part of the step, so the mean is taken
+        vivid_springs::Lock k = hanging_lock(6, 0.05f, 0.0f);
+        vivid_springs::Blow blow;
+        blow.wind = Vector3(v, 0, 0);
+        k.phase = 0.0f;
+        blow.wave = 0.0f; // sin(0) = 0: 0.78 of the wind and no wave in the first piece
+        for (int i = 0; i < 1200; i++) vivid_springs::step_lock(k, air, Transform3D(), Transform3D(), blow, {});
+        const float got = std::atan2((float)k.at[0].x, -(float)k.at[0].y), should = std::atan(std::pow(0.78f * v / air.terminal, 2.0f));
+        std::snprintf(buf, sizeof(buf), "wind %.1f: %.1f deg, by the formula %.1f", v, Math::rad_to_deg(got), Math::rad_to_deg(should));
+        check(std::abs(got - should) < 0.12f, "springs.hair_in_the_wind", buf);
+    }
+    { // upright nothing moves, a tilted head leaves the end hanging
+        vivid_springs::Lock k = hanging_lock(6, 0.05f, 0.1f);
+        for (int i = 0; i < 600; i++) vivid_springs::step_lock(k, air, Transform3D(), Transform3D(), vivid_springs::Blow(), {});
+        const float moved = (k.at.back() - Vector3(0, -0.3f, 0)).length();
+        const Transform3D tilt(Basis(Quaternion(Vector3(0, 0, 1), 0.6f)), Vector3());
+        for (int i = 0; i < 600; i++) vivid_springs::step_lock(k, air, tilt, Transform3D(), vivid_springs::Blow(), {});
+        const float lean = (k.at[5] - k.at[4]).angle_to(Vector3(0, -1, 0));
+        std::snprintf(buf, sizeof(buf), "moved %.3f mm, last piece under a head tilted by 34 deg leans %.1f deg", moved * 1000, Math::rad_to_deg(lean));
+        check(moved < 1e-4f && lean < 0.1f, "springs.hair_hangs", buf);
+    }
+    { // a rod in its way: no joint inside, all lengths kept
+        vivid_springs::Lock k = hanging_lock(6, 0.05f, 0.1f);
+        k.near = { 0 };
+        k.least.assign(6, { 0.04f });
+        vivid_springs::Rod rod;
+        rod.a = Vector3(0.03f, -0.2f, -1);
+        rod.way = Vector3(0, 0, 2);
+        rod.share = 0.25f;
+        float in = 0.0f, stretch = 0.0f;
+        vivid_springs::Blow blow;
+        blow.wind = Vector3(4, 0, 0); // blows it onto the rod
+        for (int i = 0; i < 600; i++) {
+            vivid_springs::step_lock(k, air, Transform3D(), Transform3D(), blow, { rod });
+            Vector3 p;
+            for (const Vector3 &q : k.at) {
+                if (i > 60) in = std::max(in, 0.04f - Vector2(q.x - 0.03f, q.y + 0.2f).length());
+                stretch = std::max(stretch, std::abs((float)(q - p).length() - 0.05f));
+                p = q;
+            }
+        }
+        std::snprintf(buf, sizeof(buf), "deepest %.2f mm, longest change of length %.4f mm", in * 1000, stretch * 1000);
+        check(in < 0.004f && stretch < 1e-5f, "springs.hair_on_a_body", buf);
+    }
+    { // the same swing of the head at 60, 144 and 37 frames a second
+        float end[3];
+        int n = 0;
+        for (float rate : { 60.0f, 144.0f, 37.0f }) {
+            vivid_springs::Figure f;
+            f.number_of(0);
+            f.locks.push_back(hanging_lock(6, 0.05f, 0.1f));
+            f.softs.push_back(soft_part(4.0f, 0.35f));
+            f.start({ Transform3D() });
+            float most = 0.0f;
+            for (int i = 1; i < (int)(rate * 3.0f); i++) {
+                const float t = i / rate;
+                f.advance({ Transform3D(Basis(Quaternion(Vector3(0, 0, 1), 0.4f * std::sin((float)Math_TAU * t))), Vector3()) }, Vector3(), Vector3(), Vector3(0, 1, 0), 1.0f / rate);
+                if (t > 2.0f) most = std::max(most, (float)f.locks[0].at.back().x);
+            }
+            end[n++] = most;
+        }
+        std::snprintf(buf, sizeof(buf), "end of the lock goes %.1f, %.1f and %.1f mm aside", end[0] * 1000, end[1] * 1000, end[2] * 1000);
+        check(std::abs(end[0] - end[1]) < 0.003f && std::abs(end[0] - end[2]) < 0.004f, "springs.any_frame_rate", buf);
+    }
+}
+
 } // namespace
 
 int VividSelfTest::run() {
@@ -1334,6 +1661,10 @@ int VividSelfTest::run() {
     test_landform_shares();
     test_landform_walls();
     test_weather_schedule();
+    test_springs_soft();
+    test_springs_hair();
+    test_life();
+    test_gaze();
     test_combat_strike();
     test_combat_balance();
     test_combat_moves();

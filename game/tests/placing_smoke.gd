@@ -114,7 +114,7 @@ func _done() -> void:
 func _ready_camera() -> Camera3D:
 	await _ticks(60)
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
-	return _player.get_node("PlayerCamera")
+	return _player.find_child("PlayerCamera", true, false)
 
 # Where the middle of the screen meets the floor of the lab.
 func _seen() -> Vector3:

@@ -51,6 +51,7 @@ enum Section : uint8_t {
     TRACES,         // VividGroundTraces::_process
     WEATHER,        // VividWeather::_process
     ENEMIES,        // enemy ticks and their director
+    SPRINGS,        // VividBodySprings, VividBodyLife: what moves a character on top of its clip
     SECTION_COUNT
 };
 

@@ -62,7 +62,7 @@ func _physics_process(_delta: float) -> bool:
 				_hp[d.name] = d.get_hp()
 			_player.set("cast_element", LIGHT)
 			# Aim at the middle of the centre dummy; for the lens, off its centre to the right.
-			var cam := _player.get_node("PlayerCamera") as Camera3D
+			var cam := _player.find_child("PlayerCamera", true, false) as Camera3D
 			cam.look_at(Vector3(6.0 if element == SQUALL else 0.0, 0.9, -12.0), Vector3.UP)
 			_player.call("cast_magic")
 			_verify(element)
@@ -83,7 +83,7 @@ func _filters(t: int) -> void:
 	for d in _lab.find_children("Dummy*", "VividEnemy", false):
 		_hp[d.name] = d.get_hp()
 	_player.set("equipped_filters", [[], [shatter], [focus], [shatter, focus]][i])
-	(_player.get_node("PlayerCamera") as Camera3D).look_at(Vector3(0.0, 0.9, -12.0), Vector3.UP)
+	(_player.find_child("PlayerCamera", true, false) as Camera3D).look_at(Vector3(0.0, 0.9, -12.0), Vector3.UP)
 	_player.call("cast_magic")
 	_check(_segments.size() == [1, 3, 1, 3][i] and is_equal_approx(_lost("DummyCentre"), [18.0, 9.0, 32.4, 16.2][i]),
 		"scheme %s (segments %d, lost %.1f)" % [_player.call("get_scheme").filter_name, _segments.size(), _lost("DummyCentre")])

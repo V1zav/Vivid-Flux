@@ -3,9 +3,10 @@
 [ext_resource type="Material" uid="uid://bxrbytb3e2m43" path="res://resources/shaders/terrain_material.tres" id="2_noarx"]
 [ext_resource type="Script" uid="uid://b5l674m0drbih" path="res://vfx/magic_beam_vfx.gd" id="3_a0tk4"]
 [ext_resource type="Environment" uid="uid://dfbspaaokqava" path="res://resources/environment/arca_environment.tres" id="4_arcaenv"]
+[ext_resource type="Script" uid="uid://bhh5xv6a5qc86" path="res://characters/vela/vela.gd" id="5_vela"]
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_a202f"]
-seed = 3715
+seed = 3718
 frequency = 0.008
 fractal_lacunarity = 2.5
 fractal_weighted_strength = 0.5
@@ -17,21 +18,21 @@ domain_warp_fractal_lacunarity = 2.0
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_noarx"]
 noise_type = 0
-seed = 3721
+seed = 3724
 frequency = 0.015
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_detail"]
-seed = 3716
+seed = 3719
 frequency = 0.35
 fractal_octaves = 3
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_erosion"]
-seed = 3717
+seed = 3720
 frequency = 1.0
 fractal_octaves = 1
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_overhang"]
-seed = 3718
+seed = 3721
 frequency = 0.022
 fractal_octaves = 2
 
@@ -44,7 +45,7 @@ erosion_noise = SubResource("FastNoiseLite_erosion")
 erosion_weight = 3.0
 overhang_noise = SubResource("FastNoiseLite_overhang")
 overhang_intensity = 0.09
-seed = 3715
+seed = 3718
 terrace_ratio = 0.07
 plateau_ratio = 0.08
 canyon_ratio = 0.09
@@ -75,7 +76,7 @@ use_sparse_voxel_mode = true
 biome_data = SubResource("VividBiomeData_noarx")
 render_distance = 4
 terrain_material = ExtResource("2_noarx")
-seed = 3715
+seed = 3718
 player_node_path = NodePath("../VividPlayer")
 collision_radius_chunks = 3
 hysteresis_chunks = 10
@@ -84,7 +85,6 @@ full_voxel_distance = 2.0
 depth_aware_distance = 16.0
 voxel_lod_distance = 1.0
 voxel_mesh_algorithm = 1
-verbose_logging = false
 surface_nets_sharpness = 0.75
 
 [node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=2125071124]
@@ -123,7 +123,11 @@ offset_right = 40.0
 offset_bottom = 23.0
 text = "fps"
 
+[node name="Vela" type="Node3D" parent="VividPlayer" unique_id=1531678773]
+script = ExtResource("5_vela")
+
 [node name="Node3D2" type="Node3D" parent="." unique_id=683322845]
 script = ExtResource("3_a0tk4")
 player_path = NodePath("../VividPlayer")
+muzzle_offset = Vector3(0.35, -1.45, 0.6)
 debug_log = true

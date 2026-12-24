@@ -98,7 +98,7 @@ func _run() -> void:
 	_p.set_process_input(false)
 	_hands = load("res://tests/hands.gd").new(root, _p, func():
 		_p.call("set_observer", false)
-		_p.get_node("PlayerCamera").make_current())
+		_p.find_child("PlayerCamera", true, false).make_current())
 	for n in _all(scene):
 		if n is CanvasLayer: n.visible = false
 	_add_cameras()
