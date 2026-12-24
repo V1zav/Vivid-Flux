@@ -1606,7 +1606,64 @@ void test_gaze() {
         if (std::abs(side) < NECK_EASY) chest_early = std::max(chest_early, std::abs(s.chest.x));
     }
     check(worst <= EYE_SIDE + 1e-3f && chest_early == 0.0f, "gaze.nothing_within_reach_is_missed");
-    check(share_of(Vector2(4, 2)).head == Vector2(), "gaze.near_targets_are_for_the_eyes_alone");
+    check(share_of(Vector2(4, 1)).head == Vector2(), "gaze.near_targets_are_for_the_eyes_alone");
+    // The soft end: exact for small turns, never past the end, the same direction, no step where it begins
+    float exact = 0.0f, over = 0.0f, bent = 0.0f, step = 0.0f;
+    for (float a = 0.0f; a < 6.28f; a += 0.1f) {
+        const Vector2 way(std::cos(a), std::sin(a));
+        Vector2 was;
+        for (float far = 0.1f; far < 60.0f; far += 0.1f) {
+            const Vector2 now = eased(way * far);
+            if (far < EYE_UP * EASY) exact = std::max(exact, (float)(now - way * far).length());
+            over = std::max(over, (float)(now - within(now)).length());
+            bent = std::max(bent, std::abs((float)now.cross(way)));
+            step = std::max(step, (float)(now - was).length());
+            was = now;
+        }
+    }
+    check(exact < 1e-4f && over < 1e-3f && bent < 1e-3f && step < 0.101f, "gaze.eye_comes_softly_to_its_end");
+    // A whole look, body standing: the eyes lead, are on the point before the head has come, stay on it while the
+    // head goes on, and come back to the middle. Then the camera is led round her: no moment past the point.
+    {
+        struct Look { float on = 0.0f, stands = 0.0f, late = 0.0f, most = 0.0f, rest = 0.0f, off = 0.0f; };
+        const auto play = [&](float dt, auto target) {
+            Look l;
+            Follow chest, head;
+            Vector2 eye;
+            float t = 0.0f;
+            while (t < 2.0f) {
+                t += dt;
+                const Vector2 at(target(t), 0);
+                const Share s = share_of(at);
+                chest.advance(s.chest, 5.0f, dt);
+                head.advance(s.head, 9.0f, dt);
+                const Vector2 before = eye;
+                eye = eye.move_toward(eased(at - chest.at - head.at), EYE_SPEED * dt);
+                const float turning = std::abs(chest.speed.x + head.speed.x), moves = std::abs(eye.x - before.x) / dt;
+                l.off = std::abs(at.x - chest.at.x - head.at.x - eye.x);
+                if (l.off > 1.0f) l.on = t;
+                if (turning > 12.0f && moves < 6.0f && l.off > 1.0f) l.stands += dt; // still, and not on the point: the puppet
+                if (turning < 12.0f) l.late += moves * dt;
+                l.most = std::max(l.most, std::abs((float)eye.x));
+            }
+            l.rest = eye.x;
+            return l;
+        };
+        char buf[200];
+        const Look look = play(1.0f / 60.0f, [](float) { return 40.0f; }), fine = play(1.0f / 240.0f, [](float) { return 40.0f; });
+        std::snprintf(buf, sizeof(buf), "on the point after %.2f s, stood off it %.2f s, moved %.1f deg after the head, most %.1f, rests at %.1f", look.on, look.stands, look.late, look.most, look.rest);
+        check(look.on < 0.42f && look.stands < 0.25f && look.late < 3.0f && look.most > 8.0f && look.rest < 2.5f && look.off < 0.01f, "gaze.eyes_lead_and_come_back", buf);
+        std::snprintf(buf, sizeof(buf), "on the point after %.3f and %.3f s, rests at %.3f and %.3f", look.on, fine.on, look.rest, fine.rest);
+        check(std::abs(look.on - fine.on) < 0.04f && std::abs(look.rest - fine.rest) < 0.05f, "gaze.look_same_at_any_frame_rate", buf);
+        const Look led = play(1.0f / 60.0f, [](float t) { return 60.0f * std::min(t, 0.7f); });
+        std::snprintf(buf, sizeof(buf), "off the point until %.2f s, moved %.1f deg after the head, most %.1f", led.on, led.late, led.most);
+        check(led.on == 0.0f && led.late < 7.0f, "gaze.stays_on_a_moving_point", buf);
+        Follow along; // behind a steady goal by the formula
+        for (int i = 0; i < 960; i++) along.advance(Vector2(0.125f * (i + 1), 0), 9.0f, 1.0f / 240.0f);
+        const float share = Follow::GO_ALONG * std::exp(-0.01f), behind = (1.0f - share) * 2.0f * 30.0f / 9.0f;
+        std::snprintf(buf, sizeof(buf), "%.3f deg, by the formula %.3f", along.goal.x - along.at.x, behind);
+        check(std::abs(along.goal.x - along.at.x - behind) < 0.02f, "gaze.head_behind_a_moving_goal_by_the_formula", buf);
+    }
     Follow slow, fast;
     float past = 0.0f;
     for (int i = 0; i < 15; i++) slow.advance(Vector2(30, 0), 9.0f, 1.0f / 30.0f);

@@ -29,7 +29,7 @@ private:
     float weight = 1.0f, shown = 0.0f;
     bool head_follows = true;
     bool contact = false;
-    Vector3 sight = Vector3(0, 0, -1); // in the world: where the eyes point by now
+    Vector3 last = Vector3(0, 0, -1); // in the world: the way to the target in the last frame
     vivid_gaze::Follow chest, head;
     Vector2 aside;     // of the target, degrees
     float hold = 0.5f; // seconds until the next small jump

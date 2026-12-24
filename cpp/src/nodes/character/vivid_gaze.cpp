@@ -8,6 +8,11 @@ using namespace godot;
 namespace vivid_gaze {
 namespace {
 constexpr float DEG = 57.29577951f;
+
+// How much of what the eyes can do this is: 1 is the end, whichever way
+float effort(const Vector2 &p_turn, float p_near) {
+    return Vector2(p_turn.x / std::max(1.0f, EYE_SIDE - p_near), p_turn.y / (p_turn.y > 0.0f ? EYE_UP : EYE_DOWN)).length();
+}
 }
 
 Vector2 angles_of(const Vector3 &p_way) {
@@ -24,8 +29,9 @@ Quaternion turn_of(const Vector2 &p_angles) {
 }
 
 Share share_of(const Vector2 &p_at, float p_near) {
-    const float far = p_at.length(), alone = std::clamp(EYE_SIDE - p_near - 1.0f, 0.0f, EYES_ALONE);
-    const Vector2 body = far > alone ? p_at * ((far - alone) / far) : Vector2();
+    const float far = effort(p_at, p_near);
+    const float left = REST + (EASY - REST) * std::exp(EASY - far); // to the eyes, the less the farther the target
+    const Vector2 body = far > EASY ? p_at * (1.0f - left / far) : Vector2();
     Share share;
     const float side = std::abs(body.x);
     const float chest = std::clamp((side - NECK_EASY) * 0.5f, 0.0f, CHEST_SIDE);
@@ -44,11 +50,22 @@ Vector2 within(const Vector2 &p_turn) {
     return Vector2(std::clamp(p_turn.x, -EYE_SIDE, EYE_SIDE), std::clamp(p_turn.y, -EYE_DOWN, EYE_UP));
 }
 
+Vector2 eased(const Vector2 &p_turn, float p_near) {
+    const float far = effort(p_turn, p_near);
+    if (far <= EASY) return p_turn;
+    return p_turn * ((1.0f - (1.0f - EASY) * std::exp((EASY - far) / (1.0f - EASY))) / far);
+}
+
 void Follow::advance(const Vector2 &p_goal, float p_quick, float p_delta) {
-    const Vector2 off = at - p_goal, push = speed + off * p_quick;
+    if (p_delta <= 0.0f) return;
+    const Vector2 pace = (p_goal - goal) / p_delta;
+    const Vector2 along = pace * (GO_ALONG * std::exp(-pace.length_squared() / (JUMPS_FROM * JUMPS_FROM)));
+    goal = p_goal;
+    // The way left to a goal that goes on at `along` and is at p_goal by the end of the step
+    const Vector2 off = at - (p_goal - along * p_delta), own = speed - along, push = own + off * p_quick;
     const float left = std::exp(-p_quick * p_delta);
     at = p_goal + (off + push * p_delta) * left;
-    speed = (speed - push * (p_quick * p_delta)) * left;
+    speed = along + (own - push * (p_quick * p_delta)) * left;
 }
 
 } // namespace vivid_gaze

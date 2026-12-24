@@ -18,8 +18,7 @@ constexpr float IRIS_BACK = 0.35f;  // the iris turns back a little inside the e
 constexpr float JUMP = 18.0f;       // degrees at once: from here a blink goes with it
 constexpr float WANDER = 1.6f;      // degrees the eyes jump round what they look at ..
 constexpr float WANDER_NEAR = 0.5f; // .. and round the eyes of somebody
-constexpr float EYES_QUICK = 26.0f; // 1/s
-constexpr float HEAD_QUICK = 9.0f;
+constexpr float HEAD_QUICK = 9.0f;  // 1/s
 constexpr float CHEST_QUICK = 5.0f;
 
 } // namespace
@@ -56,9 +55,8 @@ void VividBodyGaze::_turn(Skeleton3D *p_skeleton, int p_bone, const Quaternion &
 
 void VividBodyGaze::_advance(const Vector3 &p_to, float p_near, const Basis &p_stands, float p_delta) {
     shown = Math::move_toward(shown, weight, p_delta * 3.0f);
-    if (sight.angle_to(p_to) * 57.29578f > JUMP) emit_signal("jumped");
-    // The eyes keep their point in the world: a turn of the body does not carry them along
-    sight = sight.lerp(p_to, 1.0f - std::exp(-EYES_QUICK * p_delta)).normalized();
+    if (last.angle_to(p_to) * 57.29578f > JUMP) emit_signal("jumped");
+    last = p_to;
     hold -= p_delta;
     if (hold <= 0.0f) { // two of three jumps come back to the target itself
         const bool away = chance.next() > 0.6f;
@@ -81,8 +79,8 @@ void VividBodyGaze::_process_modification() {
     const Vector3 goal = stands.affine_inverse().xform(target);
     // The skeleton may ask twice in a frame: no time has passed then, only the poses are written again
     const uint64_t now = Engine::get_singleton()->get_process_frames();
-    const float delta = (float)get_process_delta_time();
-    if (now != frame && delta > 0.0f) {
+    const float delta = now != frame ? (float)get_process_delta_time() : 0.0f;
+    if (delta > 0.0f) {
         frame = now;
         // A turned head has carried the eyes along: from near that is ten degrees and more
         const Vector3 neck = skeleton->get_bone_global_pose(neck_bone).origin;
@@ -101,14 +99,16 @@ void VividBodyGaze::_process_modification() {
     const Quaternion rest = skeleton->get_bone_global_rest(head_bone).basis.get_rotation_quaternion();
     const Quaternion frame_of_head = skeleton->get_bone_global_pose(head_bone).basis.get_rotation_quaternion() * rest.inverse();
     const Vector3 from = (place(0) + place(1)) * 0.5f, there = goal - from;
-    const Vector3 point = frame_of_head.xform_inv(stands.basis.xform_inv(sight).normalized() * MAX(0.05f, there.length()));
+    const Vector3 point = frame_of_head.xform_inv(there.normalized() * MAX(0.05f, there.length()));
+    const Vector3 own[2] = { frame_of_head.xform_inv(place(0) - from), frame_of_head.xform_inv(place(1) - from) };
+    const Vector2 wanted[2] = { vivid_gaze::eye_turn(point, own[0]), vivid_gaze::eye_turn(point, own[1]) };
+    // Both eyes turn aside as one, or the one nearer to its end stops and the other goes on alone
+    const Vector2 both = (wanted[0] + wanted[1]) * 0.5f, soft = vivid_gaze::eased(both, std::fabs(wanted[0].x - both.x));
     for (int i = 0; i < 2; i++) {
         Eye &e = eyes[i];
-        const Vector3 own = frame_of_head.xform_inv(place(i) - from);
-        const Vector2 wanted = vivid_gaze::eye_turn(point, own);
-        e.turn = vivid_gaze::within(wanted);
-        e.off = vivid_gaze::way_of(e.turn).angle_to(frame_of_head.xform_inv(there) - own * vivid_gaze::MEET) * 57.29578f;
-        const Vector2 with = vivid_gaze::within(wanted + aside);
+        e.turn = e.turn.move_toward(vivid_gaze::within(soft + wanted[i] - both), vivid_gaze::EYE_SPEED * delta);
+        e.off = vivid_gaze::way_of(e.turn).angle_to(point - own[i] * vivid_gaze::MEET) * 57.29578f;
+        const Vector2 with = vivid_gaze::within(e.turn + aside);
         const Quaternion turn = vivid_gaze::turn_of(with);
         // The clip may hold a look of its own: ours takes its place, not its side
         const auto put = [&](int bone, const Quaternion &by) {
