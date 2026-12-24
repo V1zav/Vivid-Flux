@@ -39,7 +39,8 @@ extern const char *const INTERACT, *const EXTRACT, *const ABORT_RUN, *const TOGG
 extern const char *const DEBUG_HUD, *const DEBUG_TP_PLAINS, *const DEBUG_TP_HILLS,
     *const DEBUG_TP_MOUNTAINS, *const DEBUG_TP_ORIGIN, *const DEBUG_UNSTUCK,
     *const DEBUG_CARVE, *const DEBUG_CUT, *const DEBUG_FLY, *const FLY_DOWN, *const DEBUG_GRAVITY,
-    *const DEBUG_WEATHER, *const DEBUG_FELL_FLAT, *const DEBUG_FELL_SLANT;
+    *const DEBUG_WEATHER, *const DEBUG_FELL_FLAT, *const DEBUG_FELL_SLANT,
+    *const DEBUG_REWIND;
 
 // Registers every action with its default events (skipping actions the project already
 // defines), then applies [input] overrides from user settings and writes the file if it had

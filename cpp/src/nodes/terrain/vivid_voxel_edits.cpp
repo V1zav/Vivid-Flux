@@ -4,6 +4,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <set>
 
 using namespace godot;
 
@@ -94,23 +95,22 @@ bool column_span(const Vector3 &c, const Vector3 &half, uint32_t shape, const Ba
 }
 } // namespace
 
-VividVoxelEdits::Overrides &VividVoxelEdits::overrides_for_write() {
-    if (overrides_.use_count() > 1) overrides_ = std::make_shared<Overrides>(*overrides_);
-    return *overrides_;
+VividVoxelEdits::Overrides &VividVoxelEdits::for_write(std::shared_ptr<Overrides> &r_samples) {
+    if (r_samples.use_count() > 1) r_samples = std::make_shared<Overrides>(*r_samples);
+    return *r_samples;
 }
 
-void VividVoxelEdits::carve_at(int x, int y, int z, float v) {
-    if ((float)y < floor_y) floor_y = (float)y;
-    const int64_t key = pack(x, y, z);
-    Overrides &samples = overrides_for_write();
-    auto it = samples.find(key);
-    if (it == samples.end()) {
-        samples.emplace(key, v);
-    } else if (v < it->second) {
-        // Deeper carve wins. min() keeps overlapping brushes order-independent and idempotent:
-        // firing the same spell twice at the same spot must not deepen the crater.
-        it->second = v;
-    }
+void VividVoxelEdits::carve_into(Overrides &r_samples, const Primitive &p_brush, const std::unordered_set<int64_t> *p_only) {
+    const VividEditBounds &b = p_brush.bounds;
+    for (int z = b.min_voxel.z; z <= b.max_voxel.z; z++)
+        for (int y = b.min_voxel.y; y <= b.max_voxel.y; y++)
+            for (int x = b.min_voxel.x; x <= b.max_voxel.x; x++) {
+                const int64_t key = pack(x, y, z);
+                if (p_only && !p_only->count(key)) continue;
+                const float v = p_brush.cut(Vector3((float)x, (float)y, (float)z));
+                const auto at = r_samples.emplace(key, v);
+                if (!at.second && v < at.first->second) at.first->second = v; // the deeper cut wins
+            }
 }
 
 VividEditBounds VividVoxelEdits::sphere_bounds(const Vector3 &p_center, float p_radius) {
@@ -128,7 +128,7 @@ VividEditBounds VividVoxelEdits::sphere_bounds(const Vector3 &p_center, float p_
 }
 
 VividEditBounds VividVoxelEdits::carve_sphere(const Vector3 &p_center, float p_radius,
-                                             const VividEditBounds &p_clip, double p_time) {
+                                             const VividEditBounds &p_clip, double p_time, uint32_t p_cause) {
     VividEditBounds b = sphere_bounds(p_center, p_radius);
     if (!clip_to(b, p_clip)) return b;
 
@@ -138,6 +138,7 @@ VividEditBounds VividVoxelEdits::carve_sphere(const Vector3 &p_center, float p_r
     prim.half = Vector3(p_radius, p_radius, p_radius);
     prim.bounds = b;
     prim.time = p_time;
+    prim.cause = p_cause;
     std::lock_guard<std::mutex> lock(mutex);
     add_primitive(prim);
     return b;
@@ -169,7 +170,7 @@ VividEditBounds VividVoxelEdits::box_bounds(const Vector3 &p_center, const Vecto
 
 VividEditBounds VividVoxelEdits::carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
                                           const Basis &p_basis, const VividEditBounds &p_clip,
-                                          double p_time) {
+                                          double p_time, uint32_t p_cause) {
     VividEditBounds b = box_bounds(p_center, p_half_extents, p_basis);
     if (!clip_to(b, p_clip)) return b;
 
@@ -181,6 +182,7 @@ VividEditBounds VividVoxelEdits::carve_box(const Vector3 &p_center, const Vector
     prim.inv_basis = p_basis.inverse();
     prim.bounds = b;
     prim.time = p_time;
+    prim.cause = p_cause;
     std::lock_guard<std::mutex> lock(mutex);
     add_primitive(prim);
     return b;
@@ -193,7 +195,7 @@ VividEditBounds VividVoxelEdits::wedge_bounds(const Vector3 &p_center, const Vec
 }
 
 VividEditBounds VividVoxelEdits::carve_wedge(const Vector3 &p_center, const Vector3 &p_half, const Basis &p_basis,
-                                            const VividEditBounds &p_clip, double p_time) {
+                                            const VividEditBounds &p_clip, double p_time, uint32_t p_cause) {
     VividEditBounds b = wedge_bounds(p_center, p_half, p_basis);
     if (!clip_to(b, p_clip)) return b;
     Primitive prim;
@@ -204,6 +206,7 @@ VividEditBounds VividVoxelEdits::carve_wedge(const Vector3 &p_center, const Vect
     prim.inv_basis = p_basis.inverse();
     prim.bounds = b;
     prim.time = p_time;
+    prim.cause = p_cause;
     std::lock_guard<std::mutex> lock(mutex);
     add_primitive(prim);
     return b;
@@ -235,7 +238,7 @@ VividEditBounds VividVoxelEdits::blade_bounds(const Vector3 &p_center, const Vec
 }
 
 VividEditBounds VividVoxelEdits::part(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis,
-                                      const VividEditBounds &p_clip, double p_time) {
+                                      const VividEditBounds &p_clip, double p_time, uint32_t p_cause) {
     VividEditBounds b = blade_bounds(p_center, p_half, p_basis);
     if (!clip_to(b, p_clip)) return b;
     Primitive prim;
@@ -246,6 +249,7 @@ VividEditBounds VividVoxelEdits::part(const Vector3 &p_center, const Vector2 &p_
     prim.inv_basis = p_basis.inverse();
     prim.bounds = b;
     prim.time = p_time;
+    prim.cause = p_cause;
     std::lock_guard<std::mutex> lock(mutex);
     add_primitive(prim);
     return b;
@@ -345,11 +349,11 @@ bool VividVoxelEdits::add_run(const Run &p_run, float p_time) {
             }
         if (!heaped) return false;
     } else {
-        column.push_back({ p_run.y0, p_run.y1, p_time });
+        column.push_back({ p_run.y0, p_run.y1, p_time, p_run.cause });
         removed_count++;
     }
     if (put_down != layers_.end()) {
-        push_span(put_down->first, { (float)p_run.y0 - 0.5f, (float)p_run.y1 + 0.5f, p_time, false });
+        push_span(put_down->first, { (float)p_run.y0 - 0.5f, (float)p_run.y1 + 0.5f, p_time, false, p_run.cause });
     }
     if ((float)(p_run.y0 - 1) < floor_y) floor_y = (float)(p_run.y0 - 1);
     return true;
@@ -362,6 +366,7 @@ VividEditBounds VividVoxelEdits::remove_runs(const std::vector<Run> &p_runs, dou
         if (p_clip.valid && (r.x < p_clip.min_voxel.x || r.x > p_clip.max_voxel.x ||
                              r.z < p_clip.min_voxel.z || r.z > p_clip.max_voxel.z)) continue;
         if (!add_run(r, (float)p_time)) continue;
+        newest_cause_ = std::max(newest_cause_, r.cause);
         const Vector3i lo(r.x - 1, r.y0 - 1, r.z - 1), hi(r.x + 1, r.y1 + 1, r.z + 1);
         if (!b.valid) { b.min_voxel = lo; b.max_voxel = hi; b.valid = true; continue; }
         b.min_voxel = Vector3i(std::min(b.min_voxel.x, lo.x), std::min(b.min_voxel.y, lo.y), std::min(b.min_voxel.z, lo.z));
@@ -376,7 +381,8 @@ VividEditBounds VividVoxelEdits::remove_runs(const std::vector<Run> &p_runs, dou
 
 // ===== REWIND (EDIT-REWIND) =====
 
-VividEditBounds VividVoxelEdits::rewind(double p_time) {
+template <class Gone_>
+VividEditBounds VividVoxelEdits::forget(const Gone_ &p_gone) {
     VividEditBounds b;
     const auto grow = [&](const Vector3i &lo, const Vector3i &hi) {
         if (!b.valid) { b.min_voxel = lo; b.max_voxel = hi; b.valid = true; return; }
@@ -385,39 +391,100 @@ VividEditBounds VividVoxelEdits::rewind(double p_time) {
     };
     const auto x_of = [](int64_t key) { return (int)(key >> 32); };
     const auto z_of = [](int64_t key) { return (int)(int32_t)(uint32_t)key; };
-    std::lock_guard<std::mutex> lock(mutex);
-    for (size_t i = 0; i < prims.size();) {
-        if (prims[i].time <= p_time) { i++; continue; }
-        grow(prims[i].bounds.min_voxel, prims[i].bounds.max_voxel);
-        prims.erase(prims.begin() + (ptrdiff_t)i);
-    }
-    Removed runs;
-    for (const auto &kv : removed_) {
-        std::vector<Gone> left;
-        for (const Gone &g : kv.second) {
-            if ((double)g.time <= p_time) { left.push_back(g); continue; }
-            grow(Vector3i(x_of(kv.first) - 1, g.y0 - 1, z_of(kv.first) - 1), Vector3i(x_of(kv.first) + 1, g.y1 + 1, z_of(kv.first) + 1));
-            removed_count--;
+    const auto gone = [&](const Primitive &q) {
+        if (!p_gone(q.cause, (float)q.time)) return false;
+        grow(q.bounds.min_voxel, q.bounds.max_voxel);
+        return true;
+    };
+    prims.erase(std::remove_if(prims.begin(), prims.end(), gone), prims.end());
+
+    if (std::any_of(baked_->begin(), baked_->end(), [&](const Primitive &q) { return p_gone(q.cause, (float)q.time); })) {
+        // Its samples are cleared, and whatever else reached them writes them again.
+        std::vector<Primitive> left;
+        std::unordered_set<int64_t> cleared;
+        for (const Primitive &q : *baked_) {
+            if (!gone(q)) { left.push_back(q); continue; }
+            for (int z = q.bounds.min_voxel.z; z <= q.bounds.max_voxel.z; z++)
+                for (int y = q.bounds.min_voxel.y; y <= q.bounds.max_voxel.y; y++)
+                    for (int x = q.bounds.min_voxel.x; x <= q.bounds.max_voxel.x; x++) cleared.insert(pack(x, y, z));
         }
-        if (!left.empty()) runs.for_write(kv.first) = std::move(left);
-    }
-    removed_ = runs;
-    Layers spans;
-    for (const auto &kv : layers_) {
-        std::vector<Span> left;
-        for (const Span &s : kv.second) {
-            if ((double)s.time <= p_time) { left.push_back(s); continue; }
-            grow(Vector3i(x_of(kv.first) - 1, (int)std::floor(s.y0) - 1, z_of(kv.first) - 1), Vector3i(x_of(kv.first) + 1, (int)std::ceil(s.y1) + 1, z_of(kv.first) + 1));
-            layer_count--;
+        Overrides &samples = for_write(overrides_);
+        for (const int64_t key : cleared) {
+            const auto root = rooted_->find(key);
+            if (root == rooted_->end()) samples.erase(key);
+            else samples[key] = root->second;
         }
-        if (!left.empty()) spans.for_write(kv.first) = std::move(left);
+        for (const Primitive &q : left)
+            if (q.bounds.min_voxel.x <= b.max_voxel.x && q.bounds.max_voxel.x >= b.min_voxel.x && q.bounds.min_voxel.y <= b.max_voxel.y &&
+                q.bounds.max_voxel.y >= b.min_voxel.y && q.bounds.min_voxel.z <= b.max_voxel.z && q.bounds.max_voxel.z >= b.min_voxel.z) carve_into(samples, q, &cleared);
+        baked_ = std::make_shared<std::vector<Primitive>>(std::move(left));
     }
-    layers_ = spans;
-    if (b.valid) {
-        latest_time_ = std::min(latest_time_, p_time);
-        revision_counter++;
-    }
+
+    // Only the columns that lose something are written: the rest stays shared with the workers.
+    const auto thin = [&](auto &r_table, size_t &r_count, auto &&p_lo, auto &&p_hi) {
+        std::vector<int64_t> hit;
+        for (const auto &kv : r_table)
+            for (const auto &e : kv.second) if (p_gone(e.cause, e.time)) { hit.push_back(kv.first); break; }
+        for (const int64_t key : hit) {
+            auto &column = r_table.for_write(key);
+            column.erase(std::remove_if(column.begin(), column.end(), [&](const auto &e) {
+                if (!p_gone(e.cause, e.time)) return false;
+                grow(Vector3i(x_of(key) - 1, p_lo(e) - 1, z_of(key) - 1), Vector3i(x_of(key) + 1, p_hi(e) + 1, z_of(key) + 1));
+                r_count--;
+                return true;
+            }), column.end());
+            if (column.empty()) r_table.erase(key);
+        }
+    };
+    thin(removed_, removed_count, [](const Gone &g) { return g.y0; }, [](const Gone &g) { return g.y1; });
+    thin(layers_, layer_count, [](const Span &s) { return (int)std::floor(s.y0); }, [](const Span &s) { return (int)std::ceil(s.y1); });
+    if (b.valid) revision_counter++;
     return b;
+}
+
+VividEditBounds VividVoxelEdits::rewind(double p_time) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const VividEditBounds b = forget([t = (float)p_time](uint32_t, float p_when) { return p_when > t; });
+    if (b.valid) latest_time_ = std::min(latest_time_, p_time);
+    return b;
+}
+
+VividEditBounds VividVoxelEdits::undo(const std::vector<uint32_t> &p_causes, double p_time) {
+    std::lock_guard<std::mutex> lock(mutex);
+    return forget([&, t = (float)p_time](uint32_t p_cause, float p_when) {
+        return p_when > t && std::binary_search(p_causes.begin(), p_causes.end(), p_cause);
+    });
+}
+
+std::vector<VividVoxelEdits::Deed> VividVoxelEdits::done_after(double p_time, const Vector3 &p_centre, float p_radius) const {
+    const float t = (float)p_time;
+    const auto near = [&](const Vector3 &lo, const Vector3 &hi) {
+        return p_radius < 0.0f || p_centre.clamp(lo, hi).distance_squared_to(p_centre) <= p_radius * p_radius;
+    };
+    std::set<Deed> found;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const std::vector<Primitive> *list : { &prims, (const std::vector<Primitive> *)baked_.get() })
+        for (const Primitive &q : *list)
+            if ((float)q.time > t && near(Vector3(q.bounds.min_voxel), Vector3(q.bounds.max_voxel))) found.insert({ q.cause, (float)q.time });
+    for (const auto &kv : removed_) {
+        const float x = (float)(int32_t)(kv.first >> 32), z = (float)(int32_t)(uint32_t)kv.first;
+        for (const Gone &g : kv.second) if (g.time > t && near(Vector3(x, (float)g.y0, z), Vector3(x, (float)g.y1, z))) found.insert({ g.cause, g.time });
+    }
+    for (const auto &kv : layers_) {
+        const float x = (float)(int32_t)(kv.first >> 32), z = (float)(int32_t)(uint32_t)kv.first;
+        for (const Span &s : kv.second) if (s.time > t && near(Vector3(x, s.y0, z), Vector3(x, s.y1, z))) found.insert({ s.cause, s.time });
+    }
+    return std::vector<Deed>(found.begin(), found.end());
+}
+
+uint32_t VividVoxelEdits::newest_cause() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return newest_cause_;
+}
+
+int VividVoxelEdits::baked_count() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return (int)baked_->size();
 }
 
 void VividVoxelEdits::adopt(const VividVoxelEdits &p_owner, const VividEditBounds &p_owned, const VividEditBounds &p_clip) {
@@ -443,8 +510,10 @@ void VividVoxelEdits::adopt(const VividVoxelEdits &p_owner, const VividEditBound
     for (const auto &kv : p_owner.overrides()) {
         const int x = (int)((kv.first >> 42) & 0x1FFFFF) - (1 << 20), z = (int)(kv.first & 0x1FFFFF) - (1 << 20);
         if (x < p_clip.min_voxel.x || x > p_clip.max_voxel.x || z < p_clip.min_voxel.z || z > p_clip.max_voxel.z) continue;
-        const auto at = overrides_for_write().emplace(kv.first, kv.second);
-        if (!at.second) at.first->second = std::min(at.first->second, kv.second);
+        for (std::shared_ptr<Overrides> *samples : { &overrides_, &rooted_ }) { // of an old save: nobody can take them back
+            const auto at = for_write(*samples).emplace(kv.first, kv.second);
+            if (!at.second) at.first->second = std::min(at.first->second, kv.second);
+        }
     }
     floor_y = std::min(floor_y, p_owner.floor_y);
     ceiling_y = std::max(ceiling_y, p_owner.ceiling_y);
@@ -470,7 +539,8 @@ VividEditBounds VividVoxelEdits::add_layers(const std::vector<Layer> &p_layers, 
         if (!(l.y0 < l.y1)) continue;
         if (p_clip.valid && (l.x < p_clip.min_voxel.x || l.x > p_clip.max_voxel.x ||
                              l.z < p_clip.min_voxel.z || l.z > p_clip.max_voxel.z)) continue;
-        push_span(column_key(l.x, l.z), { l.y0, l.y1, (float)p_time, l.solid });
+        push_span(column_key(l.x, l.z), { l.y0, l.y1, (float)p_time, l.solid, l.cause });
+        newest_cause_ = std::max(newest_cause_, l.cause);
         if (l.solid) ceiling_y = std::max(ceiling_y, l.y1);
         else floor_y = std::min(floor_y, std::floor(l.y0) - 1.0f);
         const Vector3i lo(l.x - 1, (int)std::floor(l.y0) - 1, l.z - 1), hi(l.x + 1, (int)std::ceil(l.y1) + 1, l.z + 1);
@@ -575,6 +645,9 @@ void VividVoxelEdits::copy_from(const VividVoxelEdits &p_other) {
     std::scoped_lock lock(mutex, p_other.mutex);
     prims = p_other.prims;
     overrides_ = p_other.overrides_;
+    baked_ = p_other.baked_;
+    rooted_ = p_other.rooted_;
+    newest_cause_ = p_other.newest_cause_;
     removed_ = p_other.removed_;
     removed_count = p_other.removed_count;
     layers_ = p_other.layers_;
@@ -616,23 +689,22 @@ void VividVoxelEdits::add_primitive(Primitive &p_prim) {
     if (p_prim.shape != PRIM_BLADE && (float)p_prim.bounds.min_voxel.y < floor_y) floor_y = (float)p_prim.bounds.min_voxel.y;
     prims.push_back(p_prim);
     if (p_prim.time > latest_time_) latest_time_ = p_prim.time;
+    newest_cause_ = std::max(newest_cause_, p_prim.cause);
     if ((int)prims.size() > MAX_PRIMITIVES) bake_locked(KEEP_PRIMITIVES);
     revision_counter++;
 }
 
 void VividVoxelEdits::bake_locked(int p_keep) {
     const size_t count = prims.size() - std::min(prims.size(), (size_t)std::max(p_keep, 0));
-    for (size_t i = 0; i < count; i++) { // in the order they landed: the newest stay rewindable
+    Overrides &samples = for_write(overrides_);
+    std::vector<Primitive> baked = *baked_;
+    for (size_t i = 0; i < count; i++) { // in the order they landed
         const Primitive &q = prims[i];
         if (q.shape == PRIM_BLADE) continue;
         const VividEditBounds &b = q.bounds;
-        for (int z = b.min_voxel.z; z <= b.max_voxel.z; z++) {
-            for (int y = b.min_voxel.y; y <= b.max_voxel.y; y++) {
-                for (int x = b.min_voxel.x; x <= b.max_voxel.x; x++) {
-                    carve_at(x, y, z, q.cut(Vector3((float)x, (float)y, (float)z)));
-                }
-            }
-        }
+        carve_into(samples, q);
+        floor_y = std::min(floor_y, (float)b.min_voxel.y);
+        baked.push_back(q);
         // The samples know no order: what the brush took from older layers becomes a layer.
         std::vector<std::pair<int64_t, Span>> hollows;
         for (const auto &kv : layers_) {
@@ -640,10 +712,17 @@ void VividVoxelEdits::bake_locked(int p_keep) {
             float lo, hi;
             if (x < b.min_voxel.x || x > b.max_voxel.x || z < b.min_voxel.z || z > b.max_voxel.z || kv.second.front().time >= (float)q.time ||
                 !column_span(q.center, q.half, q.shape, q.inv_basis, (float)x, (float)z, lo, hi)) continue;
-            hollows.push_back({ kv.first, { lo, hi, (float)q.time, false } });
+            hollows.push_back({ kv.first, { lo, hi, (float)q.time, false, q.cause } });
         }
         for (const auto &h : hollows) push_span(h.first, h.second);
     }
+    if ((int)baked.size() > MAX_BAKED) {
+        const auto half = baked.begin() + (ptrdiff_t)(baked.size() / 2);
+        Overrides &rooted = for_write(rooted_);
+        for (auto q = baked.begin(); q != half; ++q) carve_into(rooted, *q);
+        baked.erase(baked.begin(), half);
+    }
+    baked_ = std::make_shared<std::vector<Primitive>>(std::move(baked));
     // Samples cannot say what a blade parted: it stays, up to a number no fight reaches.
     size_t excess = 0;
     for (const Primitive &q : prims) excess += q.shape == PRIM_BLADE;
@@ -692,6 +771,9 @@ int VividVoxelEdits::edit_count() const {
 void VividVoxelEdits::clear() {
     std::lock_guard<std::mutex> lock(mutex);
     overrides_ = std::make_shared<Overrides>();
+    rooted_ = std::make_shared<Overrides>();
+    baked_ = std::make_shared<std::vector<Primitive>>();
+    newest_cause_ = 0;
     prims.clear();
     removed_ = Removed();
     removed_count = 0;
@@ -715,17 +797,22 @@ constexpr uint32_t EDITS_MAGIC_V3 = 0x33454656u; // "VFE3": + latest_time, per-p
 constexpr uint32_t EDITS_MAGIC_V4 = 0x34454656u; // "VFE4": + removed runs
 constexpr uint32_t EDITS_MAGIC_V5 = 0x35454656u; // "VFE5": + layers
 constexpr uint32_t EDITS_MAGIC_V6 = 0x36454656u; // "VFE6": + per-run time
+constexpr uint32_t EDITS_MAGIC_V7 = 0x37454656u; // "VFE7": + causes, baked brushes
 constexpr size_t EDITS_HEADER_V1 = 4 + 4 + 4 + 4;
 constexpr size_t EDITS_HEADER_V2 = 4 + 4 + 4 + 4 + 4;
 constexpr size_t EDITS_HEADER_V3 = 4 + 4 + 4 + 8 + 4 + 4;
 constexpr size_t EDITS_HEADER_V4 = EDITS_HEADER_V3 + 4;
 constexpr size_t EDITS_HEADER_V5 = EDITS_HEADER_V4 + 4;
+constexpr size_t EDITS_HEADER = EDITS_HEADER_V5 + 4 + 4;
 constexpr size_t EDITS_RUN_RECORD_V5 = 4 * 4;
-constexpr size_t EDITS_RUN_RECORD = 5 * 4;
-constexpr size_t EDITS_LAYER_RECORD = 6 * 4;
+constexpr size_t EDITS_RUN_RECORD_V6 = 5 * 4;
+constexpr size_t EDITS_RUN_RECORD = 6 * 4;
+constexpr size_t EDITS_LAYER_RECORD_V5 = 6 * 4;
+constexpr size_t EDITS_LAYER_RECORD = 7 * 4;
 constexpr size_t EDITS_RECORD = 8 + 4;
 constexpr size_t EDITS_PRIM_RECORD_V2 = 4 + 12 + 12 + 36 + 24;
 constexpr size_t EDITS_PRIM_RECORD_V3 = EDITS_PRIM_RECORD_V2 + 8;
+constexpr size_t EDITS_PRIM_RECORD = EDITS_PRIM_RECORD_V3 + 4;
 
 template <typename T>
 inline void put(uint8_t *&p, T v) {
@@ -746,31 +833,41 @@ inline bool finite3(const Vector3 &v) {
 
 std::vector<uint8_t> VividVoxelEdits::serialize() const {
     std::lock_guard<std::mutex> lock(mutex);
-    std::vector<uint8_t> out(EDITS_HEADER_V5 + layer_count * EDITS_LAYER_RECORD + prims.size() * EDITS_PRIM_RECORD_V3 +
-                             overrides().size() * EDITS_RECORD + removed_count * EDITS_RUN_RECORD);
+    const size_t rooted = baked_->empty() ? 0 : rooted_->size(); // without baked brushes they are the samples themselves
+    std::vector<uint8_t> out(EDITS_HEADER + layer_count * EDITS_LAYER_RECORD + (prims.size() + baked_->size()) * EDITS_PRIM_RECORD +
+                             (overrides().size() + rooted) * EDITS_RECORD + removed_count * EDITS_RUN_RECORD);
     uint8_t *p = out.data();
-    put<uint32_t>(p, EDITS_MAGIC_V6);
-    put<uint32_t>(p, 6u);
+    put<uint32_t>(p, EDITS_MAGIC_V7);
+    put<uint32_t>(p, 7u);
     put<float>(p, floor_y);
     put<double>(p, latest_time_);
     put<uint32_t>(p, (uint32_t)prims.size());
     put<uint32_t>(p, (uint32_t)overrides().size());
     put<uint32_t>(p, (uint32_t)removed_count);
     put<uint32_t>(p, (uint32_t)layer_count);
-    for (const Primitive &q : prims) {
-        put<uint32_t>(p, q.shape);
-        for (int i = 0; i < 3; i++) put<float>(p, q.center[i]);
-        for (int i = 0; i < 3; i++) put<float>(p, q.half[i]);
-        for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 3; c++) put<float>(p, q.basis[r][c]);
-        put<int32_t>(p, q.bounds.min_voxel.x); put<int32_t>(p, q.bounds.min_voxel.y); put<int32_t>(p, q.bounds.min_voxel.z);
-        put<int32_t>(p, q.bounds.max_voxel.x); put<int32_t>(p, q.bounds.max_voxel.y); put<int32_t>(p, q.bounds.max_voxel.z);
-        put<double>(p, q.time);
-    }
-    for (const auto &kv : overrides()) {
-        put<int64_t>(p, kv.first);
-        put<float>(p, kv.second);
-    }
+    put<uint32_t>(p, (uint32_t)baked_->size());
+    put<uint32_t>(p, (uint32_t)rooted);
+    const auto put_brushes = [&p](const std::vector<Primitive> &p_list) {
+        for (const Primitive &q : p_list) {
+            put<uint32_t>(p, q.shape);
+            for (int i = 0; i < 3; i++) put<float>(p, q.center[i]);
+            for (int i = 0; i < 3; i++) put<float>(p, q.half[i]);
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++) put<float>(p, q.basis[r][c]);
+            put<int32_t>(p, q.bounds.min_voxel.x); put<int32_t>(p, q.bounds.min_voxel.y); put<int32_t>(p, q.bounds.min_voxel.z);
+            put<int32_t>(p, q.bounds.max_voxel.x); put<int32_t>(p, q.bounds.max_voxel.y); put<int32_t>(p, q.bounds.max_voxel.z);
+            put<double>(p, q.time);
+            put<uint32_t>(p, q.cause);
+        }
+    };
+    const auto put_samples = [&p](const Overrides &p_samples) {
+        for (const auto &kv : p_samples) {
+            put<int64_t>(p, kv.first);
+            put<float>(p, kv.second);
+        }
+    };
+    put_brushes(prims);
+    put_samples(overrides());
     for (const auto &kv : removed_) {
         for (const auto &r : kv.second) {
             put<int32_t>(p, (int32_t)(kv.first >> 32));
@@ -778,6 +875,7 @@ std::vector<uint8_t> VividVoxelEdits::serialize() const {
             put<int32_t>(p, r.y0);
             put<int32_t>(p, r.y1);
             put<float>(p, r.time);
+            put<uint32_t>(p, r.cause);
         }
     }
     for (const auto &kv : layers_) {
@@ -788,8 +886,11 @@ std::vector<uint8_t> VividVoxelEdits::serialize() const {
             put<float>(p, s.y1);
             put<float>(p, s.time);
             put<uint32_t>(p, s.solid ? 1u : 0u);
+            put<uint32_t>(p, s.cause);
         }
     }
+    put_brushes(*baked_);
+    if (rooted > 0) put_samples(*rooted_);
     return out;
 }
 
@@ -800,7 +901,7 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
     const uint32_t version = get<uint32_t>(p);
     const float floor = get<float>(p);
 
-    uint32_t prim_count = 0, count = 0, run_count = 0, span_count = 0;
+    uint32_t prim_count = 0, count = 0, run_count = 0, span_count = 0, baked_count = 0, rooted_count = 0;
     double latest = 0.0;
     bool has_times = false;
     if (magic == EDITS_MAGIC_V1 && version == 1) {
@@ -814,59 +915,71 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
             return false;
         }
     } else if ((magic == EDITS_MAGIC_V3 && version == 3) || (magic == EDITS_MAGIC_V4 && version == 4) ||
-               (magic == EDITS_MAGIC_V5 && version == 5) || (magic == EDITS_MAGIC_V6 && version == 6)) {
-        const size_t header = version >= 5 ? EDITS_HEADER_V5 : (version == 4 ? EDITS_HEADER_V4 : EDITS_HEADER_V3);
+               (magic == EDITS_MAGIC_V5 && version == 5) || (magic == EDITS_MAGIC_V6 && version == 6) ||
+               (magic == EDITS_MAGIC_V7 && version == 7)) {
+        const size_t header = version >= 7 ? EDITS_HEADER : version >= 5 ? EDITS_HEADER_V5 : (version == 4 ? EDITS_HEADER_V4 : EDITS_HEADER_V3);
         if (p_size < header) return false;
         latest = get<double>(p);
         prim_count = get<uint32_t>(p);
         count = get<uint32_t>(p);
         if (version >= 4) run_count = get<uint32_t>(p);
         if (version >= 5) span_count = get<uint32_t>(p);
+        if (version >= 7) { baked_count = get<uint32_t>(p); rooted_count = get<uint32_t>(p); }
         has_times = true;
         if (!std::isfinite(latest) ||
-            p_size != header + (size_t)prim_count * EDITS_PRIM_RECORD_V3 + (size_t)count * EDITS_RECORD +
-                              (size_t)run_count * (version >= 6 ? EDITS_RUN_RECORD : EDITS_RUN_RECORD_V5) + (size_t)span_count * EDITS_LAYER_RECORD) {
+            p_size != header + ((size_t)prim_count + baked_count) * (version >= 7 ? EDITS_PRIM_RECORD : EDITS_PRIM_RECORD_V3) +
+                              ((size_t)count + rooted_count) * EDITS_RECORD +
+                              (size_t)run_count * (version >= 7 ? EDITS_RUN_RECORD : version >= 6 ? EDITS_RUN_RECORD_V6 : EDITS_RUN_RECORD_V5) +
+                              (size_t)span_count * (version >= 7 ? EDITS_LAYER_RECORD : EDITS_LAYER_RECORD_V5)) {
             return false;
         }
     } else {
         return false;
     }
 
+    uint32_t newest = 0;
+    const auto get_brushes = [&](uint32_t p_count, std::vector<Primitive> &r_list) {
+        r_list.reserve(p_count);
+        for (uint32_t i = 0; i < p_count; i++) {
+            Primitive q;
+            q.shape = get<uint32_t>(p);
+            if (q.shape > PRIM_WEDGE) return false;
+            for (int k = 0; k < 3; k++) q.center[k] = get<float>(p);
+            for (int k = 0; k < 3; k++) q.half[k] = get<float>(p);
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++) q.basis[r][c] = get<float>(p);
+            q.bounds.min_voxel.x = get<int32_t>(p); q.bounds.min_voxel.y = get<int32_t>(p); q.bounds.min_voxel.z = get<int32_t>(p);
+            q.bounds.max_voxel.x = get<int32_t>(p); q.bounds.max_voxel.y = get<int32_t>(p); q.bounds.max_voxel.z = get<int32_t>(p);
+            if (has_times) {
+                q.time = get<double>(p);
+                if (!std::isfinite(q.time)) return false;
+            }
+            if (version >= 7) newest = std::max(newest, q.cause = get<uint32_t>(p));
+            q.bounds.valid = q.bounds.min_voxel.x <= q.bounds.max_voxel.x &&
+                             q.bounds.min_voxel.y <= q.bounds.max_voxel.y &&
+                             q.bounds.min_voxel.z <= q.bounds.max_voxel.z;
+            if (!q.bounds.valid || !finite3(q.center) || !finite3(q.half) || !finite3(q.basis[0]) ||
+                !finite3(q.basis[1]) || !finite3(q.basis[2]) || q.half.x <= 0.0f) {
+                return false;
+            }
+            q.inv_basis = q.basis.inverse();
+            r_list.push_back(q);
+        }
+        return true;
+    };
+    const auto get_samples = [&](uint32_t p_count, Overrides &r_samples) {
+        r_samples.reserve(p_count);
+        for (uint32_t i = 0; i < p_count; i++) {
+            const int64_t key = get<int64_t>(p);
+            const float v = get<float>(p);
+            if (!std::isfinite(v)) return false;
+            r_samples[key] = v;
+        }
+        return true;
+    };
     std::vector<Primitive> loaded_prims;
-    loaded_prims.reserve(prim_count);
-    for (uint32_t i = 0; i < prim_count; i++) {
-        Primitive q;
-        q.shape = get<uint32_t>(p);
-        if (q.shape > PRIM_WEDGE) return false;
-        for (int k = 0; k < 3; k++) q.center[k] = get<float>(p);
-        for (int k = 0; k < 3; k++) q.half[k] = get<float>(p);
-        for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 3; c++) q.basis[r][c] = get<float>(p);
-        q.bounds.min_voxel.x = get<int32_t>(p); q.bounds.min_voxel.y = get<int32_t>(p); q.bounds.min_voxel.z = get<int32_t>(p);
-        q.bounds.max_voxel.x = get<int32_t>(p); q.bounds.max_voxel.y = get<int32_t>(p); q.bounds.max_voxel.z = get<int32_t>(p);
-        if (has_times) {
-            q.time = get<double>(p);
-            if (!std::isfinite(q.time)) return false;
-        }
-        q.bounds.valid = q.bounds.min_voxel.x <= q.bounds.max_voxel.x &&
-                         q.bounds.min_voxel.y <= q.bounds.max_voxel.y &&
-                         q.bounds.min_voxel.z <= q.bounds.max_voxel.z;
-        if (!q.bounds.valid || !finite3(q.center) || !finite3(q.half) || !finite3(q.basis[0]) ||
-            !finite3(q.basis[1]) || !finite3(q.basis[2]) || q.half.x <= 0.0f) {
-            return false;
-        }
-        q.inv_basis = q.basis.inverse();
-        loaded_prims.push_back(q);
-    }
-
     const auto loaded = std::make_shared<Overrides>();
-    loaded->reserve(count);
-    for (uint32_t i = 0; i < count; i++) {
-        const int64_t key = get<int64_t>(p);
-        const float v = get<float>(p);
-        if (!std::isfinite(v)) return false;
-        (*loaded)[key] = v;
-    }
+    if (!get_brushes(prim_count, loaded_prims) || !get_samples(count, *loaded)) return false;
 
     std::vector<Run> runs(run_count);
     std::vector<float> run_times(run_count, 0.0f);
@@ -874,6 +987,7 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
         Run &r = runs[i];
         r.x = get<int32_t>(p); r.z = get<int32_t>(p); r.y0 = get<int32_t>(p); r.y1 = get<int32_t>(p);
         if (version >= 6) run_times[i] = get<float>(p);
+        if (version >= 7) newest = std::max(newest, r.cause = get<uint32_t>(p));
         if (r.y0 > r.y1 || !std::isfinite(run_times[i])) return false;
     }
     std::vector<std::pair<int64_t, Span>> spans(span_count);
@@ -882,8 +996,14 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
         s.first = column_key(x, z);
         s.second.y0 = get<float>(p); s.second.y1 = get<float>(p); s.second.time = get<float>(p);
         s.second.solid = get<uint32_t>(p) != 0;
+        s.second.cause = version >= 7 ? get<uint32_t>(p) : 0u;
+        newest = std::max(newest, s.second.cause);
         if (!std::isfinite(s.second.y0) || !std::isfinite(s.second.y1) || !std::isfinite(s.second.time) || !(s.second.y0 < s.second.y1)) return false;
     }
+    const auto loaded_baked = std::make_shared<std::vector<Primitive>>();
+    auto loaded_rooted = std::make_shared<Overrides>();
+    if (!get_brushes(baked_count, *loaded_baked) || !get_samples(rooted_count, *loaded_rooted)) return false;
+    if (baked_count == 0) loaded_rooted = loaded;
 
     std::lock_guard<std::mutex> lock(mutex);
     removed_ = Removed();
@@ -897,6 +1017,9 @@ bool VividVoxelEdits::deserialize(const uint8_t *p_data, size_t p_size, uint32_t
         if (s.second.solid) ceiling_y = std::max(ceiling_y, s.second.y1);
     }
     overrides_ = loaded;
+    baked_ = loaded_baked;
+    rooted_ = loaded_rooted;
+    newest_cause_ = newest;
     prims.swap(loaded_prims);
     latest_time_ = latest;
     for (const Primitive &q : prims) latest_time_ = std::max(latest_time_, q.time);

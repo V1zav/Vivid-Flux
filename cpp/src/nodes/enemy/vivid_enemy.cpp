@@ -1,4 +1,5 @@
 #include "vivid_enemy.h"
+#include "../../core/vivid_fluid.h"
 #include "vivid_enemy_director.h"
 #include "vivid_enemy_path.h"
 #include "../terrain/vivid_terrain_manager.h"
@@ -494,7 +495,7 @@ void VividEnemy::_near_tick(float p_delta) {
         }
     }
 
-    Vector3 v = get_velocity();
+    Vector3 v = get_velocity() - stream;
     float rise = v.dot(up);
     Vector3 along = v - up * rise;
     const bool floor = is_on_floor();
@@ -526,7 +527,19 @@ void VividEnemy::_near_tick(float p_delta) {
             _turn(player && to.length() < _kind()->get_attack_range() + 4.0f ? to : wish, p_delta);
         }
     }
-    set_velocity(along + up * rise);
+    stream = Vector3();
+    if (const VividTerrainManager *terrain = _terrain(); terrain && terrain->water && up.y > 0.7f) {
+        const Vector3 feet = get_global_position();
+        const VividWater::State water = terrain->water->at(feet);
+        const float under = water.near ? vivid_fluid::sunk(water.level, feet.y, _kind()->get_body_height()) : 0.0f;
+        if (under > 0.0f) { // it swims as well as anyone (WATER)
+            if (!floor) rise += vivid_fluid::lift(pull.length(), under, vivid_fluid::BODY) * p_delta;
+            rise = vivid_fluid::drag(rise, 3.0f * vivid_fluid::BODY_DRAG * under, p_delta);
+            along = along.limit_length(move_speed * vivid_fluid::slowed(under));
+            stream = water.flow * vivid_fluid::carried(under);
+        }
+    }
+    set_velocity(along + stream + up * rise);
     move_and_slide();
     travel += planar(get_velocity(), up).length() * p_delta;
     _face();
@@ -546,7 +559,9 @@ void VividEnemy::_far_step(float p_delta) {
     if (step > 0.001f) {
         for (const float turn : { 0.0f, 0.8f, -0.8f, 1.6f, -1.6f }) {
             const Vector3 way = wish.rotated(Vector3(0, 1, 0), turn) * p_delta;
-            const float h = terrain->ground_height(from.x + way.x, from.z + way.z);
+            float h = terrain->ground_height(from.x + way.x, from.z + way.z);
+            const vivid_hydrology::Water water = terrain->get_biome_data()->water_at(from.x + way.x, from.z + way.z);
+            if (water.here) h = MAX(h, water.level - vivid_fluid::BODY * _kind()->get_body_height()); // swims
             if (h - from.y > step * FAR_SLOPE) continue;
             to = Vector3(from.x + way.x, h, from.z + way.z);
             heading = way.normalized();

@@ -39,10 +39,9 @@ VividBiomeData::VividBiomeData() {
 VividBiomeData::~VividBiomeData() {}
 
 // FIX #6: emit_changed() в сеттерах для уведомления Inspector и системы сохранения
-void VividBiomeData::set_water_level(float level) { water_level = level; emit_changed(); }
 void VividBiomeData::set_refraction_mode(RefractionMode mode) { refraction_mode = mode; apply_refraction_mode(); emit_changed(); }
 
-float VividBiomeData::calculate_height(float x, float z) const {
+float VividBiomeData::_land_height(float x, float z) const {
     if (base_noise.is_null()) return 0.0f;
 
     // Shape lives in vivid_landform (relief x regions). The Inspector noises add what they are
@@ -53,9 +52,42 @@ float VividBiomeData::calculate_height(float x, float z) const {
     return std::max(-128.0f, h); // bounded floor keeps the voxel grid / collision sane
 }
 
+float VividBiomeData::calculate_height(float x, float z) const {
+    return hydrology().carve(x, z, _land_height(x, z));
+}
+
+float VividBiomeData::calculate_height_coarse(float x, float z, float p_step) const {
+    return hydrology().carve(x, z, _land_height(x, z), 0.5f * p_step);
+}
+
+const vivid_hydrology::Map &VividBiomeData::hydrology() const {
+    if (const vivid_hydrology::Map *m = water_map.load(std::memory_order_acquire)) return *m;
+    std::lock_guard<std::mutex> lock(water_mutex);
+    if (const vivid_hydrology::Map *m = water_map.load(std::memory_order_acquire)) return *m;
+    water_maps.push_back(std::make_unique<vivid_hydrology::Map>(landform, [this](float x, float z) { return _land_height(x, z); }));
+    water_map.store(water_maps.back().get(), std::memory_order_release);
+    return *water_maps.back();
+}
+
+// Sand and gravel on beds and shores, ice where the water froze. One rule for the colour of the
+// ground and for what it is made of.
+vivid_landform::Cover VividBiomeData::_cover_at(float x, float z, float *r_sand) const {
+    if (r_sand) *r_sand = 0.0f;
+    vivid_landform::Cover k = vivid_landform::cover_at(landform, x, z);
+    const vivid_hydrology::Shore s = hydrology().domain_of(x, z).shore_at(x, z);
+    if (s.sand <= 0.0f && s.ice <= 0.0f) return k;
+    const float sand = s.sand * (1.0f - 0.75f * std::max(k.basalt, k.ice)); // black and moraine shores
+    const float keep = (1.0f - sand) * (1.0f - s.ice);
+    k.basalt *= keep; k.crystal *= keep; k.dust *= keep;
+    k.ice = std::max(k.ice * keep, s.ice);
+    if (r_sand) *r_sand = sand;
+    else k.dust = std::max(k.dust, sand); // to dig, sand is as loose as dust
+    return k;
+}
+
 int VividBiomeData::ground_kind_at(float p_x, float p_z, float p_depth) const {
     constexpr float DUST_DEPTH = 8.0f;
-    const vivid_landform::Cover k = vivid_landform::cover_at(landform, p_x, p_z);
+    const vivid_landform::Cover k = _cover_at(p_x, p_z);
     if (k.basalt > 0.5f) return VividGroundMaterial::BASALT;
     if (k.ice > 0.5f) return VividGroundMaterial::ICE;
     if (k.crystal > 0.5f) return VividGroundMaterial::CRYSTAL;
@@ -78,8 +110,10 @@ PackedColorArray VividBiomeData::cover_colors(const PackedVector3Array &p_local,
     const Vector3 *v = p_local.ptr();
     Color *c = out.ptrw();
     for (int i = 0; i < n; i++) {
-        const vivid_landform::Cover k = vivid_landform::cover_at(landform, p_origin_x + v[i].x, p_origin_z + v[i].z);
-        c[i] = Color(k.basalt, k.ice, k.crystal, k.dust);
+        float sand;
+        const vivid_landform::Cover k = _cover_at(p_origin_x + v[i].x, p_origin_z + v[i].z, &sand);
+        // The four channels are taken, but no place has all four kinds: what is common to them is sand.
+        c[i] = Color(k.basalt, k.ice, k.crystal, k.dust) * (1.0f - sand) + Color(sand, sand, sand, sand);
     }
     return out;
 }
@@ -421,9 +455,9 @@ void VividBiomeData::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_mountains_ratio", "ratio"), &VividBiomeData::set_mountains_ratio);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "mountains_ratio", PROPERTY_HINT_RANGE, "0,100"), "set_mountains_ratio", "get_mountains_ratio");
 
-    ClassDB::bind_method(D_METHOD("get_water_level"), &VividBiomeData::get_water_level);
-    ClassDB::bind_method(D_METHOD("set_water_level", "level"), &VividBiomeData::set_water_level);
-    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "water_level"), "set_water_level", "get_water_level");
+    ClassDB::bind_method(D_METHOD("get_water_amount"), &VividBiomeData::get_water_amount);
+    ClassDB::bind_method(D_METHOD("set_water_amount", "amount"), &VividBiomeData::set_water_amount);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "water_amount", PROPERTY_HINT_RANGE, "0.0,3.0,0.05"), "set_water_amount", "get_water_amount");
 
     // ===== FANTASY SHAPING (terraces / plateaus / canyons) =====
     // Coverage ratios (share of the world each feature occupies).

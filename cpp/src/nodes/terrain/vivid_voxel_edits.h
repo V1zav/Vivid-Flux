@@ -57,6 +57,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 namespace godot {
@@ -85,7 +86,7 @@ public:
     // world clock). Stored with the primitive; the basis for rewinding edits later.
     VividEditBounds carve_sphere(const Vector3 &p_center, float p_radius,
                                  const VividEditBounds &p_clip = VividEditBounds(),
-                                 double p_time = 0.0);
+                                 double p_time = 0.0, uint32_t p_cause = 0);
 
     // Blade cut / slab removal. Box SDF: flat faces, hard 90-degree edges. This is the brush the
     // art direction wants for weapon cuts — a sphere can only ever leave a rounded crater,
@@ -97,7 +98,7 @@ public:
     VividEditBounds carve_box(const Vector3 &p_center, const Vector3 &p_half_extents,
                               const Basis &p_basis = Basis(),
                               const VividEditBounds &p_clip = VividEditBounds(),
-                              double p_time = 0.0);
+                              double p_time = 0.0, uint32_t p_cause = 0);
 
     // BLADE: a cut with no width. It takes no sample away, it parts the samples on its two sides:
     // what it separates from the bedrock breaks off standing exactly where it stood, and both faces
@@ -125,7 +126,7 @@ public:
     static constexpr float GONE = -1.0f;
     static VividEditBounds blade_bounds(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis);
     VividEditBounds part(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis,
-                         const VividEditBounds &p_clip = VividEditBounds(), double p_time = 0.0);
+                         const VividEditBounds &p_clip = VividEditBounds(), double p_time = 0.0, uint32_t p_cause = 0);
     std::vector<Blade> blades() const;
 
     // FISSURE: a stretch of a crack. Basis: along, across, out of the ground. Half extents: length,
@@ -133,7 +134,7 @@ public:
     // Narrows to WEDGE_TIP at the bottom, or it would slip between the samples.
     static VividEditBounds wedge_bounds(const Vector3 &p_center, const Vector3 &p_half, const Basis &p_basis);
     VividEditBounds carve_wedge(const Vector3 &p_center, const Vector3 &p_half, const Basis &p_basis,
-                                const VividEditBounds &p_clip = VividEditBounds(), double p_time = 0.0);
+                                const VividEditBounds &p_clip = VividEditBounds(), double p_time = 0.0, uint32_t p_cause = 0);
     static constexpr float WEDGE_TIP = 0.55f;
 
     // Slumped pit in loose ground: everything above a cone of the given slope opening upwards
@@ -150,15 +151,25 @@ public:
     // consulted by carve_height, so a felled hill is gone from the far mesh too.
     struct Run {
         int32_t x = 0, z = 0, y0 = 0, y1 = 0; // inclusive
+        uint32_t cause = 0;
     };
     VividEditBounds remove_runs(const std::vector<Run> &p_runs, double p_time,
                                 const VividEditBounds &p_clip = VividEditBounds());
 
     // ===== REWIND (EDIT-REWIND) =====
     // Forgets everything that happened after p_time: the land of that moment. Every record carries
-    // its time, and nothing newer than KEEP_PRIMITIVES brushes is ever baked, so the recent past
-    // is always there. Returns the box that changed.
+    // its time, a baked brush too (see baked_). Returns the box that changed.
     VividEditBounds rewind(double p_time);
+
+    // CAUSE: every record also carries the number of the blow it comes from, whether the blow did it
+    // itself or a stone it set free did it a minute later (vivid_history.h). 0 = nobody knows: a save
+    // older than version 7. What belongs together goes back together, and the neighbours stay.
+    // Forgets what these blows (sorted) did after p_time.
+    VividEditBounds undo(const std::vector<uint32_t> &p_causes, double p_time);
+    // Everything recorded after p_time that comes within p_radius of p_centre (p_radius < 0: anywhere).
+    struct Deed { uint32_t cause; float time; bool operator<(const Deed &o) const { return cause != o.cause ? cause < o.cause : time < o.time; } };
+    std::vector<Deed> done_after(double p_time, const Vector3 &p_centre = Vector3(), float p_radius = -1.0f) const; // sorted, no doubles
+    uint32_t newest_cause() const;
 
     // Saves older than version 6 were written when a chunk missed every brush that landed while it
     // was not in the scene: a neighbour answers for its own columns (p_owned) and for the brushes.
@@ -173,6 +184,7 @@ public:
         int32_t x = 0, z = 0;
         float y0 = 0.0f, y1 = 0.0f;
         bool solid = false; // true: ground is added in the span, false: it is taken out
+        uint32_t cause = 0;
     };
     VividEditBounds add_layers(const std::vector<Layer> &p_layers, double p_time,
                                const VividEditBounds &p_clip = VividEditBounds());
@@ -230,6 +242,10 @@ public:
     // automatically past MAX_PRIMITIVES; public for tests.
     void bake_primitives(int p_keep = 0); // all but the newest p_keep
     static const int MAX_PRIMITIVES = 512, KEEP_PRIMITIVES = 256; // blades are never baked
+    // Baked brushes a chunk remembers, to be able to take one back. A hundred bytes each and read by
+    // nothing but undo(); past the limit the older half stays in the land for good.
+    static const int MAX_BAKED = 4096;
+    int baked_count() const;
 
     // ===== GRID FLOOR (cross-chunk invariant) =====
     // The lowest world Y this chunk's density grid must reach, or +FLT_MAX when untouched.
@@ -282,6 +298,8 @@ public:
     uint32_t revision() const;
 
     // ===== PERSISTENCE (EDIT-PERSIST) =====
+    // Version 7 ('VFE7') = version 6 + u32 cause in every primitive, run and layer, and after the layer
+    // count: u32 baked brushes, u32 rooted samples; they follow the layers (as primitives and samples).
     // Version 6 ('VFE6') = version 5 + f32 time in every run.
     // Version 5 ('VFE5') = version 4 + u32 layer count after the run count, and the layers
     // (i32 x, z, f32 y0, y1, time, u32 solid) at the end.
@@ -310,7 +328,6 @@ private:
 
     // Writes v at the lattice point if it carves MORE than what is already there.
     // min() is what makes repeated overlapping brushes idempotent and order-independent.
-    void carve_at(int x, int y, int z, float v);
 
     enum PrimShape : uint32_t { PRIM_SPHERE = 0, PRIM_BOX = 1, PRIM_CONE = 2, PRIM_BLADE = 3, PRIM_WEDGE = 4 };
     struct Primitive {
@@ -321,6 +338,7 @@ private:
         Basis inv_basis;       // derived, not stored
         VividEditBounds bounds; // lattice AABB this primitive may write (already clipped)
         double time = 0.0;      // world-clock seconds (EDIT-TIME); not part of same_as()
+        uint32_t cause = 0;     // nor is this
         float sdf(const Vector3 &p) const;
         // The density a brush leaves behind. SKIN: a sample exactly on the brush surface is air.
         // At density 0 it meshed as a fin of no thickness: invisible, and it held up the very
@@ -334,11 +352,13 @@ private:
     };
     void add_primitive(Primitive &p_prim); // caller holds the lock
     void bake_locked(int p_keep);
+    template <class Gone_> VividEditBounds forget(const Gone_ &p_gone); // caller holds the lock
     std::vector<Primitive> prims;
     double latest_time_ = 0.0;
+    uint32_t newest_cause_ = 0;
 
     static inline int64_t column_key(int x, int z) { return ((int64_t)x << 32) | (uint32_t)z; }
-    struct Gone { int32_t y0, y1; float time; };
+    struct Gone { int32_t y0, y1; float time; uint32_t cause; };
     // column -> [y0, y1]. Shared between copies and cloned on write: a worker's snapshot of a
     // felled hill is thousands of columns, taken on the main thread.
     using Removed = ColumnTable<Gone>;
@@ -349,6 +369,7 @@ private:
     struct Span {
         float y0, y1, time;
         bool solid;
+        uint32_t cause;
         // Density of the span alone: what a solid adds (max), what a hollow leaves (min).
         float density(float y) const {
             return solid ? std::min(y1 - y, y - y0) : std::max(y0 - y, y - y1) - Primitive::SKIN;
@@ -369,7 +390,14 @@ private:
     using Overrides = std::unordered_map<int64_t, float>;
     std::shared_ptr<Overrides> overrides_ = std::make_shared<Overrides>();
     const Overrides &overrides() const { return *overrides_; }
-    Overrides &overrides_for_write(); // caller holds the lock
+    static Overrides &for_write(std::shared_ptr<Overrides> &r_samples); // caller holds the lock
+    // Writes what the brush leaves inside its box: min() makes overlapping brushes order-independent.
+    // p_only: nowhere but at these samples.
+    static void carve_into(Overrides &r_samples, const Primitive &p_brush, const std::unordered_set<int64_t> *p_only = nullptr);
+    // The brushes behind those samples, oldest first, and the samples nobody can take back: of brushes
+    // past MAX_BAKED and of saves that did not know better. overrides_ = both together, always.
+    std::shared_ptr<std::vector<Primitive>> baked_ = std::make_shared<std::vector<Primitive>>();
+    std::shared_ptr<Overrides> rooted_ = std::make_shared<Overrides>();
     // Tracked incrementally rather than scanned: apply_to_grid already walks the whole map, and
     // the sampler asks for this on every remesh. Lowered both by this chunk's own carves and by
     // require_floor_y() for a neighbour's -- see the GRID FLOOR note above.

@@ -62,8 +62,6 @@ func _physics_process(_delta: float) -> bool:
 	match _t:
 		200:
 			_check(_p.is_on_floor(), "player stands on the ground")
-			var far := _m.get_node_or_null("FarTerrain") as MeshInstance3D
-			_check(far != null and far.mesh.get_aabb().size.x > 1500.0, "far terrain covers the horizon")
 			_y0 = _p.global_position.y; _top = _y0
 			_press("jump")
 		202: _press("jump", false)
@@ -141,5 +139,8 @@ func _physics_process(_delta: float) -> bool:
 		1140:
 			_check((_p.get_node("FPSLabel/Display") as Label).visible, "HUD returns")
 			DirAccess.remove_absolute(SETTINGS)
+			# last: a worker builds it in real time, and frames here run ahead of the clock
+			var far := _m.get_node_or_null("FarTerrain") as MeshInstance3D
+			_check(far != null and far.mesh != null and far.mesh.get_aabb().size.x > 1500.0, "far terrain covers the horizon")
 			quit(_failed)
 	return false

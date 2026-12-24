@@ -267,7 +267,7 @@ guaranteeing solid samples even when min_height == 0. Reused existing `surface_d
 name — no new symbols introduced.
 
 **Open question remaining:** clamp-to-0 — intentional sea floor, или unfinished `water_level`?
-(`water_level` существует как property но **unused** в height/density paths — dead inspector knob.)
+(`water_level` удалён 2026-12-24: вода приходит из `vivid_hydrology`, см. `WATER.md`.)
 
 **Файлы:** `vivid_biome_data.cpp` (calculate_height), `vivid_sparse_voxel_chunk.cpp` (world_offset.y),
 `vivid_marching_cubes_mesher.cpp` (surface band scan)
@@ -395,7 +395,7 @@ FULL_VOXEL voxel collision path unchanged.
 - **Lowland holes** (RC-2) — flat terrain с height=0 систематически теряет геометрию
 - **Worker mid-execution UAF** (RC-3) — queue_free during worker body
 - **Collision flag split** (RC-4) — heightmap colliders создаются даже когда флаг disabled
-- **`water_level` property unused** — dead inspector knob, clamp-to-0 не объяснён
+- ~~**`water_level` property unused**~~ — удалён 2026-12-24, вода описана в `WATER.md`
 
 ---
 

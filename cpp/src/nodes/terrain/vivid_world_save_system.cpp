@@ -162,7 +162,7 @@ String VividWorldSaveSystem::compute_biome_hash(const Ref<VividBiomeData> &biome
     hash_str += String("pr=") + _fmt_float(biome->get_plains_ratio()) + "|";
     hash_str += String("hr=") + _fmt_float(biome->get_hills_ratio()) + "|";
     hash_str += String("mr=") + _fmt_float(biome->get_mountains_ratio()) + "|";
-    hash_str += String("wl=") + _fmt_float(biome->get_water_level()) + "|";
+    hash_str += String("wa=") + _fmt_float(biome->get_water_amount()) + "|";
     hash_str += String("oi=") + _fmt_float(biome->get_overhang_intensity()) + "|";
     hash_str += String("dw=") + _fmt_float(biome->get_detail_weight()) + "|";
     hash_str += String("ew=") + _fmt_float(biome->get_erosion_weight()) + "|";
@@ -217,7 +217,7 @@ Dictionary VividWorldSaveSystem::_biome_to_dict(const Ref<VividBiomeData> &biome
     dict["plains_ratio"] = biome->get_plains_ratio();
     dict["hills_ratio"] = biome->get_hills_ratio();
     dict["mountains_ratio"] = biome->get_mountains_ratio();
-    dict["water_level"] = biome->get_water_level();
+    dict["water_amount"] = biome->get_water_amount();
     dict["detail_weight"] = biome->get_detail_weight();
     dict["erosion_weight"] = biome->get_erosion_weight();
     dict["refraction_mode"] = (int)biome->get_refraction_mode();
@@ -1084,6 +1084,28 @@ bool VividWorldSaveSystem::load_world_clock(int64_t seed, double &r_world_time) 
     if (!std::isfinite(t) || t < 0.0) return false;
     r_world_time = t;
     return true;
+}
+
+bool VividWorldSaveSystem::save_blows(int64_t seed, const std::vector<uint8_t> &p_records, bool p_append) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const String dir = get_world_dir(seed), path = dir + String("blows.log");
+    if (!_ensure_directory(dir)) return false;
+    const bool there = p_append && FileAccess::file_exists(path);
+    Ref<FileAccess> f = FileAccess::open(path, there ? FileAccess::READ_WRITE : FileAccess::WRITE);
+    if (f.is_null()) {
+        VIVID_ERR("[HISTORY] cannot write blows.log for seed ", seed);
+        return false;
+    }
+    if (there) f->seek_end();
+    f->store_buffer(p_records.data(), p_records.size());
+    f->close();
+    return true;
+}
+
+PackedByteArray VividWorldSaveSystem::load_blows(int64_t seed) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const String path = get_world_dir(seed) + String("blows.log");
+    return FileAccess::file_exists(path) ? FileAccess::get_file_as_bytes(path) : PackedByteArray();
 }
 
 std::vector<Vector2i> VividWorldSaveSystem::list_voxel_delta_chunks(int64_t seed) {

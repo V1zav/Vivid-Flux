@@ -52,6 +52,7 @@ enum Section : uint8_t {
     WEATHER,        // VividWeather::_process
     ENEMIES,        // enemy ticks and their director
     SPRINGS,        // VividBodySprings, VividBodyLife: what moves a character on top of its clip
+    WATER,          // VividWater::_process: mesh uploads, rings, mist
     SECTION_COUNT
 };
 

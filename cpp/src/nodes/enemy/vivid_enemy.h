@@ -67,6 +67,7 @@ private:
     // Motion. `up` is against the pull, `heading` is planar to it.
     Vector3 up = Vector3(0, 1, 0);
     Vector3 heading = Vector3(0, 0, -1);
+    Vector3 stream; // what the water added to its velocity in the last step
     Vector3 wish;               // planar velocity it wants
     Vector3 last_way;
     float stuck_time = 0.0f;

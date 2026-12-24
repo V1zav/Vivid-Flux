@@ -11,6 +11,7 @@
 #include "../../core/vivid_settings.h"
 #include "../../data/resources/vivid_biome_data.h"
 
+#include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/physics_direct_space_state3d.hpp>
@@ -35,6 +36,7 @@ static const float DEBUG_BLADE_MOMENTUM = 2.0e7f;
 static const Vector2 DEBUG_FELL_HALF = Vector2(75.0f, 75.0f);
 static const float DEBUG_FELL_MOMENTUM = 3.0e8f; // kg m/s: 2 m/s to a hilltop of 150 000 t
 static const float DEBUG_FELL_SLANT_DEG = 24.0f;
+static const float DEBUG_REWIND_RADIUS = 12.0f;
 static const float DEBUG_FELL_REACH = 300.0f;
 static const float DEBUG_DEFORM_REACH = 80.0f;
 
@@ -66,6 +68,7 @@ void VividPlayerDebug::handle_input(const Ref<InputEvent> &p_event) {
     else if (p_event->is_action_pressed(act::DEBUG_CUT)) _deform(CUT_BLADE);
     else if (p_event->is_action_pressed(act::DEBUG_FELL_FLAT)) _deform(CUT_FLAT);
     else if (p_event->is_action_pressed(act::DEBUG_FELL_SLANT)) _deform(CUT_SLANT);
+    else if (p_event->is_action_pressed(act::DEBUG_REWIND)) _rewind(Input::get_singleton()->is_action_pressed(act::SPRINT));
 }
 
 VividTerrainManager *VividPlayerDebug::_terrain() const {
@@ -171,7 +174,7 @@ void VividPlayerDebug::update(double delta) {
         text += "\n[" + key_label(act::DEBUG_TP_PLAINS) + "]Plains [" + key_label(act::DEBUG_TP_HILLS) + "]Hills ["
               + key_label(act::DEBUG_TP_MOUNTAINS) + "]Mtn [" + key_label(act::DEBUG_TP_ORIGIN) + "]Origin ["
               + key_label(act::DEBUG_UNSTUCK) + "]Unstuck [" + key_label(act::DEBUG_HUD) + "]HUD";
-        text += "\n[" + key_label(act::DEBUG_CARVE) + "]Carve sphere r4  [" + key_label(act::DEBUG_CUT) + "]Blade cut  [" + key_label(act::DEBUG_FELL_FLAT) + "]Fell flat  [" + key_label(act::DEBUG_FELL_SLANT) + "]Fell slanted";
+        text += "\n[" + key_label(act::DEBUG_CARVE) + "]Carve sphere r4  [" + key_label(act::DEBUG_CUT) + "]Blade cut  [" + key_label(act::DEBUG_FELL_FLAT) + "]Fell flat  [" + key_label(act::DEBUG_FELL_SLANT) + "]Fell slanted  [" + key_label(act::DEBUG_REWIND) + "]Rewind the last blow (+" + key_label(act::SPRINT) + ": all)";
         text += "\n[" + key_label(act::DEBUG_FLY) + "]Observer" + (player.is_observer() ? " ON, wheel = speed " + String::num(player.get_observer_speed(), 0) : String(""))
               + "  [" + key_label(act::DEBUG_GRAVITY) + "]Gravity bubble  [" + key_label(act::DEBUG_WEATHER) + "]Weather  ["
               + key_label(act::TOGGLE_FULLSCREEN) + "]Fullscreen  [" + key_label(act::TOGGLE_MOUSE) + "]Settings";
@@ -242,6 +245,15 @@ bool VividPlayerDebug::_aim_terrain_point(const VividTerrainManager &p_terrain, 
         return true;
     }
     return false;
+}
+
+void VividPlayerDebug::_rewind(bool p_all) {
+    VividTerrainManager *terrain = _terrain();
+    Vector3 point;
+    if (!terrain || !_aim_terrain_point(*terrain, point)) return;
+    const PackedFloat64Array moments = terrain->rewind_moments(point, DEBUG_REWIND_RADIUS);
+    if (moments.is_empty()) { VIVID_LOG("[REWIND] nothing has happened at ", point); return; }
+    terrain->rewind_to(point, DEBUG_REWIND_RADIUS, moments[p_all ? moments.size() - 1 : 0]);
 }
 
 void VividPlayerDebug::_deform(Cut p_cut) {

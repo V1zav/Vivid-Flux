@@ -2,6 +2,7 @@
 #define VIVID_DEBRIS_H
 
 #include "vivid_blocks.h"
+#include "vivid_history.h"
 #include "vivid_voxel_edits.h"
 #include "../../data/resources/vivid_ground_material.h"
 
@@ -20,6 +21,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -45,6 +47,8 @@ struct VividBlow {
     float reach = 0.0f;    // metres, of the burst
     Vector2 half;          // of the blade that struck, centred at `at`; zero = no blade
     Basis basis;
+    uint32_t cause = 0;    // its number (vivid_history.h); 0 = not given yet
+    static VividBlow of(uint32_t p_cause) { VividBlow b; b.cause = p_cause; return b; } // no force: a consequence of that one
 };
 
 // ISLANDS: what a cut leaves hanging in the air falls (2026-12-22).
@@ -93,6 +97,21 @@ public:
     void process(double delta);
     void clear();
     int count() const { return (int)pieces.size(); }
+    // HISTORY (vivid_debris_past.cpp): what became of every piece, to be able to fly it back. Called by
+    // VividRewind only, in this order.
+    void hold(bool p_on) { held = p_on; } // no new search, cut or heap; what is on its way arrives
+    bool calm();                          // nothing is on its way
+    // Adds to the blows (sorted) those of every piece that went through the sphere after p_time, that comes
+    // from one of them, or that met such a piece. True if there is any such piece.
+    bool involve(double p_time, const Vector3 &p_centre, float p_radius, std::vector<uint32_t> &r_causes);
+    void begin_back(double p_time, std::vector<std::pair<double, double>> &r_busy);
+    // Every piece where it was at p_head. False: one that is needed again has no body yet; ask once more.
+    bool show_back(double p_head, double p_time, bool p_hurry);
+    // Pieces that are back where they broke off go once the land there is whole again.
+    void home_back(const std::function<bool(const Vector2i &, const Vector2i &)> &p_whole);
+    void end_back(double p_time, const std::vector<uint32_t> &p_causes);
+    struct Past { int lives = 0, keys = 0; size_t track_bytes = 0, solid_bytes = 0; };
+    Past past() const;
     // The pieces' copy of the terrain material; null until the first piece.
     Ref<ShaderMaterial> get_material() const { return material; }
 
@@ -175,6 +194,7 @@ private:
         Vector3 spin;                         // what broke by its own weight turns about where it broke
         std::vector<VividBlow> blows;         // what set it free
         bool clean = false;                   // a blade parted it: its faces are slick (SLICK)
+        uint32_t cause = 0;                   // the blow it comes from
         std::vector<VividVoxelEdits::Layer> rubble; // no body: its ground, dropped straight down
         std::shared_ptr<const std::vector<VividVoxelEdits::Run>> whole; // GIANT: what it is a share of
         std::vector<Vector3> seeds;
@@ -184,13 +204,45 @@ private:
         float mass = 1.0f;
         VividGroundSpec spec;
     };
+    // One piece from the moment it broke off until it was no more.
+    static constexpr double FOR_EVER = 1e300;
+    static constexpr size_t PAST_BYTES = 64u << 20; // of pieces that are no more; past it the oldest lose their shape
+    struct Life {
+        uint32_t cause = 0, parent = 0; // the piece it is a shard of; 0: of the land
+        double born = 0.0, let_go = 0.0, ended = FOR_EVER;
+        vivid_history::Track track;
+        std::shared_ptr<const Solid> solid; // shared with the piece
+        std::shared_ptr<const VividVoxelEdits> marks;
+        VividGroundSpec spec;
+        Vector3 centre;
+        float unit_mass = 1000.0f, radius = 1.0f;
+        bool involved = false; // in the rewind going on
+        bool asked = false;    // a worker is making its body again
+    };
+    std::unordered_map<uint32_t, Life> lives;
+    uint32_t next_life = 1;
+    float forget_timer = 0.0f;
+    bool held = false;
+    struct Piece;
+    struct RebuildTask;
+    std::unordered_map<uint32_t, Built> rebuilt;
+    std::vector<std::pair<uint32_t, Built>> result_rebuilt;
+    int rebuilding = 0;
+    static void _rebuild(void *p_userdata);
+    static Transform3D _place_of(const Piece &p_piece, const RigidBody3D *p_body);
+    void _born(Piece &p_piece, const Transform3D &p_at);
+    void _stands(const Piece &p_piece, const RigidBody3D *p_body); // comes to rest here, or starts from here
+    void _over(const Piece &p_piece, const RigidBody3D *p_body);   // is no more
+    void _start_back(Piece &p_piece, RigidBody3D *p_body);
+    void _forget_oldest();
+
     struct Region { Vector2i lo, hi; VividBlow blow; };
     struct Task;
     static void _search(void *p_userdata);
     static void _part_giant(Built &p_piece, std::vector<Built> &r_out);
     static constexpr int64_t GIANT_GRID = 1200000; // samples of a grid past which a piece is parted
     static void _build_piece(const Task &p_task, Built &r_piece);
-    static void _finish_piece(const VividBiomeData *p_biome, float p_sharpness, Built &r_piece);
+    static void _finish_piece(const VividBiomeData *p_biome, float p_sharpness, Built &r_piece, bool p_look_only = false);
     static void _keep_part(Solid &r_solid, const std::vector<uint8_t> &p_mine);
     struct StrikeTask;
     struct StampTask;
@@ -209,6 +261,12 @@ private:
 
     struct Piece {
         uint64_t body_id = 0;
+        uint32_t cause = 0; // the blow that made it: all it does to the land is done by that blow
+        uint32_t life = 0;  // HISTORY
+        bool returning = false; // REWIND moves it; for everybody else it is `merging`, that is, gone
+        bool home = false;      // back where it broke off
+        bool lay = false;       // was at rest at the moment it has been taken back to
+        Vector3 drive;          // m/s it had then
         int samples = 0;
         float radius = 1.0f;
         float gravity_scale = 1.0f;
@@ -236,6 +294,7 @@ private:
         std::vector<VividBlow> blows; // to be felt when it is let go
         Ref<PhysicsMaterial> surface;
         bool slick = false;
+        bool wet = false, afloat = false; // in water; lighter than it
         Vector3 slick_from;    // where it was let go
         float slick_time = 0.0f;
         float speed = 0.0f, dent_pause = 0.0f, wake_pause = 0.0f;
@@ -306,7 +365,7 @@ private:
     void _dispatch();
     void _apply();
     Piece _make(Built &p_piece);
-    Piece *_place(Piece &&p_piece, const Transform3D &p_at);
+    Piece *_place(Piece &&p_piece, const Transform3D &p_at, uint32_t p_life = 0);
     void _drop_shards();
     void _snapshot(Task &r_task, const Vector2i &p_chunk) const;
     void _dispatch_strike(Piece &p_piece);
@@ -333,6 +392,7 @@ private:
     Vector3 _pull_on(const Piece &p_piece, const RigidBody3D *p_body) const;
     bool _take_blocks(); // true: the blocks are somewhere new
     void _step_blocks(int p_ticks);
+    Vector3 _in_water(Piece &p_piece, const Vector3 &p_at, const Vector3 &p_pull, const Vector3 &p_velocity, float &r_damp);
     bool _in_block(const Vector3 &p_at) const;
     bool _lies_still(const RigidBody3D *p_body) const;
     static Vector3 _velocity(const Piece &p_piece, const RigidBody3D *p_body) { return p_piece.shape ? p_piece.block.v : p_body->get_linear_velocity(); }

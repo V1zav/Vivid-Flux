@@ -24,7 +24,10 @@
 #include "vivid_collision_manager.h"
 #include "vivid_debris.h"
 #include "vivid_fissures.h"
+#include "vivid_history.h"
+#include "vivid_rewind.h"
 #include "vivid_far_terrain.h"
+#include "../world/vivid_water.h"
 #include <functional>
 #include "vivid_terrain_persistence.h"
 #include "vivid_chunk_streamer.h"
@@ -66,6 +69,7 @@ class VividBiomeData;
 // ========================================================================
 
 class VividTerrainManager : public Node3D {
+    friend class VividRewind;
     GDCLASS(VividTerrainManager, Node3D)
 
 public:
@@ -166,7 +170,9 @@ public:
     VividTerrainPersistence persistence;
     VividDebris debris;          // pieces a cut left hanging: they fall (ISLANDS)
     VividFissures fissures;     // cracks blades leave (FISSURE)
+    VividRewind rewind;         // takes blows back (REWIND)
     VividFarTerrain far_terrain; // the horizon beyond the streamed chunks (FAR-SHELL)
+    VividWater *water = nullptr; // child: rivers and lakes on screen, what a body is in (WATER); null in the editor
     // Seed changes, reconfiguration, wholesale clears and the editor's static grid. Everything
     // that discards and rebuilds the WHOLE world, as opposed to the per-frame streaming cycle.
     VividWorldLifecycle lifecycle;
@@ -206,14 +212,17 @@ public:
     // frees: 3e8 pushes a hilltop, 1e6 a house.
     void deform_blade(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis, const Vector3 &p_momentum = Vector3());
     // One stretch of a crack (FISSURE): half length, half width at the surface, depth.
-    void deform_wedge(const Vector3 &p_at, const Vector3 &p_half, const Basis &p_basis) { _apply_brush(BRUSH_WEDGE, p_at, p_half, p_basis); }
+    void deform_wedge(const Vector3 &p_at, const Vector3 &p_half, const Basis &p_basis, uint32_t p_cause) { _apply_brush(BRUSH_WEDGE, p_at, p_half, p_basis, VividBlow::of(p_cause)); }
 
     // Takes broken-off samples out of every chunk that samples them, and remeshes those chunks.
-    void part_ground(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis); // a crack in the ground only: strikes nothing, checks nothing
+    void part_ground(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis, uint32_t p_cause); // a crack in the ground only: strikes nothing, checks nothing
     void remove_runs_from(const Vector2i &p_chunk, const std::vector<VividVoxelEdits::Run> &p_runs, float p_floor); // ISLANDS
     enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_BLADE = 2, BRUSH_WEDGE = 3 };
     // Ground put down or pressed in by a piece that landed (EDIT-LAYER).
-    void add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers);
+    // Layers that name no blow are one of their own.
+    // Puts ground down over a rectangle, from what is there up to p_top: a dam, a wall.
+    void heap_up(const Vector3 &p_centre, const Vector2 &p_half, float p_top);
+    void add_terrain_layers(std::vector<VividVoxelEdits::Layer> p_layers);
     // Top of the ground with the player's edits, as a height field (no tunnels). Main thread.
     float ground_height(float p_x, float p_z) const;
     // Is there ground at this point, caves and cuts included? Main thread.
@@ -237,6 +246,13 @@ public:
     // around the player.
     bool aim_ground(const Vector3 &p_from, const Vector3 &p_dir, float p_reach, Vector3 &r_point) const;
     int get_debris_count() const { return debris.count(); }
+    // REWIND (vivid_rewind.h). Takes back what happened within p_radius of p_centre after a moment of the
+    // world clock. False: nothing did, or another one is still going on.
+    bool rewind_to(const Vector3 &p_centre, float p_radius, double p_time) { return rewind.start(p_centre, p_radius, p_time); }
+    // The moments to choose from: world times just before each blow that reached there, newest first.
+    PackedFloat64Array rewind_moments(const Vector3 &p_centre, float p_radius);
+    bool is_rewinding() const { return rewind.active(); }
+    Dictionary past_stats() const; // what remembering costs: tests, tuning
     // Whoever changes gravity somewhere says so (VividGravityZone does): the ground lying there is static.
     void pull_changed(const Vector3 &p_centre, float p_radius) { debris.pull_changed(p_centre, p_radius); }
     // Tests: columns two neighbours both sample and answer differently for (a slit you see the sky
@@ -268,7 +284,7 @@ public:
 private:
     // Shared fan-out: world AABB -> touched chunks -> carve -> forced remesh.
     void _apply_brush(int p_shape, const Vector3 &p_center, const Vector3 &p_extents,
-                      const Basis &p_basis, const VividBlow &p_blow = VividBlow());
+                      const Basis &p_basis, VividBlow p_blow = VividBlow());
     // The one way to change the land: hands p_edit the store of every chunk that samples a point of
     // these columns (inclusive), and has those chunks shown anew. p_floor: how deep it goes.
     // p_seen false: nothing to look at yet (a slit that parted nothing).
@@ -276,6 +292,8 @@ private:
     int _edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi, float p_floor, const Edit &p_edit, bool p_seen = true);
     bool _edit_chunk(const Vector2i &coords, float p_floor, const Edit &p_edit, bool p_seen = true);
 
+    // CAUSE: tells the journal that this blow reached these columns now.
+    void _note_blow(uint32_t p_cause, const Vector2i &p_lo, const Vector2i &p_hi) { blows.touch(p_cause, world_time, p_lo, p_hi); }
     // Chunks whose post-deformation remesh has not landed yet, and when the brush fired.
     HashMap<Vector2i, uint64_t> deform_pending_usec;
 public:
@@ -295,6 +313,7 @@ public:
     // older than the edits, e.g. after a crash) pulls the clock forward, so new edits always
     // sort after old ones.
     void observe_edit_time(double p_time) { if (p_time > world_time) world_time = p_time; }
+    vivid_history::Journal blows; // every blow to the land of this world, saved beside the clock (HISTORY)
 private:
     double clock_save_accum = 0.0;
     // Editor: notices that a game run saved this world, by its clock file.

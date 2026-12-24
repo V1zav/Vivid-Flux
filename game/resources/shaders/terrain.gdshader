@@ -2,7 +2,7 @@ shader_type spatial;
 render_mode cull_back;
 
 // Материалы земли. COLOR вершины — веса покрова из генератора (vivid_landform::Cover):
-// R базальт, G лёд, B кристалл, A пыль; остаток — трава. Уклон и высота решаются здесь.
+// R базальт, G лёд, B кристалл, A пыль; общее для всех четырёх — песок у воды; остаток — трава. Уклон и высота решаются здесь.
 uniform sampler2D grass_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
 uniform sampler2D rock_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
 uniform sampler2D snow_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic;
@@ -29,6 +29,14 @@ uniform sampler2D chunk_mask : filter_nearest, repeat_disable, hint_default_blac
 // Погода (VividWeather) и следы (VividGroundTraces).
 uniform float wetness : hint_range(0.0, 1.0) = 0.0;
 uniform float snow_cover : hint_range(0.0, 1.0) = 0.0;
+// Климат: температура точки = воздух + вклад породы - высота (vivid_landform, CLIMATE_*). По ней ложится
+// выпавшее: дождь мочит тёплую землю, снег лежит на холодной.
+uniform float air_temperature = 10.0;
+const vec4 COVER_HEAT = vec4(12.0, -17.0, -2.0, 6.0);
+const float LAPSE = 0.35;
+uniform float flood : hint_range(0.0, 1.0) = 0.0;   // насколько дождь заполнил впадины
+uniform float raining : hint_range(0.0, 1.0) = 0.0;
+uniform sampler2D hollows : repeat_enable, filter_linear_mipmap, hint_default_white; // доля земли, лежащей ниже
 uniform float snow_epoch = 0.0; // срезы, сделанные до этого времени мира, снег уже засыпал
 // Отколотый кусок: рисунок породы остаётся на нём, где бы он ни лежал (CUSTOM0 — место в мире до падения).
 uniform bool detached = false;
@@ -78,6 +86,16 @@ vec3 tri2(sampler2D p_tex, vec3 p_pos, vec3 p_dx, vec3 p_dy, vec3 p_w, float p_s
                tri(p_tex, p_pos, p_dx, p_dy, p_w, p_scale * 0.17), 0.45);
 }
 
+// Круги от капель (Lagarde, Water drop 2b): своя капля в каждой клетке, кольцо расходится и гаснет.
+vec2 drops(vec2 p_at, float p_time) {
+    vec2 cell = floor(p_at), f = fract(p_at) - 0.5;
+    vec3 h = fract(sin(vec3(dot(cell, vec2(127.1, 311.7)), dot(cell, vec2(269.5, 183.3)), dot(cell, vec2(419.2, 371.9)))) * 43758.5453);
+    float t = fract(p_time + h.z);
+    vec2 d = f - (h.xy - 0.5) * 0.5;
+    float r = length(d) * 4.0;
+    return d / max(0.02, length(d)) * sin(clamp((t - r) * 9.0, 0.0, 3.0) * 3.14159) * (1.0 - t) * step(r, 1.0);
+}
+
 void fragment() {
     vec3 n = normalize(world_normal);
     float up = clamp(n.y, 0.0, 1.0);
@@ -92,8 +110,12 @@ void fragment() {
     float grain = rock.r - 0.25;
 
     // Граница покрова рвётся зерном камня, а не идёт ровным градиентом.
-    vec4 k = smoothstep(vec4(0.25), vec4(0.70), clamp(cover, 0.0, 1.0) + grain * 0.5);
-    k *= step(vec4(0.02), cover);
+    float beach = clamp(min(min(cover.r, cover.g), min(cover.b, cover.a)), 0.0, 1.0);
+    vec4 kinds = clamp((cover - beach) / max(0.05, 1.0 - beach), 0.0, 1.0);
+    vec4 k = smoothstep(vec4(0.25), vec4(0.70), kinds + grain * 0.5);
+    k *= step(vec4(0.02), kinds);
+    float sand = smoothstep(0.30, 0.62, beach + grain * 0.35) * smoothstep(0.55, 0.8, up);
+    float heat = air_temperature + dot(kinds, COVER_HEAT) - LAPSE * (sky_height - 4.0);
 
     float fresh = smoothstep(0.35, 0.65, cut.x + grain * 0.3);
     // На срезе голая порода: трава не растёт мгновенно даже на ровном дне.
@@ -109,6 +131,14 @@ void fragment() {
     if (k.a > 0.0) {
         vec3 dust = tri2(dust_texture, world_pos, dx, dy, w, uv_scale * 0.7);
         ground = mix(ground, dust, k.a * smoothstep(0.55, 0.8, up));
+    }
+    if (sand > 0.0) {
+        // Берег: песок с галькой, у самой воды и под ней темнее.
+        vec3 grit = tri2(dust_texture, world_pos, dx, dy, w, uv_scale * 1.3);
+        float pebble = smoothstep(0.24, 0.50, tri2(rock_texture, world_pos, dx, dy, w, uv_scale * 1.7).g);
+        vec3 shore = mix(vec3(0.42, 0.385, 0.32), vec3(0.27, 0.265, 0.255), pebble) * (0.55 + 1.1 * dot(grit, vec3(0.33)));
+        shore *= 1.0 - 0.35 * smoothstep(0.94, 1.0, beach);
+        ground = mix(ground, shore, sand);
     }
 
     float rough = 0.9;
@@ -135,17 +165,27 @@ void fragment() {
     }
 
     // Мокрая порода темнее и глаже; лёд и кристалл и так гладкие.
-    if (wetness > 0.0) {
-        float soak = wetness * (0.45 + 0.55 * open_up);
+    float thawed = smoothstep(-1.0, 1.0, heat);
+    // Лужи: уровень дождя поднимается по впадинам, видно их только на ровном (Lagarde, Water drop 2b).
+    float brim = -1.0;
+    if (flood > 0.0 && !detached) {
+        float hollow = 0.65 * texture(hollows, world_pos.xz / 31.0).r + 0.35 * texture(hollows, world_pos.xz / 9.3).r;
+        brim = flood * 0.38 * smoothstep(0.975, 0.995, up) * (1.0 - 0.5 * k.a) * (1.0 - fresh * 0.5) - hollow - grain * 0.05;
+        brim -= 2.0 * max(max(k.g, k.b * 0.5), smoothstep(0.93, 0.98, beach)); // дно реки лужами не покрывается
+    }
+    float puddle = smoothstep(0.0, 0.045, brim);
+    if (wetness > 0.0 || brim > -0.12) {
+        float soak = max(wetness * (0.45 + 0.55 * open_up), smoothstep(-0.12, 0.0, brim)) * thawed;
         ground *= 1.0 - 0.38 * soak * (1.0 - max(k.g, k.b));
-        rough = mix(rough, 0.38, soak * 0.8);
-        spec = mix(spec, 0.4, soak);
+        rough = mix(rough, 0.42, soak * 0.8);
+        spec = mix(spec, 0.3, soak);
     }
 
     float level = open_up > 0.5 ? smoothstep(0.55, 0.80, open_up) : 0.0;
     float snow = smoothstep(snow_level, snow_level + snow_band, sky_height + grain * 14.0);
     // Выпавший снег ложится пятнами: сперва в низинах рельефа породы, потом сплошь.
-    snow = max(snow, smoothstep(0.0, 0.35, snow_cover * 1.35 - 0.35 - grain * 1.2)) * level;
+    float lies = 1.0 - smoothstep(-0.5, 2.5, heat + grain * 4.0);
+    snow = max(snow, lies * smoothstep(0.0, 0.35, snow_cover * 1.35 - 0.35 - grain * 1.2)) * level;
     // Снег, лежавший до удара, срезан вместе с землёй; новый ложится только с неба.
     if (fresh > 0.0) snow *= 1.0 - fresh * (1.0 - smoothstep(-8.0, 0.0, snow_epoch - cut.y / max(cut.x, 0.01)));
     if (snow > 0.0) {
@@ -169,6 +209,20 @@ void fragment() {
             n = normalize(n + vec3(dent.x, 0.0, dent.y) * 0.9 * a);
             NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
         }
+    }
+
+    if (puddle > 0.0) {
+        puddle *= 1.0 - snow;
+        float ice = 1.0 - thawed;
+        ground = mix(ground, mix(ground * vec3(0.50, 0.53, 0.55), vec3(0.50, 0.56, 0.60), 0.55 * ice), puddle);
+        rough = mix(rough, 0.05 + 0.2 * ice, puddle);
+        spec = mix(spec, 0.5, puddle);
+        vec2 rings = vec2(0.0);
+        float far = distance(world_pos, CAMERA_POSITION_WORLD);
+        if (raining > 0.0 && far < 30.0)
+            rings = (drops(world_pos.xz * 2.1, TIME * 1.3) + drops(world_pos.xz * 2.9 + 5.7, TIME * 1.1)) * raining * 0.30 * (1.0 - far / 30.0) * thawed;
+        n = normalize(mix(n, vec3(rings.x, 1.0, rings.y), puddle));
+        NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
     }
 
     ALBEDO = ground;

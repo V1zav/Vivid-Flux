@@ -1,5 +1,6 @@
 #include "vivid_settings_menu.h"
 #include "vivid_player.h"
+#include "../../core/vivid_audio.h"
 #include "../../core/vivid_input.h"
 #include "../../core/vivid_settings.h"
 
@@ -26,7 +27,10 @@ VividSettingsMenu::VividSettingsMenu() {
 
 void VividSettingsMenu::_bind_methods() {
     ClassDB::bind_method(D_METHOD("toggle"), &VividSettingsMenu::toggle);
-    ClassDB::bind_method(D_METHOD("_on_slider", "p_value", "p_key", "p_decimals", "p_label"), &VividSettingsMenu::_on_slider);
+    ClassDB::bind_method(D_METHOD("_on_slider_text", "p_value", "p_decimals", "p_label"), &VividSettingsMenu::_on_slider_text);
+    ClassDB::bind_method(D_METHOD("_on_control", "p_value", "p_key"), &VividSettingsMenu::_on_control);
+    ClassDB::bind_method(D_METHOD("_on_volume", "p_percent", "p_bus"), &VividSettingsMenu::_on_volume);
+    ClassDB::bind_method(D_METHOD("_on_background", "p_on"), &VividSettingsMenu::_on_background);
     ClassDB::bind_method(D_METHOD("_on_switch", "p_on", "p_key"), &VividSettingsMenu::_on_switch);
     ClassDB::bind_method(D_METHOD("_on_choice", "p_index", "p_key"), &VividSettingsMenu::_on_choice);
     ClassDB::bind_method(D_METHOD("_on_hud", "p_mode"), &VividSettingsMenu::_on_hud);
@@ -85,6 +89,17 @@ void VividSettingsMenu::apply_display(Window *p_window) {
 
 // ===== Widgets =====
 
+void VividSettingsMenu::_add_tab(const String &p_title) {
+    MarginContainer *page = memnew(MarginContainer);
+    page->set_name(p_title);
+    for (const char *side : { "margin_left", "margin_top", "margin_right", "margin_bottom" })
+        page->add_theme_constant_override(side, 16);
+    rows = memnew(VBoxContainer);
+    rows->add_theme_constant_override("separation", 10);
+    page->add_child(rows);
+    tabs->add_child(page);
+}
+
 HBoxContainer *VividSettingsMenu::_row(const String &p_title) {
     HBoxContainer *row = memnew(HBoxContainer);
     row->add_theme_constant_override("separation", 16);
@@ -96,7 +111,7 @@ HBoxContainer *VividSettingsMenu::_row(const String &p_title) {
     return row;
 }
 
-void VividSettingsMenu::_add_slider(const String &p_title, const String &p_key, float p_min, float p_max, float p_step, float p_value, int p_decimals) {
+HSlider *VividSettingsMenu::_add_slider(const String &p_title, float p_min, float p_max, float p_step, float p_value, int p_decimals, const Callable &p_on_change) {
     HBoxContainer *row = _row(p_title);
     HSlider *slider = memnew(HSlider);
     slider->set_min(p_min);
@@ -110,7 +125,13 @@ void VividSettingsMenu::_add_slider(const String &p_title, const String &p_key, 
     value->set_text(String::num(p_value, p_decimals));
     value->set_custom_minimum_size(Vector2(50, 0));
     row->add_child(value);
-    slider->connect("value_changed", Callable(this, "_on_slider").bind(p_key, p_decimals, value));
+    slider->connect("value_changed", Callable(this, "_on_slider_text").bind(p_decimals, value));
+    slider->connect("value_changed", p_on_change);
+    return slider;
+}
+
+void VividSettingsMenu::_add_control(const String &p_title, const String &p_key, float p_min, float p_max, float p_step, float p_value, int p_decimals) {
+    _add_slider(p_title, p_min, p_max, p_step, p_value, p_decimals, Callable(this, "_on_control").bind(p_key));
 }
 
 CheckButton *VividSettingsMenu::_add_switch(const String &p_title, const String &p_key, bool p_on) {
@@ -145,14 +166,20 @@ void VividSettingsMenu::_build() {
     for (const char *side : { "margin_left", "margin_top", "margin_right", "margin_bottom" })
         margin->add_theme_constant_override(side, 24);
     panel->add_child(margin);
-    rows = memnew(VBoxContainer);
-    rows->add_theme_constant_override("separation", 10);
-    margin->add_child(rows);
+    VBoxContainer *all = memnew(VBoxContainer);
+    all->add_theme_constant_override("separation", 14);
+    margin->add_child(all);
+    tabs = memnew(TabContainer);
+    tabs->set_use_hidden_tabs_for_min_size(true); // the window keeps its size from page to page
+    all->add_child(tabs);
 
-    _add_slider("Mouse sensitivity", "mouse_sensitivity", 0.02f, 2.0f, 0.01f, player->get_sensitivity(), 2);
-    _add_slider("Gamepad look speed", "look_stick_speed", 0.5f, 8.0f, 0.1f, player->get_look_stick_speed(), 1);
+    _add_tab("Controls");
+    _add_control("Mouse sensitivity", "mouse_sensitivity", 0.02f, 2.0f, 0.01f, player->get_sensitivity(), 2);
+    _add_control("Gamepad look speed", "look_stick_speed", 0.5f, 8.0f, 0.1f, player->get_look_stick_speed(), 1);
     _add_switch("Invert vertical look", "invert_y", player->get_invert_y());
-    _add_slider("Field of view", "fov", 60.0f, 110.0f, 1.0f, player->get_fov(), 0);
+
+    _add_tab("Display");
+    _add_control("Field of view", "fov", 60.0f, 110.0f, 1.0f, player->get_fov(), 0);
     fullscreen_button = _add_switch("Fullscreen  [" + vivid_input::key_label(vivid_input::TOGGLE_FULLSCREEN) + "]", "fullscreen", is_fullscreen(get_window()));
     if (is_embedded()) {
         fullscreen_button->set_disabled(true);
@@ -173,6 +200,16 @@ void VividSettingsMenu::_build() {
     hud_option->connect("item_selected", Callable(this, "_on_hud"));
     _row("HUD  [" + vivid_input::key_label(vivid_input::DEBUG_HUD) + "]")->add_child(hud_option);
 
+    _add_tab("Sound");
+    for (int i = 0; i < vivid_audio::CHANNEL_COUNT; i++) {
+        const vivid_audio::Channel &c = vivid_audio::CHANNELS[i];
+        if (c.title) _add_slider(c.title, 0.0f, 100.0f, 1.0f, 100.0f * vivid_audio::get_volume(c.bus), 0, Callable(this, "_on_volume").bind(String(c.bus)))->set_name(c.bus);
+    }
+    CheckButton *background = memnew(CheckButton);
+    background->set_pressed_no_signal(vivid_audio::plays_in_background());
+    background->connect("toggled", Callable(this, "_on_background"));
+    _row("Play in the background")->add_child(background);
+
     HBoxContainer *end = memnew(HBoxContainer);
     end->add_theme_constant_override("separation", 12);
     Button *resume = memnew(Button);
@@ -185,12 +222,12 @@ void VividSettingsMenu::_build() {
     quit->set_text("Quit");
     quit->connect("pressed", Callable(this, "_on_quit"));
     end->add_child(quit);
-    rows->add_child(end);
+    all->add_child(end);
 }
 
 void VividSettingsMenu::toggle() {
     if (!_player()) return;
-    if (!rows) _build();
+    if (!tabs) _build();
     set_visible(!is_visible());
     Input::get_singleton()->set_mouse_mode(is_visible() ? Input::MOUSE_MODE_VISIBLE : Input::MOUSE_MODE_CAPTURED);
     if (!is_visible()) {
@@ -202,10 +239,20 @@ void VividSettingsMenu::toggle() {
     hud_option->select(_player()->get_hud_mode());
 }
 
-void VividSettingsMenu::_on_slider(double p_value, const String &p_key, int p_decimals, Label *p_label) {
+void VividSettingsMenu::_on_slider_text(double p_value, int p_decimals, Label *p_label) { p_label->set_text(String::num(p_value, p_decimals)); }
+
+void VividSettingsMenu::_on_control(double p_value, const String &p_key) {
     vivid_settings::set("controls", p_key, p_value);
-    p_label->set_text(String::num(p_value, p_decimals));
     _player()->apply_user_settings();
+}
+
+void VividSettingsMenu::_on_volume(double p_percent, const String &p_bus) { vivid_audio::set_volume(p_bus.utf8().get_data(), (float)p_percent / 100.0f); }
+
+void VividSettingsMenu::_on_background(bool p_on) { vivid_settings::set("sound", "in_background", p_on); }
+
+void VividSettingsMenu::_notification(int p_what) {
+    if (p_what == NOTIFICATION_APPLICATION_FOCUS_IN) vivid_audio::set_focused(true);
+    if (p_what == NOTIFICATION_APPLICATION_FOCUS_OUT) vivid_audio::set_focused(false);
 }
 
 void VividSettingsMenu::_on_switch(bool p_on, const String &p_key) {

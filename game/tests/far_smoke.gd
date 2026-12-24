@@ -15,6 +15,7 @@ var _p: CharacterBody3D
 var _args := OS.get_cmdline_user_args()
 var _peak := Vector3.ZERO
 var _cam: Camera3D
+var _streams: Array = []
 
 func _check(ok: bool, what: String) -> void:
 	print("FAR %s %s" % ["PASS" if ok else "FAIL", what])
@@ -47,13 +48,20 @@ func _snap(name: String, from: Vector3) -> void:
 	await RenderingServer.frame_post_draw
 	root.get_texture().get_image().save_png("res://logs/far_%s.png" % name)
 
+## The shell widens channels by half of its step, or a coarse grid would step over them (calculate_height_coarse).
+func _by_water(x: float, z: float) -> bool:
+	if _streams.is_empty(): _streams = _m.get_node("Water").call("landmarks", _peak).rivers
+	for r in _streams:
+		if Vector2(r.at.x - x, r.at.z - z).length() < r.width * 0.5 + 40.0: return true
+	return false
+
 ## [vertices of the shell within r of the peak, the worst distance to the land as it is, how many lie on the land of old]
 func _shell(r: float, old: Dictionary) -> Array:
 	var shell: MeshInstance3D = _m.get_node_or_null("FarTerrain")
 	if shell == null or shell.mesh == null: return [0, 1e9, 0]
 	var top := {}
 	for v in shell.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]:
-		if Vector2(v.x - _peak.x, v.z - _peak.z).length() > r: continue
+		if Vector2(v.x - _peak.x, v.z - _peak.z).length() > r or _by_water(v.x, v.z): continue
 		var k := Vector2(v.x, v.z)
 		top[k] = maxf(top.get(k, -1e9), v.y) # skirts hang below
 	var worst := 0.0

@@ -1,12 +1,16 @@
+#include "vivid_profiler.h"
 #include "../nodes/terrain/vivid_blocks.h"
 #include "../nodes/terrain/vivid_ground_statics.h"
+#include "../nodes/terrain/vivid_history.h"
 #include "vivid_self_test.h"
 #include "../core/vivid_input.h"
 #include "../core/vivid_settings.h"
+#include "../core/vivid_audio.h"
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/input_map.hpp>
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/audio_server.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
@@ -23,6 +27,10 @@
 #include "../nodes/character/vivid_gaze.h"
 #include "../nodes/character/vivid_life.h"
 #include "../nodes/character/vivid_springs.h"
+#include "../nodes/world/vivid_water_mesh.h"
+#include "../nodes/world/vivid_water_sound.h"
+#include "../core/vivid_fluid.h"
+#include "../data/resources/vivid_hydrology.h"
 #include "../data/elements/vivid_spell_filter.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
@@ -36,6 +44,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -176,6 +185,128 @@ void test_edit_saving() {
     wipe(A);
     wipe(B);
     memdelete(disk);
+}
+
+// HISTORY: a few remembered moments give the whole flight back (vivid_history.h).
+void test_history() {
+    using namespace vivid_history;
+    char buf[160];
+    constexpr double DT = 1.0 / 60.0;
+    const Vector3 pull(0, -14.7f, 0);
+    { // free fall is a parabola and a parabola is two keys, however long it takes
+        Track t;
+        const Vector3 from(3, 200, 1), v(4, 6, -2);
+        const auto place = [&](double s) { return from + v * (float)s + pull * (float)(0.5 * s * s); };
+        t.stop(10.0, Transform3D(Basis(), from));
+        for (int i = 1; i <= 300; i++) t.add(10.0 + i * DT, Transform3D(Basis(), place(i * DT)), v + pull * (float)(i * DT), 2.0f);
+        t.stop(15.0, Transform3D(Basis(), place(5.0)));
+        float worst = 0.0f, later = 0.0f; // it stood still and was thrown: the jerk may be off by what the eye misses
+        for (int i = 1; i < 300; i++) {
+            const float off = t.at(10.0 + (i + 0.5) * DT).origin.distance_to(place((i + 0.5) * DT));
+            worst = std::max(worst, off);
+            if (i > 20) later = std::max(later, off);
+        }
+        std::snprintf(buf, sizeof(buf), "%d keys, off by %.3f m, after the start by %.3f", t.key_count(), worst, later);
+        check(t.key_count() <= 4 && worst < 0.07f && later < 0.02f, "history.free_fall_is_two_keys", buf);
+        check(t.speed(12.0).distance_to(v + pull * 2.0f) < 0.2f, "history.gives_the_speed_too");
+    }
+    { // a stone that bounces, turns and comes to rest
+        Track t;
+        std::vector<std::pair<Transform3D, double>> truth;
+        Vector3 at(0, 12, 0), v(3, 0, 1);
+        double time = 0.0, turned = 0.0, spin = 1.0; // nothing changes the spin in the air
+        t.stop(0.0, Transform3D(Basis(), at));
+        const Vector3 axis = Vector3(1, 0, 2).normalized();
+        for (int i = 1; i <= 600; i++) {
+            v += pull * (float)DT;
+            at += v * (float)DT;
+            if (at.y < 1.0f && v.y < 0.0f) { at.y = 1.0f; v.y *= -0.5f; v.x *= 0.7f; v.z *= 0.7f; if (std::abs(v.y) < 0.4f) v = Vector3(v.x * 0.9f, 0, v.z * 0.9f); spin = Vector2(v.x, v.z).length(); }
+            turned += spin * DT;
+            time = i * DT;
+            const Transform3D xf(Basis(axis, (float)turned), at);
+            t.add(time, xf, v, 1.0f);
+            truth.push_back({ xf, time });
+        }
+        t.stop(time, truth.back().first);
+        float off = 0.0f, askew = 0.0f;
+        for (const auto &e : truth) {
+            const Transform3D xf = t.at(e.second);
+            off = std::max(off, xf.origin.distance_to(e.first.origin));
+            askew = std::max(askew, (float)(xf.basis.get_column(0).distance_to(e.first.basis.get_column(0))));
+        }
+        std::snprintf(buf, sizeof(buf), "%d keys, %d bytes for 10 s (every step: %d), off by %.2f m and %.2f rad", t.key_count(), (int)(t.key_count() * sizeof(Track::Key)), (int)(600 * sizeof(Track::Key)), off, askew);
+        check(t.key_count() < 60 && off < 0.15f && askew < 0.25f, "history.a_bouncing_stone", buf);
+        const int count = t.key_count();
+        t.stop(time + 3600.0, truth.back().first);
+        t.stop(time + 7200.0, truth.back().first);
+        std::vector<std::pair<double, double>> spans;
+        t.moving(time + 1.0, spans);
+        check(t.key_count() <= count + 2 && spans.empty() && !t.moved_after(time + 0.01) && t.moved_after(5.0 * DT) && t.at(time + 1000.0).origin.distance_to(truth.back().first.origin) < 1e-3f,
+              "history.lying_costs_nothing");
+        // Back to the middle of the fall, and on from there an hour later.
+        const Vector3 then = t.at(1.0).origin;
+        t.cut(1.0, 5000.0);
+        check(t.at(5000.0).origin.distance_to(then) < 1e-3f && t.at(3000.0).origin.distance_to(then) < 1e-3f && t.at(0.0).origin.distance_to(Vector3(0, 12, 0)) < 1e-3f && !t.moved_after(1.0), "history.goes_on_from_a_moment");
+    }
+    { // something that never rests: the memory stays, the far past gets coarser
+        Track t;
+        Vector3 at;
+        uint32_t dice = 1;
+        const auto roll = [&] { dice = dice * 1664525u + 1013904223u; return (float)(dice >> 16) / 65536.0f - 0.5f; };
+        for (int i = 0; i < 20000; i++) { const Vector3 v(20.0f * roll(), 20.0f * roll(), 20.0f * roll()); at += v * 0.05f; t.add(i * 0.05, Transform3D(Basis(), at), v, 1.0f); }
+        std::snprintf(buf, sizeof(buf), "%d keys", t.key_count());
+        check(t.key_count() <= Track::MAX_KEYS + Track::WINDOW && t.first() == 0.0 && t.at(1e9).origin.distance_to(at) < 1e-3f, "history.memory_is_bounded", buf);
+    }
+    { // a beam is one blow, not one a tick; two at once in different places are two
+        Journal j;
+        std::vector<uint32_t> ids;
+        for (int i = 0; i < 300; i++) {
+            ids.push_back(j.begin(i / 60.0, Vector2i(i / 10, 0), Vector2i(i / 10 + 3, 3)));
+            ids.push_back(j.begin(i / 60.0, Vector2i(500, 0), Vector2i(503, 3)));
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        check(ids.size() == 2 && j.begin(5.5, Vector2i(500, 0), Vector2i(503, 3)) > ids[1], "history.one_action_is_one_blow");
+        for (int i = 0; i < 60 * 25; i++) j.begin(10.0 + i / 60.0, Vector2i(0, 0), Vector2i(3, 3));
+        check(j.size() == 6, "history.held_for_long_is_several");
+    }
+    { // the journal: who cannot stay without whom, and a file that breaks off
+        Journal j;
+        const uint32_t a = j.begin(1.0), b = j.begin(2.0), c = j.begin(3.0), d = j.begin(4.0);
+        j.touch(a, 9.0, Vector2i(0, 0), Vector2i(4, 4));
+        j.touch(a, 5.0, Vector2i(-3, 1), Vector2i(1, 9));
+        for (const uint32_t i : { b, d }) j.touch(i, 2.5, Vector2i(0, 0), Vector2i(1, 1)); // one that reached nothing is not written
+        j.link(b, a);
+        j.link(d, b);
+        j.link(c, c);
+        check(j.with_followers({ a }, 0.0) == std::vector<uint32_t>({ a, b, d }) && j.with_followers({ b }, 0.0) == std::vector<uint32_t>({ b, d }) &&
+              j.with_followers({ c }, 0.0) == std::vector<uint32_t>({ c }) && j.with_followers({ a }, 3.5) == std::vector<uint32_t>({ a }), "history.followers");
+        std::vector<uint8_t> file = j.take_changes();
+        check(j.take_changes().empty(), "history.writes_only_what_changed");
+        j.touch(c, 6.0, Vector2i(7, 7), Vector2i(8, 8));
+        j.forget(d);
+        const std::vector<uint8_t> more = j.take_changes();
+        file.insert(file.end(), more.begin(), more.end());
+        file.resize(file.size() + 7, 0xab); // the power went off
+        Journal r;
+        r.read(file.data(), file.size());
+        check(r.size() == 3 && r.find(a) && r.find(a)->last == 9.0 && r.find(a)->lo == Vector2i(-3, 0) && r.find(a)->hi == Vector2i(4, 9) && r.find(c)->last == 6.0 && !r.find(d) &&
+              r.with_followers({ a }, 0.0) == std::vector<uint32_t>({ a, b }) && r.begin(7.0) == d + 1, "history.file_roundtrip");
+        r.meet(40, 2.5, Vector2i(1, 1), Vector2i(2, 2));
+        check(r.find(40) && r.begin(8.0) == 41, "history.numbers_never_repeat");
+    }
+    { // an hour of nothing between two falls takes no time to watch
+        const Pace p(4000.0, 100.0, { { 3990.0, 3992.0 }, { 110.0, 111.0 }, { 3991.0, 3993.0 } });
+        bool back = true;
+        double was = 4000.0;
+        for (int i = 0; i <= 200; i++) { const double now = p.at(p.lasts() * i / 200.0); back = back && now <= was; was = now; }
+        std::snprintf(buf, sizeof(buf), "%.2f s for %.0f s", p.lasts(), 3900.0);
+        check(back && was == 100.0 && std::abs(p.lasts() - 4.0 / Pace::QUICKER) < 1e-6 && p.at(p.lasts() * 0.5) < 3993.0 && p.at(0.0) == 4000.0, "history.idle_hours_are_skipped", buf);
+        const Pace day(90000.0, 0.0, { { 0.0, 40000.0 }, { 50000.0, 90000.0 } });
+        std::snprintf(buf, sizeof(buf), "%.1f s", day.lasts());
+        check(day.lasts() < 25.0 && day.lasts() > Pace::LONG, "history.a_day_is_not_a_long_show", buf);
+        check(Pace(5.0, 1.0, {}).lasts() == 0.0 && Pace(5.0, 1.0, {}).at(0.0) == 1.0, "history.nothing_happened");
+    }
 }
 
 void test_edits_basic() {
@@ -566,9 +697,61 @@ void test_edits_primitives() {
     check(past.rewind(3.0).valid && column_at(past, 1, 1) == then && past.latest_time() == 3.0, "edits.rewind_restores");
     uint32_t blob_version = 0;
     VividVoxelEdits past_loaded;
-    check(past_loaded.deserialize(past_blob.data(), past_blob.size(), &blob_version) && blob_version == 6 && past_loaded.rewind(1.5).valid &&
+    check(past_loaded.deserialize(past_blob.data(), past_blob.size(), &blob_version) && blob_version == 7 && past_loaded.rewind(1.5).valid &&
           column_at(past_loaded, 1, 1).size() == 2, "edits.rewind_after_load");
     check(!past.rewind(3.0).valid, "edits.rewind_nothing");
+    // CAUSE: one blow of several goes back, wherever in the store it is, and the others stay as they are.
+    {
+        const auto same = [](const VividVoxelEdits &p_a, const VividVoxelEdits &p_b) {
+            VividVoxelEdits a, b; // a baked brush is known at the samples only: both as samples
+            a.copy_from(p_a);
+            b.copy_from(p_b);
+            if (a.baked_count() + b.baked_count() > 0) { a.bake_primitives(); b.bake_primitives(); }
+            Grid ga(16, 20, 1.0f), gb(16, 20, 1.0f);
+            a.apply_to_grid(ga.d.data(), 16, 20, Vector3(-8, 0, -8), 1.0f);
+            b.apply_to_grid(gb.d.data(), 16, 20, Vector3(-8, 0, -8), 1.0f);
+            for (size_t i = 0; i < ga.d.size(); i++) if (std::abs(ga.d[i] - gb.d[i]) > 1e-5f) return false;
+            for (int x = -7; x < 8; x++) if (a.carve_height((float)x, 1.0f, 14.2f) != b.carve_height((float)x, 1.0f, 14.2f)) return false;
+            return true;
+        };
+        // 40 overlapping brushes, a third of them of blow 2, with a hole and a heap of each blow.
+        const auto fill = [](VividVoxelEdits &e, bool p_second) {
+            for (int i = 0; i < 40; i++)
+                if (i % 3 != 1 || p_second) e.carve_sphere(Vector3((float)(i % 7) - 3.0f, 10.0f + (float)(i % 4), (float)(i % 5) - 2.0f), 1.5f + 0.1f * (float)(i % 6), VividEditBounds(), 1.0 + i, i % 3 == 1 ? 2 : 1);
+            if (p_second) e.remove_runs({ { 6, 1, 9, 13, 2 }, { 7, 1, 9, 13, 2 } }, 50.0);
+            e.remove_runs({ { 6, 2, 9, 13, 1 } }, 51.0);
+            e.add_layers({ { -6, 1, 13.0f, 15.0f, true, 1 } }, 52.0);
+            if (p_second) e.add_layers({ { -6, 1, 13.0f, 17.0f, true, 2 }, { -5, 1, 13.0f, 16.0f, true, 2 } }, 53.0);
+        };
+        bool all = true;
+        for (const int keep : { 1000, 10, 0 }) { // brushes as they are, some baked, all of them
+            VividVoxelEdits with, without;
+            fill(with, true);
+            fill(without, false);
+            if (keep < 1000) { with.bake_primitives(keep); without.bake_primitives(keep); }
+            all = all && !same(with, without);
+            const std::vector<uint8_t> blob = with.serialize();
+            VividVoxelEdits loaded;
+            all = all && loaded.deserialize(blob.data(), blob.size()) && loaded.newest_cause() == 2 && same(loaded, with);
+            all = all && with.undo({ 2 }, 0.0).valid && loaded.undo({ 2 }, 0.0).valid && same(with, without) && same(loaded, without) && !with.undo({ 2 }, 0.0).valid;
+        }
+        check(all, "edits.undo_one_blow");
+        VividVoxelEdits half;
+        fill(half, true);
+        const std::vector<VividVoxelEdits::Deed> late = half.done_after(49.5), here = half.done_after(0.0, Vector3(7.4f, 11, 1), 0.5f);
+        check(late.size() == 4 && late.front().cause == 1 && late.front().time == 51.0f && late.back().cause == 2 && late.back().time == 53.0f, "edits.done_after_time");
+        check(here.size() == 1 && here[0].cause == 2 && here[0].time == 50.0f, "edits.done_after_place");
+        VividVoxelEdits dug; // many more than are read brush by brush: still every one can go back
+        for (int i = 0; i < 1500; i++) dug.carve_sphere(Vector3((float)(i % 11) - 5.0f, 5.0f + (float)(i % 9), (float)(i % 7) - 3.0f + 0.0001f * (float)i), 1.2f, VividEditBounds(), 1.0 + i, 1 + (uint32_t)i);
+        std::vector<uint32_t> most;
+        for (uint32_t i = 101; i <= 1500; i++) most.push_back(i);
+        VividVoxelEdits few;
+        for (int i = 0; i < 100; i++) few.carve_sphere(Vector3((float)(i % 11) - 5.0f, 5.0f + (float)(i % 9), (float)(i % 7) - 3.0f + 0.0001f * (float)i), 1.2f, VividEditBounds(), 1.0 + i, 1 + (uint32_t)i);
+        const uint64_t undo0 = vivid_prof::now_usec();
+        const bool undone = dug.baked_count() > 1000 && dug.undo(most, 0.0).valid;
+        std::snprintf(buf, sizeof(buf), "%.1f ms", (double)(vivid_prof::now_usec() - undo0) / 1000.0);
+        check(undone && dug.baked_count() + dug.primitive_count() == 100 && same(dug, few), "edits.undo_past_the_bake", buf);
+    }
     // BLADE: takes nothing; once one side is gone the face is the plane, at any step of the grid and
     // for the far ground alike.
     {
@@ -1638,11 +1821,303 @@ void test_springs_hair() {
     }
 }
 
+// WATER: what must hold for any world, on two seeds and two domains.
+void test_hydrology() {
+    using namespace vivid_hydrology;
+    check(std::abs(river_width(4.0f * RIVER_FROM) / river_width(RIVER_FROM) - 2.0f) < 0.01f &&
+          std::abs(river_depth(4.0f * RIVER_FROM) / river_depth(RIVER_FROM) - std::pow(4.0f, 0.4f)) < 0.01f, "water.hydraulic_geometry");
+    check(std::abs(river_speed(1.0f, 0.0081f) - 2.0f) < 0.01f, "water.manning"); // 1 * 0.09 / 0.045
+    for (const int seed : { 3715, 424242 }) {
+        vivid_landform::Params p;
+        p.seed = seed;
+        const auto land = [p](float x, float z) { return vivid_landform::height_at(p, x, z, 0.0f); };
+        const Map map(p, land), again(p, land);
+        char buf[160];
+        for (const int ix : { 0, 1 }) {
+            const Domain &d = map.domain(ix, -ix), &e = again.domain(ix, -ix);
+            std::snprintf(buf, sizeof(buf), "seed %d domain %d: rain %.0f, reached the lowest lake %.0f", seed, ix, d.rain, d.drained);
+            check(d.rain > 1000.0f && std::abs(d.rain - d.drained) < 1e-3f * d.rain, "water.no_drop_lost", buf);
+            float climb = 0.0f;
+            for (const Segment &g : d.segments) climb = std::max(climb, d.nodes[(size_t)g.b].level - d.nodes[(size_t)g.a].level);
+            std::snprintf(buf, sizeof(buf), "%d segments, worst climb %.3f m", (int)d.segments.size(), climb);
+            check(climb < 1e-3f, "water.runs_down", buf);
+            bool same = d.nodes.size() == e.nodes.size() && d.lakes.size() == e.lakes.size();
+            for (size_t i = 0; same && i < d.nodes.size(); i++) same = d.nodes[i].level == e.nodes[i].level && d.nodes[i].x == e.nodes[i].x;
+            check(same, "water.same_every_time");
+            // At a border the land is untouched and dry, so two domains agree without asking each other.
+            bool untouched = true;
+            for (float along = 0.0f; along < SIZE; along += 7.0f)
+                for (const float in : { 0.01f, 12.0f, SIZE - 12.0f }) {
+                    for (const bool turned : { false, true }) {
+                        const float x = d.x0 + (turned ? in : along), z = d.z0 + (turned ? along : in), h = land(x, z);
+                        untouched = untouched && d.carve(x, z, h, 0.0f) == h && !d.water_at(x, z).here;
+                    }
+                }
+            check(untouched, "water.border_untouched");
+            // Water is held: beside a wet point the ground stands over the level or is wet as well.
+            int wet = 0, open = 0;
+            for (float z = d.z0; z < d.z0 + SIZE; z += 4.0f)
+                for (float x = d.x0; x < d.x0 + SIZE; x += 4.0f) {
+                    const Water w = d.water_at(x, z);
+                    if (!w.here || w.fall || w.level <= d.carve(x, z, land(x, z), 0.0f)) continue;
+                    wet++;
+                    for (const auto &[ox, oz] : { std::pair<float, float>{ 2.0f, 0.0f }, { -2.0f, 0.0f }, { 0.0f, 2.0f }, { 0.0f, -2.0f } }) {
+                        const Water n = d.water_at(x + ox, z + oz);
+                        if (!n.here && d.carve(x + ox, z + oz, land(x + ox, z + oz), 0.0f) < w.level - 0.05f) { open++; break; }
+                    }
+                }
+            std::snprintf(buf, sizeof(buf), "%d wet points of 4 m, %d stand open", wet, open);
+            check(wet > 500 && open * 200 < wet, "water.held_by_banks", buf);
+        }
+        bool dry = true;
+        for (float a = 0.0f; a < 6.28f; a += 0.2f)
+            for (const float r : { 0.0f, 10.0f, 25.0f, 40.0f }) dry = dry && !map.domain(0, 0).water_at(r * std::cos(a), r * std::sin(a)).here;
+        check(dry, "water.arrival_is_dry");
+    }
+}
+
+// WATER-SETTLES: the land is cut, the answer is known.
+void test_water_settles() {
+    using namespace vivid_hydrology;
+    using Field = std::function<float(float, float)>;
+    vivid_landform::Params p;
+    p.seed = 3715;
+    const Map map(p, [p](float x, float z) { return vivid_landform::height_at(p, x, z, 0.0f); });
+    const Domain &d = map.domain(0, 0);
+    const Field land = [&](float x, float z) { return map.carve(x, z, vivid_landform::height_at(p, x, z, 0.0f)); };
+    const auto settle = [&](const Field &p_cut) { return d.settled([&](float x, float z) { return land(x, z) - p_cut(x, z); }, p_cut); };
+    char buf[128];
+    check(!settle([](float, float) { return 0.0f; }), "water.settles_nothing_cut");
+
+    // A stretch of river away from lakes, with the widest channel: its middle node.
+    int from = 0, on = -1, chain_from = 0, chain_to = 0;
+    for (const int end : d.chain_end) {
+        for (int q = from + 8; q < end - 8; q++) {
+            const vivid_hydrology::Node &n = d.nodes[(size_t)d.segments[(size_t)q].a];
+            if (n.frozen || d.lake[(size_t)((int)((n.z - d.z0) / CELL) * NODES + (int)((n.x - d.x0) / CELL))]) continue;
+            if (on < 0 || n.half > d.nodes[(size_t)on].half) { on = d.segments[(size_t)q].a; chain_from = from; chain_to = end; }
+        }
+        from = end;
+    }
+    check(on >= 0, "water.settles_found_a_river");
+    if (on < 0) return;
+    const vivid_hydrology::Node &n = d.nodes[(size_t)on];
+    const auto within = [&](float x, float z, float r) { return std::hypot(x - n.x, z - n.z) < r; };
+
+    const std::shared_ptr<Domain> slice = settle([&](float x, float z) { return within(x, z, 40.0f) ? 6.0f : 0.0f; });
+    float climb = 0.0f, rise = 0.0f;
+    if (slice) {
+        for (int q = chain_from; q < chain_to; q++) climb = std::max(climb, slice->nodes[(size_t)slice->segments[(size_t)q].b].level - slice->nodes[(size_t)slice->segments[(size_t)q].a].level);
+        for (size_t i = 0; i < d.nodes.size(); i++) rise = std::max(rise, slice->nodes[i].level - d.nodes[i].level);
+    }
+    // It cannot sink under the river below the cut, or it would be a pond that overflows.
+    std::snprintf(buf, sizeof(buf), "%.2f m lower, climbs %.3f, falls %d -> %d", slice ? n.level - slice->nodes[(size_t)on].level : 0.0f, climb, (int)d.falls.size(), slice ? (int)slice->falls.size() : 0);
+    check(slice && climb < 1e-3f && rise < 1e-3f, "water.settles_never_climbs", buf);
+    const std::shared_ptr<Domain> all = settle([&](float, float) { return 6.0f; });
+    check(all && std::abs(n.level - all->nodes[(size_t)on].level - 6.0f) < 0.6f, "water.settles_with_its_bed");
+    const std::shared_ptr<Domain> pit = settle([&](float x, float z) { return within(x, z, 3.0f) ? 5.0f : 0.0f; });
+    const float sunk = pit ? n.level - pit->nodes[(size_t)on].level : 0.0f;
+    std::snprintf(buf, sizeof(buf), "%.2f m lower over a pit of 5 m", sunk);
+    check(sunk < 1.5f, "water.settles_pit_stays_full", buf);
+
+    std::snprintf(buf, sizeof(buf), "%d ponds, the first %.2f m deep, %.2f m from the river's level", pit ? (int)pit->pools.size() : 0,
+                  pit && !pit->pools.empty() ? pit->pools[0].deep : 0.0f, pit && !pit->pools.empty() ? pit->pools[0].level - pit->nodes[(size_t)on].level : 0.0f);
+    check(pit && pit->pools.size() == 1 && pit->pools[0].deep > 4.5f && std::abs(pit->pools[0].level - pit->nodes[(size_t)on].level) < 0.1f, "water.a_pit_in_a_river_is_full", buf);
+
+    // Down the river from `on`, across it: for the two works below.
+    const vivid_hydrology::Node &after = n;
+    int q_on = chain_from;
+    while (d.segments[(size_t)q_on].a != on) q_on++;
+    const vivid_hydrology::Node &next = d.nodes[(size_t)d.segments[(size_t)q_on].b];
+    const float ux = (next.x - after.x) / std::hypot(next.x - after.x, next.z - after.z), uz = (next.z - after.z) / std::hypot(next.x - after.x, next.z - after.z);
+    const auto lowest_on = [&](const Domain &p_w, float x, float z) { const Water w = p_w.water_at(x, z); return w.here ? w.level : -1e6f; };
+    const auto never_climbs = [](const Domain &p_w, size_t p_first) {
+        float up = 0.0f;
+        for (size_t q = p_first; q < p_w.segments.size(); q++) up = std::max(up, p_w.nodes[(size_t)p_w.segments[q].b].level - p_w.nodes[(size_t)p_w.segments[q].a].level);
+        return up;
+    };
+
+    // A dam 3 m over the water, 60 m wide: the river stands behind it and finds a way round or over.
+    const Field dam = [&](float x, float z) {
+        const float along = (x - n.x) * ux + (z - n.z) * uz, side = std::abs((x - n.x) * uz - (z - n.z) * ux);
+        return std::abs(along) < 4.0f && side < 60.0f ? -std::max(0.0f, n.level + 3.0f - land(x, z)) : 0.0f;
+    };
+    const std::shared_ptr<Domain> held = settle(dam);
+    float stands = -1e6f;
+    if (held) stands = lowest_on(*held, n.x - ux * 9.0f, n.z - uz * 9.0f);
+    std::snprintf(buf, sizeof(buf), "%.2f m over the river behind a dam of 3 m, %d ponds, %d streams, climbs %.3f", stands - n.level, held ? (int)held->pools.size() : 0,
+                  held ? (int)(held->chain_end.size() - d.chain_end.size()) : 0, held ? never_climbs(*held, d.segments.size()) : 9.0f);
+    check(held && stands > n.level + 0.3f && stands < n.level + 3.9f && !held->pools.empty() && never_climbs(*held, d.segments.size()) < 1e-3f, "water.a_dam_makes_a_pond", buf);
+
+    // Every river of the domain dammed at its outlet, its middle and its mouth: it ends, soon, and no water climbs.
+    {
+        float worst_ms = 0.0f, worst_climb = 0.0f;
+        int dams = 0, dried = 0, first = 0;
+        for (const int end : d.chain_end) {
+            for (const int q : { first, (first + end) / 2, end - 1 }) {
+                const vivid_hydrology::Node &a = d.nodes[(size_t)d.segments[(size_t)q].a], &b = d.nodes[(size_t)d.segments[(size_t)q].b];
+                const float len = std::max(0.1f, std::hypot(b.x - a.x, b.z - a.z)), vx = (b.x - a.x) / len, vz = (b.z - a.z) / len;
+                const Field wall = [&](float x, float z) {
+                    const float along = (x - a.x) * vx + (z - a.z) * vz, side = std::abs((x - a.x) * vz - (z - a.z) * vx);
+                    return std::abs(along) < 6.0f && side < 35.0f ? -std::max(0.0f, a.level + 2.5f - land(x, z)) : 0.0f;
+                };
+                const uint64_t t0 = vivid_prof::now_usec();
+                const std::shared_ptr<Domain> dammed = d.settled([&](float x, float z) { return land(x, z) - wall(x, z); }, wall, &d, 0.0f);
+                worst_ms = std::max(worst_ms, (float)(vivid_prof::now_usec() - t0) / 1000.0f);
+                if (q == first && dammed && dammed->nodes[(size_t)d.segments[(size_t)q].b].frozen) dried++;
+                if (dammed) worst_climb = std::max(worst_climb, never_climbs(*dammed, d.segments.size()));
+                dams++;
+            }
+            first = end;
+        }
+        std::snprintf(buf, sizeof(buf), "%d dams, %d rivers dry from the outlet on, the slowest in %.0f ms, climbs %.3f", dams, dried, worst_ms, worst_climb);
+        check(worst_ms < 400.0f && worst_climb < 0.05f && dried > (int)d.chain_end.size() / 2, "water.any_dam_settles", buf);
+    }
+
+    // The same seen happening: at first nothing has moved, at the end it is the same water.
+    if (held) {
+        const std::shared_ptr<Domain> live = d.settled([&](float x, float z) { return land(x, z) - dam(x, z); }, dam, &d, 1e9f);
+        const float before = lowest_on(d, n.x - ux * 9.0f, n.z - uz * 9.0f);
+        const float at_once = live->water_at(n.x - ux * 9.0f, n.z - uz * 9.0f, 0.0f).level, later = live->water_at(n.x - ux * 9.0f, n.z - uz * 9.0f, live->settles_in).level;
+        std::snprintf(buf, sizeof(buf), "%.2f -> %.2f in %.0f s, was %.2f", at_once, later, live->settles_in, before);
+        check(live->settles_in > 1.0f && std::abs(later - stands) < 0.05f && at_once < later - 0.2f && std::abs(at_once - before) < 1.0f, "water.a_pond_takes_time", buf);
+    }
+    const Move tank{ 4.0f, 10.0f, 20.0f }; // half of the time to empty: a quarter of the head is left (Torricelli)
+    check(tank.at(0.0f) == 4.0f && std::abs(tank.at(20.0f) - 1.0f) < 1e-4f && tank.at(30.0f) == 0.0f, "water.drains_like_a_tank");
+
+    // A blind trench beside the river, deeper than its bed: it fills to the level of the river, which runs on.
+    const Field trench = [&](float x, float z) {
+        const float along = (x - n.x) * ux + (z - n.z) * uz, side = (x - n.x) * uz - (z - n.z) * ux;
+        return side > 0.0f && side < 70.0f && std::abs(along) < 4.0f ? std::max(0.0f, land(x, z) - (n.level - n.depth - 1.5f - 0.05f * side)) : 0.0f;
+    };
+    const std::shared_ptr<Domain> away = settle(trench);
+    const vivid_hydrology::Water in_trench = away ? away->water_at(n.x + uz * 40.0f, n.z - ux * 40.0f) : vivid_hydrology::Water();
+    std::snprintf(buf, sizeof(buf), "the trench holds water: %d, at %.2f m to the river", (int)in_trench.here, in_trench.level - n.level);
+    check(in_trench.here && in_trench.level < n.level + 0.05f, "water.a_blind_trench_fills_from_the_river", buf);
+
+    // A trench 3 m under the level, from a lake to the nearest ground that is lower.
+    for (size_t k = 0; k < d.lakes.size(); k++) {
+        const Lake &l = d.lakes[k];
+        if (l.frozen || l.terminal || l.level - land(l.x, l.z) < 3.8f) continue;
+        for (float a = 0.0f; a < 6.2f; a += 0.4f) {
+            const float dx = std::cos(a), dz = std::sin(a);
+            float out = 0.0f;
+            for (float r = 20.0f; r < 160.0f && out == 0.0f; r += 4.0f) if (land(l.x + dx * r, l.z + dz * r) < l.level - 4.0f && !d.water_at(l.x + dx * r, l.z + dz * r).here) out = r;
+            if (out == 0.0f || std::abs(l.x + dx * out - d.x0 - 0.5f * SIZE) > 0.45f * SIZE || std::abs(l.z + dz * out - d.z0 - 0.5f * SIZE) > 0.45f * SIZE) continue;
+            const std::shared_ptr<Domain> open = settle([&](float x, float z) {
+                const float r = (x - l.x) * dx + (z - l.z) * dz, side = std::abs((x - l.x) * dz - (z - l.z) * dx);
+                return r > 0.0f && r < out + 8.0f && side < 9.0f ? std::max(0.0f, land(x, z) - (l.level - 3.0f)) : 0.0f;
+            });
+            const float drop = open ? l.level - open->lakes[k].level : 0.0f;
+            std::snprintf(buf, sizeof(buf), "lake %d is %.2f m lower through a trench of 3 m", (int)k, drop);
+            check(std::abs(drop - 3.0f) < 0.3f, "water.settles_lake_runs_out", buf);
+            const int streams = open ? (int)(open->chain_end.size() - d.chain_end.size()) : 0;
+            const vivid_hydrology::Node *foot = streams > 0 ? &open->nodes[(size_t)open->segments.back().b] : nullptr;
+            const bool ends_wet = foot && (d.water_at(foot->x, foot->z).here || (!open->pools.empty()));
+            std::snprintf(buf, sizeof(buf), "%d streams of %d nodes, ends in water: %d, climbs %.3f", streams, open ? (int)(open->nodes.size() - d.nodes.size()) : 0, (int)ends_wet, open ? never_climbs(*open, d.segments.size()) : 9.0f);
+            // What ran out lies in the ponds: not less than a half of it gone, not several times more made of nothing.
+            float gone = 0.7f * l.cells * CELL * CELL * drop, lies = 0.0f;
+            bool inside = true;
+            for (const Pool &pool : open ? open->pools : std::vector<Pool>()) {
+                lies += pool.volume;
+                inside &= pool.x0 > d.x0 + 4.0f && pool.z0 > d.z0 + 4.0f && pool.x0 + 2.0f * pool.w < d.x0 + SIZE - 4.0f && pool.z0 + 2.0f * pool.h < d.z0 + SIZE - 4.0f;
+            }
+            char more[96];
+            std::snprintf(more, sizeof(more), "%.0f m3 ran out, %.0f m3 in %d ponds", gone, lies, open ? (int)open->pools.size() : 0);
+            check(inside && (lies < 3.0f * gone + 4000.0f), "water.a_breach_makes_no_water", more);
+            check(streams > 0 && ends_wet && never_climbs(*open, d.segments.size()) < 1e-3f, "water.a_breach_sends_a_stream", buf);
+            return;
+        }
+    }
+    check(false, "water.settles_lake_runs_out", "no lake to try");
+}
+
+// Bodies in water against Archimedes and the terminal speed; what falls by the temperature.
+void test_water_bodies() {
+    using namespace vivid_fluid;
+    const float g = 9.8f, dt = 1.0f / 60.0f;
+    for (const float density : { 0.917f, 0.5f }) { // an ice cube shows a twelfth
+        float y = 0.0f, v = 0.0f; // sole of a 2 m body, level at 0
+        for (int i = 0; i < 3600; i++) {
+            const float under = sunk(0.0f, y, 2.0f);
+            v = drag(v + (lift(g, under, density) - g) * dt, 2.0f * under + 0.5f, dt);
+            y += v * dt;
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "density %.3f floats %.3f under", density, sunk(0.0f, y, 2.0f));
+        check(std::abs(sunk(0.0f, y, 2.0f) - density) < 0.02f, "water.floats_by_density", buf);
+    }
+    const float density = 2.6f, k = ball_drag(0.5f, density);
+    float v = 0.0f;
+    for (int i = 0; i < 1200; i++) v = drag(v + (lift(g, 1.0f, density) - g) * dt, k, dt);
+    const float terminal = std::sqrt(g * (1.0f - 1.0f / density) / k);
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%.2f m/s, by formula %.2f", -v, terminal);
+    check(std::abs(-v - terminal) < 0.05f * terminal, "water.stone_sinks_at_its_speed", buf);
+    check(drag(100.0f, 50.0f, 1.0f) > 0.0f && drag(-100.0f, 50.0f, 1.0f) < 0.0f, "water.drag_never_turns_back");
+
+    using W = VividWeather;
+    check(W::fall_at(W::RAIN, 10.0f, 0.6f, 0.5f, W::CLEAR) == W::RAIN && W::fall_at(W::RAIN, -4.0f, 0.6f, 0.5f, W::CLEAR) == W::SNOW &&
+          W::fall_at(W::SNOW, 8.0f, 0.6f, 0.5f, W::CLEAR) == W::RAIN && W::fall_at(W::CLEAR, -9.0f, 1.0f, 0.0f, W::CLEAR) == W::CLEAR, "weather.kind_by_temperature");
+    check(W::fall_at(W::RAIN, 20.0f, 0.1f, 0.5f, W::CLEAR) == W::CLEAR, "weather.desert_stays_dry");
+    check(W::fall_at(W::RAIN, 1.0f, 0.6f, 0.0f, W::SNOW) == W::SNOW && W::fall_at(W::RAIN, 0.0f, 0.6f, 0.0f, W::RAIN) == W::RAIN, "weather.border_does_not_flicker");
+    vivid_landform::Params p;
+    const float low = vivid_landform::climate_at(p, 90.0f, 40.0f, 5.0f).temperature, high = vivid_landform::climate_at(p, 90.0f, 40.0f, 45.0f).temperature;
+    check(std::abs(low - high - 40.0f * vivid_landform::CLIMATE_LAPSE) < 0.01f, "weather.colder_with_height");
+
+    const PackedByteArray hollows = bake_hollows(128)->get_data();
+    int flooded = 0;
+    for (int i = 0; i < 128 * 128; i++) flooded += hollows[i] < 77; // 0.3 of 255
+    check(std::abs(flooded - 0.3f * 128 * 128) < 0.02f * 128 * 128, "water.puddles_take_their_share");
+
+    // The sound of water is a texture: no louder at the seam, and no band of it falls apart into single
+    // drops. The kurtosis of steady noise is 3, our first sound dripped with 17.
+    for (const vivid_water_sound::Kind &kind : { vivid_water_sound::BROOK, vivid_water_sound::RIVER, vivid_water_sound::FALL }) {
+        const std::vector<int16_t> wave = vivid_water_sound::bake(4.0f, kind);
+        double sum = 0.0, step = 0.0;
+        for (size_t i = 1; i < wave.size(); i++) {
+            sum += (double)wave[i] * wave[i];
+            step = std::max(step, std::abs((double)wave[i] - wave[i - 1]));
+        }
+        const float loud = (float)(std::sqrt(sum / (double)wave.size()) / 32768.0);
+        const float drip = std::max(vivid_water_sound::spikes(wave, 500.0f), std::max(vivid_water_sound::spikes(wave, 1000.0f), vivid_water_sound::spikes(wave, 3000.0f)));
+        std::snprintf(buf, sizeof(buf), "loudness %.3f, seam %d of %.0f, spikes %.1f", loud, std::abs(wave.front() - wave.back()), step, drip);
+        check(std::abs(loud - vivid_water_sound::LOUDNESS) < 0.01f && std::abs(wave.front() - wave.back()) <= step && drip < 5.0f, "water.sound_is_a_texture", buf);
+    }
+}
+
+void test_sound_mix() {
+    check(std::abs(vivid_audio::gain_db(1.0f)) < 1e-4f && std::abs(vivid_audio::gain_db(0.5f) + 10.0f) < 1e-4f && vivid_audio::gain_db(0.0f) <= -80.0f, "sound.half_the_slider_is_half_as_loud");
+    const String saved_path = vivid_settings::get_path(), path = "user://selftest_sound.cfg";
+    vivid_settings::set_path(path);
+    vivid_audio::setup();
+    AudioServer *server = AudioServer::get_singleton();
+    bool all = true;
+    for (int i = 0; i < vivid_audio::CHANNEL_COUNT; i++) {
+        const vivid_audio::Channel &c = vivid_audio::CHANNELS[i];
+        const int bus = server->get_bus_index(c.bus);
+        all &= bus >= 0 && (bus == 0 || (server->get_bus_send(bus) == StringName(c.send) && server->get_bus_index(c.send) < bus));
+    }
+    check(all, "sound.every_channel_has_a_bus_that_runs_to_master");
+    vivid_audio::set_volume(vivid_audio::AMBIENCE, 0.25f);
+    const int ambience = server->get_bus_index(vivid_audio::AMBIENCE), effects = server->get_bus_index(vivid_audio::EFFECTS);
+    check(std::abs(server->get_bus_volume_db(ambience) + 20.0f) < 0.01f && server->get_bus_volume_db(effects) > -0.01f, "sound.a_slider_moves_its_own_bus");
+    vivid_settings::save();
+    vivid_settings::reset();
+    check(std::abs(vivid_audio::get_volume(vivid_audio::AMBIENCE) - 0.25f) < 1e-4f, "sound.volume_survives_a_restart");
+    vivid_audio::set_volume(vivid_audio::AMBIENCE, 0.0f);
+    check(server->is_bus_mute(ambience), "sound.zero_is_silence");
+    DirAccess::remove_absolute(ProjectSettings::get_singleton()->globalize_path(path));
+    vivid_settings::set_path(saved_path);
+    vivid_audio::setup();
+}
+
 } // namespace
 
 int VividSelfTest::run() {
     g_failures = 0;
     g_checks = 0;
+    test_history();
     test_edits_basic();
     test_edits_floor_revision();
     test_blocks();
@@ -1654,6 +2129,7 @@ int VividSelfTest::run() {
     test_surface_nets_bricks_match_full();
     test_surface_nets_skirts();
     test_input_bindings();
+    test_sound_mix();
     test_beam_optics();
     test_filter_scheme();
     test_enemy_path();
@@ -1668,6 +2144,9 @@ int VividSelfTest::run() {
     test_combat_strike();
     test_combat_balance();
     test_combat_moves();
+    test_hydrology();
+    test_water_settles();
+    test_water_bodies();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);
     return g_failures;

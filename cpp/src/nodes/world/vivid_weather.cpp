@@ -1,11 +1,15 @@
 #include "vivid_weather.h"
 #include "vivid_ground_traces.h"
+#include "vivid_water.h"
+#include "vivid_water_mesh.h"
 #include "../terrain/vivid_terrain_manager.h"
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_physics_layers.h"
 #include "../../core/vivid_profiler.h"
+#include "../../data/resources/vivid_biome_data.h"
 
 #include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/directional_light3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/environment.hpp>
 #include <godot_cpp/classes/gradient.hpp>
@@ -17,6 +21,7 @@
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/window.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 
@@ -31,6 +36,13 @@ constexpr float WET_UP = 20.0f, WET_DOWN = 80.0f;
 constexpr float BURY_SECONDS = 25.0f;    // full snowfall that covers a fresh cut
 constexpr float FOG_IN_FALL = 0.55f;     // visibility under full rain or snow
 constexpr float ROOF_REACH = 40.0f;
+constexpr float SUN_IN_FALL = 0.22f;     // direct light that comes through the clouds
+constexpr float FLOOD_UP = 55.0f, FLOOD_DOWN = 240.0f; // puddles fill after the ground is wet and dry after it (Lagarde 2012)
+constexpr float COLD_FRONT = -12.0f;     // degrees; enough for snow in the lowland of a cool world
+constexpr float CHILL_RATE = 0.8f, WARM_RATE = 0.25f; // degrees a second: the front comes fast, warmth creeps back
+constexpr float FREEZING = 0.5f, FREEZING_SLACK = 1.0f; // rain below it is snow; the slack keeps a border from flickering
+constexpr float FLOOD_SPAN = 0.38f;      // share of flat ground under water after a long rain (terrain.gdshader)
+constexpr int HOLLOWS = 256;
 } // namespace
 
 void VividWeather::_bind_methods() {
@@ -51,6 +63,12 @@ void VividWeather::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_wetness", "p_v"), &VividWeather::set_wetness);
     ClassDB::bind_method(D_METHOD("get_snow_cover"), &VividWeather::get_snow_cover);
     ClassDB::bind_method(D_METHOD("set_snow_cover", "p_v"), &VividWeather::set_snow_cover);
+    ClassDB::bind_method(D_METHOD("get_flood"), &VividWeather::get_flood);
+    ClassDB::bind_method(D_METHOD("set_flood", "p_v"), &VividWeather::set_flood);
+    ClassDB::bind_method(D_METHOD("get_temperature"), &VividWeather::get_temperature);
+    ClassDB::bind_method(D_METHOD("get_humidity"), &VividWeather::get_humidity);
+    ClassDB::bind_method(D_METHOD("puddle_at", "p_position"), &VividWeather::puddle_at);
+    ClassDB::bind_method(D_METHOD("force_now", "p_kind"), &VividWeather::force_now);
     ADD_SIGNAL(MethodInfo("weather_changed", PropertyInfo(Variant::INT, "kind")));
 }
 
@@ -63,14 +81,38 @@ int VividWeather::kind_at(int p_seed, double p_time, float p_slot, float p_rain,
     return f < p_rain ? RAIN : (f < (double)p_rain + p_snow ? SNOW : CLEAR);
 }
 
+int VividWeather::fall_at(int p_front, float p_temperature, float p_humidity, float p_luck, int p_now) {
+    if (p_front == CLEAR) return CLEAR;
+    if (p_luck > 0.25f + p_humidity) return CLEAR; // three of four fronts pass a desert by, none a marsh
+    const float edge = FREEZING + (p_now == SNOW ? FREEZING_SLACK : (p_now == RAIN ? -FREEZING_SLACK : 0.0f));
+    return p_temperature < edge ? SNOW : RAIN;
+}
+
+float VividWeather::puddle_at(const Vector3 &p_position) const {
+    if (flood <= 0.0f || hollows.is_empty()) return 0.0f;
+    const VividTerrainManager *terrain = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"));
+    if (!terrain) return 0.0f;
+    const float dx = terrain->ground_height(p_position.x + 1.0f, p_position.z) - terrain->ground_height(p_position.x - 1.0f, p_position.z);
+    const float dz = terrain->ground_height(p_position.x, p_position.z + 1.0f) - terrain->ground_height(p_position.x, p_position.z - 1.0f);
+    const float up = 1.0f / std::sqrt(1.0f + 0.25f * (dx * dx + dz * dz));
+    auto tap = [&](float p_span) {
+        const int x = (int)std::floor(p_position.x / p_span * HOLLOWS) & (HOLLOWS - 1);
+        const int z = (int)std::floor(p_position.z / p_span * HOLLOWS) & (HOLLOWS - 1);
+        return (float)hollows[(int64_t)z * HOLLOWS + x] / 255.0f;
+    };
+    const float hollow = 0.65f * tap(31.0f) + 0.35f * tap(9.3f);
+    return CLAMP((flood * FLOOD_SPAN * (float)Math::smoothstep(0.975, 0.995, (double)up) - hollow) / 0.12f, 0.0f, 1.0f);
+}
+
 void VividWeather::force_now(int p_kind) {
     set_forced(p_kind);
     if (forced < 0) return; // back to the clock: from here on it changes at its own pace
     if (kind != forced) emit_signal("weather_changed", forced);
     kind = forced;
     falling = kind == CLEAR ? 0.0f : 1.0f;
-    wetness = kind == RAIN ? 1.0f : 0.0f;
-    snow_cover = kind == SNOW ? 1.0f : 0.0f;
+    wetness = snow_cover = falling;
+    flood = kind == RAIN ? 1.0f : 0.0f;
+    chill = kind == SNOW ? -100.0f : 0.0f; // _process holds it to what snow here needs
 }
 
 String VividWeather::get_kind_name() const {
@@ -134,10 +176,21 @@ void VividWeather::_ready() {
     add_to_group("weather");
     rain = _make_fall(false);
     snow = _make_fall(true);
+    const TypedArray<Node> suns = get_tree()->get_root()->find_children("*", "DirectionalLight3D", true, false);
+    if (!suns.is_empty()) {
+        const DirectionalLight3D *sun = Object::cast_to<DirectionalLight3D>(suns[0]);
+        sun_id = sun->get_instance_id();
+        sun_energy = sun->get_param(Light3D::PARAM_ENERGY);
+    }
+    const Ref<Image> picture = bake_hollows(HOLLOWS);
+    hollows = picture->get_data(); // the first mip is first
+    hollows_texture = ImageTexture::create_from_image(picture);
     const Ref<Environment> env = get_world_3d()->get_environment();
     if (env.is_valid()) {
         fog_begin = env->get_fog_depth_begin();
         fog_end = env->get_fog_depth_end();
+        fog_color = env->get_fog_light_color();
+        fog_sky = env->get_fog_sky_affect();
     }
 }
 
@@ -159,22 +212,43 @@ void VividWeather::_process(double delta) {
     if (!terrain || !camera) return;
     const float dt = (float)delta * terrain->get_time_scale();
 
-    const int target = forced >= 0 ? forced : kind_at(terrain->get_seed(), terrain->get_world_time(), slot_seconds, rain_share, snow_share);
+    const Vector3 eye = camera->get_global_position();
+    const Ref<VividBiomeData> biome = terrain->get_biome_data();
+    if (biome.is_null()) return;
+
+    // CLIMATE: the front brings its own cold, the place decides what falls out of it.
+    const vivid_landform::Climate here = biome->climate_at(eye.x, eye.z, terrain->ground_height(eye.x, eye.z));
+    const int front = forced >= 0 ? forced : kind_at(terrain->get_seed(), terrain->get_world_time(), slot_seconds, rain_share, snow_share);
+    float cold = front == SNOW ? COLD_FRONT : 0.0f;
+    if (forced == SNOW) cold = MIN(cold, -4.0f - here.temperature); // asked for: whatever the place is like
+    if (forced == RAIN) cold = MAX(0.0f, 4.0f - here.temperature);
+    chill = Math::move_toward(MAX(chill, MIN(cold, COLD_FRONT * 3.0f)), cold, dt * (cold < chill ? CHILL_RATE : WARM_RATE));
+    if (forced > CLEAR) chill = cold;
+    temperature = here.temperature + chill;
+    humidity = here.humidity;
+    const uint32_t slot = (uint32_t)(int64_t)(terrain->get_world_time() / slot_seconds);
+    const float luck = (float)((slot * 2654435769u + (uint32_t)terrain->get_seed() * 40503u) >> 8) / 16777216.0f;
+    const int target = forced >= 0 ? forced : fall_at(front, temperature, humidity, luck, kind);
+
     // One kind fades out before the next one starts, so rain never turns to snow mid-air.
     const bool same = target == kind;
     falling = Math::move_toward(falling, same && kind != CLEAR ? 1.0f : 0.0f, dt / CHANGE_SECONDS);
     if (!same && falling <= 0.0f) {
         kind = target;
         emit_signal("weather_changed", kind);
-        VIVID_LOG("[WEATHER] ", get_kind_name(), " at world time ", terrain->get_world_time());
+        VIVID_LOG("[WEATHER] ", get_kind_name(), " at world time ", terrain->get_world_time(), ", ", temperature, " degrees, humidity ", humidity);
     }
 
     const float raining = kind == RAIN ? falling : 0.0f, snowing = kind == SNOW ? falling : 0.0f;
-    if (snowing > 0.0f) snow_cover = MIN(1.0f, snow_cover + snowing * dt / SNOW_UP);
-    else snow_cover = MAX(0.0f, snow_cover - (1.0f + 2.0f * raining) * dt / SNOW_DOWN);
+    // Whatever falls here, it falls as snow over the cold ground in sight and as rain over the warm:
+    // both kinds of cover grow, terrain.gdshader shows each where the temperature lets it lie.
+    if (falling > 0.0f) snow_cover = MIN(1.0f, snow_cover + falling * dt / SNOW_UP);
+    else snow_cover = MAX(0.0f, snow_cover - dt / SNOW_DOWN);
     // Thawing snow wets the ground as well.
-    const float wet_target = MAX(raining, snowing <= 0.0f && snow_cover > 0.0f ? 0.5f : 0.0f);
+    const float wet_target = MAX(falling, falling <= 0.0f && snow_cover > 0.0f ? 0.5f : 0.0f);
     wetness = Math::move_toward(wetness, wet_target, dt / (wet_target > wetness ? WET_UP : WET_DOWN));
+    if (raining > 0.0f) flood = MIN(1.0f, flood + raining * dt / FLOOD_UP);
+    else if (temperature > 0.0f) flood = MAX(0.0f, flood - dt / FLOOD_DOWN); // frozen puddles stay
     const double now = terrain->get_world_time();
     if (snow_epoch < 0.0) {
         // Entering a world: everything cut before its last scheduled snowfall lies under snow.
@@ -185,28 +259,63 @@ void VividWeather::_process(double delta) {
             break;
         }
     }
-    if (snowing > 0.0f) snow_epoch += (now - snow_epoch) * MIN(1.0, (double)(snowing * dt * 3.0f / BURY_SECONDS));
+    if (falling > 0.0f) snow_epoch += (now - snow_epoch) * MIN(1.0, (double)(falling * dt * 3.0f / BURY_SECONDS));
     terrain->set_ground_parameter("snow_epoch", snow_epoch);
     terrain->set_ground_parameter("wetness", wetness);
     terrain->set_ground_parameter("snow_cover", snow_cover);
+    terrain->set_ground_parameter("flood", flood);
+    terrain->set_ground_parameter("raining", raining);
+    const float base = biome->climate_base(eye.x, eye.z);
+    // Slow things in steps: every new value is a write into every copy of the ground material.
+    terrain->set_ground_parameter("air_temperature", Math::snapped(base + chill, 0.05f));
+    terrain->set_ground_parameter("snow_level", Math::snapped(CLAMP(vivid_landform::snow_line(base), 12.0f, 90.0f), 0.25f));
+    parameter_timer -= (float)delta;
+    if (parameter_timer <= 0.0f) { // copies of the material appear later than we do
+        parameter_timer = 1.0f;
+        terrain->set_ground_parameter("hollows", hollows_texture);
+    }
+    if (terrain->water) terrain->water->set_flood(flood, raining);
     if (VividGroundTraces *traces = Object::cast_to<VividGroundTraces>(get_tree()->get_first_node_in_group("ground_traces")))
         traces->set_fade_seconds(150.0f - 100.0f * falling);
 
     // Particles live in a box around the camera; nothing is simulated elsewhere.
-    const Vector3 eye = camera->get_global_position();
     set_global_position(eye + Vector3(0.0f, 11.0f, 0.0f));
     if (falling > 0.0f) _update_roof(eye, delta);
     if (warm_up > 0.0f) warm_up -= (float)delta;
     for (GPUParticles3D *p : { rain, snow }) {
         const float ratio = MAX((p == rain ? raining : snowing) * open_sky, warm_up > 0.0f ? 0.03f : 0.0f);
+        p->set_visible(!submerged);
         p->set_emitting(ratio > 0.02f);
         if (ratio > 0.02f) p->set_amount_ratio(ratio);
     }
 
+    if (DirectionalLight3D *sun = Object::cast_to<DirectionalLight3D>(ObjectDB::get_instance(sun_id)))
+        sun->set_param(Light3D::PARAM_ENERGY, sun_energy * Math::lerp(1.0f, SUN_IN_FALL, falling));
+    _update_air(eye);
+}
+
+// Everything that decides how far one sees: the one owner of the scene's fog.
+void VividWeather::_update_air(const Vector3 &p_eye) {
     const Ref<Environment> env = get_world_3d()->get_environment();
-    if (env.is_valid() && fog_end > 0.0f) {
-        const float k = Math::lerp(1.0f, FOG_IN_FALL, falling);
-        env->set_fog_depth_begin(fog_begin * k * k);
-        env->set_fog_depth_end(fog_end * k);
+    if (env.is_null() || fog_end <= 0.0f) return;
+    const VividTerrainManager *terrain = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"));
+    const VividWater::State water = terrain && terrain->water ? terrain->water->at(p_eye) : VividWater::State();
+    if (water.in) {
+        // Under water light dies out over a few metres, and what is left has the water's colour.
+        const Color tint = water.tint;
+        env->set_fog_depth_begin(0.0f);
+        env->set_fog_depth_end(5.0f + 26.0f * tint.a);
+        env->set_fog_light_color(Color(tint.r * 1.5f, tint.g * 1.5f, tint.b * 1.5f));
+        env->set_fog_sky_affect(1.0f);
+        submerged = true;
+        return;
     }
+    if (submerged) {
+        submerged = false;
+        env->set_fog_light_color(fog_color);
+        env->set_fog_sky_affect(fog_sky);
+    }
+    const float k = Math::lerp(1.0f, FOG_IN_FALL, falling);
+    env->set_fog_depth_begin(fog_begin * k * k);
+    env->set_fog_depth_end(fog_end * k);
 }

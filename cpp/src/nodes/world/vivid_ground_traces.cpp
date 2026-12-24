@@ -1,4 +1,5 @@
 #include "vivid_ground_traces.h"
+#include "vivid_weather.h"
 #include "../terrain/vivid_terrain_manager.h"
 #include "../../core/vivid_profiler.h"
 
@@ -86,6 +87,18 @@ void VividGroundTraces::stamp(const Vector3 &p_position, const Vector3 &p_direct
 
 void VividGroundTraces::on_footstep(const Vector3 &p_position, const Vector3 &p_direction, int p_side) {
     (void)p_side;
+    if (const VividTerrainManager *terrain = _terrain(); terrain && terrain->water) {
+        const VividWater::State water = terrain->water->at(p_position);
+        if (water.in) { // wading: the step is seen on the surface, not on the bed
+            terrain->water->splash(Vector3(p_position.x, water.level, p_position.z), 0.4f);
+            return;
+        }
+        if (const VividWeather *weather = Object::cast_to<VividWeather>(get_tree()->get_first_node_in_group("weather")))
+            if (weather->puddle_at(p_position) > 0.25f) {
+                terrain->water->splash(p_position, 0.35f);
+                return;
+            }
+    }
     stamp(p_position, p_direction, 0.7f, 0.34f, 1.0f); // larger than a boot: snow gives way around it
 }
 

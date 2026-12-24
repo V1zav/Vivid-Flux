@@ -21,6 +21,7 @@
 #include <climits>
 #include <cmath>
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <vector>
 #include "../../data/resources/vivid_biome_data.h"
@@ -80,6 +81,7 @@ VividTerrainManager::VividTerrainManager() {
     far_terrain.init(this);
     fissures.init(this);
     debris.init(this);
+    rewind.init(this);
     persistence.init(save_system);
 }
 
@@ -103,7 +105,13 @@ void VividTerrainManager::_ready() {
     VIVID_LOG("[TERRAIN] _ready() called");
 
     is_editor_mode = Engine::get_singleton()->is_editor_hint();
-    if (!is_editor_mode) _load_world_clock();
+    if (!is_editor_mode) {
+        _load_world_clock();
+        water = memnew(VividWater);
+        water->set_name("Water");
+        water->init(this);
+        add_child(water);
+    }
     if (ground_materials.is_empty() && !is_editor_mode) {
         for (const char *path : { "res://resources/ground/0_soil.tres", "res://resources/ground/1_rock.tres",
                                   "res://resources/ground/2_basalt.tres", "res://resources/ground/3_ice.tres",
@@ -344,6 +352,7 @@ void VividTerrainManager::_process(double delta) {
     far_terrain.process(get_player_position());
     debris.process(delta);
     fissures.process(delta);
+    rewind.process(delta);
 }
 
 void VividTerrainManager::_editor_follow_save(double delta) {
@@ -624,6 +633,7 @@ void VividTerrainManager::_do_deferred_update() {
         VIVID_LOG("[BIOME] Biome hash CHANGED → deleting world folder (seed ", seed, ")");
         persistence.forget_edits(); // first: a write still running would bring the folder back
         save_system->delete_world_folder(seed);
+        blows.clear();
         persistence.drop_save_jobs(seed); // heights of the old shape
     }
     {
@@ -699,6 +709,7 @@ void VividTerrainManager::set_seed(int p_seed) {
     _save_world_clock();
 
     fissures.clear();
+    rewind.clear();
     debris.clear(); // pieces of the old world
     seed = p_seed;
     _current_seed = new_seed;
@@ -711,12 +722,19 @@ void VividTerrainManager::_load_world_clock() {
     double t = 0.0;
     world_time = (save_system && save_system->load_world_clock(seed, t)) ? t : 0.0;
     clock_save_accum = 0.0;
+    blows.clear();
+    if (save_system) {
+        const PackedByteArray file = save_system->load_blows(seed);
+        if (blows.read(file.ptr(), (size_t)file.size()) && !is_editor_mode) save_system->save_blows(seed, blows.everything(), false);
+    }
     VIVID_LOG("[CLOCK] world ", (int64_t)seed, " time ", world_time, " s");
 }
 
 void VividTerrainManager::_save_world_clock() {
     if (!save_system || is_editor_mode) return;
     save_system->save_world_clock(seed, world_time);
+    const std::vector<uint8_t> changed = blows.take_changes();
+    if (!changed.empty()) save_system->save_blows(seed, changed, true);
 }
 
 void VividTerrainManager::set_render_distance(int distance) {
@@ -998,7 +1016,13 @@ void VividTerrainManager::set_use_voxel_mode(bool p_enabled) {
 
 std::shared_ptr<VividVoxelEdits> VividTerrainManager::edits_of(const Vector2i &coords, bool p_create) {
     const std::shared_ptr<VividVoxelEdits> e = persistence.edits_of(seed, coords, p_create, chunk_size);
-    if (e) observe_edit_time(e->latest_time()); // EDIT-TIME monotonic guard
+    if (e) {
+        observe_edit_time(e->latest_time()); // EDIT-TIME monotonic guard
+        if (!blows.knows(e->newest_cause())) { // saved after the journal was
+            const Vector2i corner = coords * chunk_size;
+            for (const VividVoxelEdits::Deed &d : e->done_after(-1e30)) blows.meet(d.cause, d.time, corner, corner + Vector2i(chunk_size - 1, chunk_size - 1));
+        }
+    }
     return e;
 }
 
@@ -1017,6 +1041,7 @@ bool VividTerrainManager::_edit_chunk(const Vector2i &coords, float p_floor, con
     if (edits->revision() == before) return false;
     persistence.mark_edited(seed, coords);
     if (p_seen) far_terrain.edited(coords);
+    if (water) water->edited(coords);
     if (!sv || !p_seen) return true; // the far shell shows it
     sv->mark_dirty_bricks(wrote);
     sv->asked_edit_revision = edits->revision();
@@ -1056,7 +1081,7 @@ int VividTerrainManager::_edit_chunks(const Vector2i &p_lo, const Vector2i &p_hi
 }
 
 void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
-                                       const Vector3 &p_extents, const Basis &p_basis, const VividBlow &p_blow) {
+                                       const Vector3 &p_extents, const Basis &p_basis, VividBlow p_blow) {
     if (chunk_size <= 0) return;
     VIVID_PROF_SCOPE(BRUSH);
 
@@ -1069,6 +1094,9 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
         : p_shape == BRUSH_WEDGE ? VividVoxelEdits::wedge_bounds(p_center, p_extents, p_basis)
         : VividVoxelEdits::sphere_bounds(p_center, p_extents.x);
     if (!brush.valid) return;
+    const Vector2i from(brush.min_voxel.x, brush.min_voxel.z), upto(brush.max_voxel.x, brush.max_voxel.z);
+    if (p_blow.cause == 0) p_blow.cause = blows.begin(world_time, from, upto);
+    _note_blow(p_blow.cause, from, upto);
 
     // ===== CROSS-CHUNK FLOOR =====
     // One value, taken from the BRUSH and not from any chunk, so that every coupled chunk sizes
@@ -1081,10 +1109,10 @@ void VividTerrainManager::_apply_brush(int p_shape, const Vector3 &p_center,
     // EDIT-TIME: every chunk's copy of one brush carries the same world-clock stamp.
     const int touched = _edit_chunks(Vector2i(brush.min_voxel.x, brush.min_voxel.z), Vector2i(brush.max_voxel.x, brush.max_voxel.z), required_floor,
         [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) {
-            if (p_shape == BRUSH_BOX) return r_edits.carve_box(p_center, p_extents, p_basis, p_region, world_time);
-            if (p_shape == BRUSH_WEDGE) return r_edits.carve_wedge(p_center, p_extents, p_basis, p_region, world_time);
-            if (p_shape == BRUSH_BLADE) return r_edits.part(p_center, Vector2(p_extents.x, p_extents.z), p_basis, p_region, world_time);
-            return r_edits.carve_sphere(p_center, p_extents.x, p_region, world_time);
+            if (p_shape == BRUSH_BOX) return r_edits.carve_box(p_center, p_extents, p_basis, p_region, world_time, p_blow.cause);
+            if (p_shape == BRUSH_WEDGE) return r_edits.carve_wedge(p_center, p_extents, p_basis, p_region, world_time, p_blow.cause);
+            if (p_shape == BRUSH_BLADE) return r_edits.part(p_center, Vector2(p_extents.x, p_extents.z), p_basis, p_region, world_time, p_blow.cause);
+            return r_edits.carve_sphere(p_center, p_extents.x, p_region, world_time, p_blow.cause);
         }, p_shape != BRUSH_BLADE);
 
     if (p_shape != BRUSH_WEDGE) debris.strike(p_shape, p_center, p_extents, p_basis, world_time, p_blow); // pieces already broken off
@@ -1104,18 +1132,38 @@ void VividTerrainManager::deform_sphere(const Vector3 &p_world_center, float p_r
 }
 
 void VividTerrainManager::remove_runs_from(const Vector2i &p_chunk, const std::vector<VividVoxelEdits::Run> &p_runs, float p_floor) {
+    const Vector2i corner = p_chunk * chunk_size;
+    uint32_t last = 0;
+    for (const VividVoxelEdits::Run &r : p_runs) if (r.cause != last) _note_blow(last = r.cause, corner, corner + Vector2i(chunk_size - 1, chunk_size - 1));
     _edit_chunk(p_chunk, p_floor, [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.remove_runs(p_runs, world_time, p_region); });
 }
 
-void VividTerrainManager::add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers) {
+void VividTerrainManager::heap_up(const Vector3 &p_centre, const Vector2 &p_half, float p_top) {
+    std::vector<VividVoxelEdits::Layer> layers;
+    for (int z = (int)std::floor(p_centre.z - p_half.y); z <= (int)std::ceil(p_centre.z + p_half.y); z++)
+        for (int x = (int)std::floor(p_centre.x - p_half.x); x <= (int)std::ceil(p_centre.x + p_half.x); x++) {
+            const float ground = ground_height((float)x, (float)z);
+            if (ground < p_top - 0.1f) layers.push_back({ x, z, ground - 1.0f, p_top, true });
+        }
+    add_terrain_layers(layers);
+}
+
+void VividTerrainManager::add_terrain_layers(std::vector<VividVoxelEdits::Layer> p_layers) {
     if (p_layers.empty()) return;
     Vector2i lo(INT_MAX, INT_MAX), hi(INT_MIN, INT_MIN);
     float lo_y = 1e9f;
-    for (const VividVoxelEdits::Layer &l : p_layers) {
+    uint32_t own = 0;
+    std::map<uint32_t, std::pair<Vector2i, Vector2i>> whose;
+    for (VividVoxelEdits::Layer &l : p_layers) {
+        if (l.cause == 0) l.cause = own ? own : own = blows.begin(world_time);
+        const auto at = whose.try_emplace(l.cause, Vector2i(l.x, l.z), Vector2i(l.x, l.z)).first;
+        at->second.first = at->second.first.min(Vector2i(l.x, l.z));
+        at->second.second = at->second.second.max(Vector2i(l.x, l.z));
         lo = lo.min(Vector2i(l.x, l.z));
         hi = hi.max(Vector2i(l.x, l.z));
         if (!l.solid) lo_y = MIN(lo_y, std::floor(l.y0) - 1.0f);
     }
+    for (const auto &w : whose) _note_blow(w.first, w.second.first, w.second.second);
     _edit_chunks(lo, hi, lo_y, [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.add_layers(p_layers, world_time, p_region); });
 }
 
@@ -1238,11 +1286,29 @@ void VividTerrainManager::deform_blade(const Vector3 &p_center, const Vector2 &p
     _apply_brush(BRUSH_BLADE, p_center, Vector3(p_half.x, 0.0f, p_half.y), blow.basis, blow);
 }
 
-void VividTerrainManager::part_ground(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis) {
+PackedFloat64Array VividTerrainManager::rewind_moments(const Vector3 &p_centre, float p_radius) {
+    PackedFloat64Array out;
+    for (const double t : rewind.moments(p_centre, p_radius)) out.push_back(t);
+    return out;
+}
+
+Dictionary VividTerrainManager::past_stats() const {
+    Dictionary d;
+    const VividDebris::Past past = debris.past();
+    d["blows"] = (int64_t)blows.size();
+    d["pieces"] = past.lives;
+    d["keys"] = past.keys;
+    d["track_bytes"] = (int64_t)past.track_bytes;
+    d["solid_bytes"] = (int64_t)past.solid_bytes; // of pieces that are no more
+    return d;
+}
+
+void VividTerrainManager::part_ground(const Vector3 &p_center, const Vector2 &p_half, const Basis &p_basis, uint32_t p_cause) {
     const VividEditBounds reach = VividVoxelEdits::blade_bounds(p_center, p_half, p_basis);
     if (!reach.valid) return;
+    _note_blow(p_cause, Vector2i(reach.min_voxel.x, reach.min_voxel.z), Vector2i(reach.max_voxel.x, reach.max_voxel.z));
     _edit_chunks(Vector2i(reach.min_voxel.x, reach.min_voxel.z), Vector2i(reach.max_voxel.x, reach.max_voxel.z), (float)reach.min_voxel.y,
-                 [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.part(p_center, p_half, p_basis, p_region, world_time); }, false);
+                 [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.part(p_center, p_half, p_basis, p_region, world_time, p_cause); }, false);
 }
 
 void VividTerrainManager::queue_voxelize_chunk(const Vector2i &coords, bool p_force) {
@@ -1349,6 +1415,7 @@ void VividTerrainManager::begin_shutdown() {
     jobs.clear_queues();
     collision_mgr.clear_voxel_colliders();
     fissures.clear();
+    rewind.clear();
     debris.clear();
     generator.pregen_queue.clear();
 
@@ -1517,9 +1584,15 @@ void VividTerrainManager::_bind_methods() {
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "voxel_lod_distance", PROPERTY_HINT_RANGE, "0.25,8.0,0.05"), "set_voxel_lod_distance", "get_voxel_lod_distance");
 
     ADD_SUBGROUP("Meshing", "");
+    ClassDB::bind_method(D_METHOD("solid_at", "position"), &VividTerrainManager::solid_at);
     ClassDB::bind_method(D_METHOD("count_seam_faults"), &VividTerrainManager::count_seam_faults);
     ClassDB::bind_method(D_METHOD("deform_blade", "center", "half", "basis", "momentum"), &VividTerrainManager::deform_blade, DEFVAL(Vector3()));
     ClassDB::bind_method(D_METHOD("deform_sphere", "world_center", "radius"), &VividTerrainManager::deform_sphere);
+    ClassDB::bind_method(D_METHOD("rewind_to", "centre", "radius", "world_time"), &VividTerrainManager::rewind_to);
+    ClassDB::bind_method(D_METHOD("rewind_moments", "centre", "radius"), &VividTerrainManager::rewind_moments);
+    ClassDB::bind_method(D_METHOD("is_rewinding"), &VividTerrainManager::is_rewinding);
+    ClassDB::bind_method(D_METHOD("past_stats"), &VividTerrainManager::past_stats);
+    ClassDB::bind_method(D_METHOD("heap_up", "centre", "half", "top"), &VividTerrainManager::heap_up);
     ClassDB::bind_method(D_METHOD("deform_box", "world_center", "half_extents", "basis"), &VividTerrainManager::deform_box, DEFVAL(Basis()));
     ClassDB::bind_method(D_METHOD("ground_height", "x", "z"), &VividTerrainManager::ground_height);
     ClassDB::bind_method(D_METHOD("get_debris_count"), &VividTerrainManager::get_debris_count);

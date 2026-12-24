@@ -1,0 +1,677 @@
+// WATER-SETTLES, WATER-FINDS-ITS-WAY: the same rivers and lakes over land that was cut or heaped up since.
+//
+// One rule for everything: water goes to the lowest place next to it, fills it and runs over its lowest
+// edge (fill and spill). So a heap across a river makes a pond that runs over or round it, a trench below
+// the bed takes the river away and leaves the old one dry, a breached lake sends a stream down to other
+// water, and in a hollow without a way out the pond grows until the sun drinks as much as comes in.
+//
+// Nothing is simulated step by step. The end is worked out at once, and every part knows from what height
+// and when it starts to move (Move): the shader and the game ask for the same moment and get the same water.
+#include "vivid_hydrology.h"
+#include "vivid_hydrology_inner.h"
+
+#include <algorithm>
+#include <cmath>
+#include <queue>
+
+namespace vivid_hydrology {
+
+namespace {
+using Field = std::function<float(float, float)>;
+
+constexpr float NOTICED = 0.3f; // a cut or a heap less than this changes nothing
+constexpr float FILM = 0.12f;   // water over ground that has no channel any more
+constexpr int BIG_PIT = 4;      // cells: a lake fills a smaller pit beside it and stays
+constexpr float FINE = 2.0f;    // m, the grid on which water looks for its way
+constexpr int FINES = (int)(SIZE / FINE);
+constexpr int MOST_CELLS = 12000; // of one pond or one way: 48 000 m2
+constexpr float FRONT = 3.0f;   // m/s of a stream over dry ground: Ritter gives 2 sqrt(g h), 4 m/s for 0.4 m; the ground holds it back
+constexpr float HURRY = 5.0f;   // ponds fill and lakes drain this much faster than they would
+
+inline float flow_of(const Node &n) { const float w = n.half / 2.0f; return RIVER_FROM * w * w; } // river_width, turned round
+inline float cubic_metres(float p_flow) { // per second
+    const float d = river_depth(p_flow);
+    return std::max(0.5f, river_width(p_flow) * d * river_speed(d, 0.0f));
+}
+
+// The ground on the fine grid, asked once per cell.
+struct Ground {
+    const Domain &d;
+    const Field &ground, &cut;
+    std::vector<float> known;
+    Ground(const Domain &p_d, const Field &p_ground, const Field &p_cut) : d(p_d), ground(p_ground), cut(p_cut), known((size_t)FINES * FINES, 1e9f) {}
+    float x(int c) const { return d.x0 + ((float)(c % FINES) + 0.5f) * FINE; }
+    float z(int c) const { return d.z0 + ((float)(c / FINES) + 0.5f) * FINE; }
+    int cell(float px, float pz) const {
+        const int i = std::min(FINES - 1, std::max(0, (int)((px - d.x0) / FINE))), j = std::min(FINES - 1, std::max(0, (int)((pz - d.z0) / FINE)));
+        return j * FINES + i;
+    }
+    float height(int c) {
+        float &h = known[(size_t)c];
+        if (h > 9e8f) h = ground(x(c), z(c));
+        return h;
+    }
+    template <typename F> void around(int c, F &&f) const {
+        const int i = c % FINES, j = c / FINES;
+        for (int oj = -1; oj <= 1; oj++) for (int oi = -1; oi <= 1; oi++)
+            if ((oi || oj) && i + oi >= 0 && j + oj >= 0 && i + oi < FINES && j + oj < FINES) f((j + oj) * FINES + i + oi);
+    }
+};
+
+Pool make_pool(Ground &g, const std::vector<int> &p_cells, float p_level, const Look &p_look) {
+    Pool p;
+    int i0 = FINES, j0 = FINES, i1 = 0, j1 = 0;
+    float low = 1e9f;
+    for (const int c : p_cells) {
+        const float h = g.height(c);
+        if (h >= p_level) continue;
+        i0 = std::min(i0, c % FINES); i1 = std::max(i1, c % FINES);
+        j0 = std::min(j0, c / FINES); j1 = std::max(j1, c / FINES);
+        p.cells++;
+        p.volume += (p_level - h) * FINE * FINE;
+        if (h < low) { low = h; p.x = g.x(c); p.z = g.z(c); }
+    }
+    if (!p.cells) return p;
+    p.level = p_level; p.deep = p_level - low; p.look = p_look;
+    p.x0 = g.d.x0 + i0 * FINE; p.z0 = g.d.z0 + j0 * FINE;
+    p.w = i1 - i0 + 1; p.h = j1 - j0 + 1;
+    p.wet.assign((size_t)p.w * p.h, 0);
+    for (const int c : p_cells) if (g.height(c) < p_level) p.wet[(size_t)(c / FINES - j0) * p.w + (c % FINES - i0)] = 1;
+    return p;
+}
+
+// The level a lake runs down to: the lowest pass from its deepest place to ground that leads away,
+// and where that pass begins.
+float breach_of(const Domain &d, int p_lake, const Field &p_ground, const Field &p_cut, float &r_x, float &r_z) {
+    const Lake &l = d.lakes[(size_t)p_lake];
+    using Item = std::pair<float, int>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> open;
+    std::vector<uint8_t> seen((size_t)NODES * NODES, 0);
+    auto push = [&](int i, int j) {
+        if (i < 0 || j < 0 || i >= NODES || j >= NODES || seen[(size_t)j * NODES + i]) return;
+        seen[(size_t)j * NODES + i] = 1;
+        const float x = d.x0 + i * CELL, z = d.z0 + j * CELL;
+        float h = p_ground(x, z); // a trench may run between the nodes
+        for (const auto &[ox, oz] : { std::pair<float, float>{ 4.0f, 0.0f }, { 0.0f, 4.0f }, { 4.0f, 4.0f } })
+            if (p_cut(x + ox, z + oz) > NOTICED) h = std::min(h, p_ground(x + ox, z + oz));
+        open.push({ h, j * NODES + i });
+    };
+    push((int)std::lround((l.x - d.x0) / CELL), (int)std::lround((l.z - d.z0) / CELL));
+    const auto gate = [&](int i, int j) { // the lowest of the four points the cell stands for
+        float low = 1e9f;
+        for (const auto &[ox, oz] : { std::pair<float, float>{ 0.0f, 0.0f }, { 4.0f, 0.0f }, { 0.0f, 4.0f }, { 4.0f, 4.0f } }) {
+            const float x = d.x0 + i * CELL + ox, z = d.z0 + j * CELL + oz, h = p_ground(x, z);
+            if (h < low) { low = h; r_x = x; r_z = z; }
+        }
+    };
+    float pass = -1e9f;
+    int pit = 0;
+    while (!open.empty()) {
+        const auto [h, c] = open.top();
+        open.pop();
+        const int i = c % NODES, j = c / NODES;
+        if (h > pass + 0.1f) gate(i, j);
+        pass = std::max(pass, h);
+        if (pass >= l.level - 0.05f) break; // held all round
+        if ((d.lake[(size_t)c] != p_lake + 1 || d.shore[(size_t)c] < 0.0f) && h < pass - 0.05f)
+            if (p_cut(d.x0 + i * CELL, d.z0 + j * CELL) <= NOTICED || ++pit >= BIG_PIT) return pass;
+        for (int oj = -1; oj <= 1; oj++)
+            for (int oi = -1; oi <= 1; oi++) push(i + oi, j + oj);
+    }
+    return l.level;
+}
+
+struct Settler {
+    const Domain &old;  // as generated
+    Domain &now;
+    const Domain *was;  // on screen until now, `since` seconds after its own change; null: no movement wanted
+    float since;
+    Ground g;
+    bool changed = false;
+    std::vector<int> chain_from;            // first segment of each chain
+    std::vector<uint8_t> disturbed;         // nodes: the land at them is not what it was
+    std::vector<std::vector<int>> mouths;   // per chain: chains that run into it
+    std::vector<int> mouth_at;              // per chain: which node of the other one its mouth is at, -1 a lake
+    const int natural;                      // nodes that are not streams of ours
+
+    Settler(const Domain &p_old, Domain &p_now, const Domain *p_was, float p_since, const Field &p_ground, const Field &p_cut)
+        : old(p_old), now(p_now), was(p_was), since(p_since), g(p_old, p_ground, p_cut), natural((int)p_old.nodes.size()) {}
+
+    float cut(float x, float z) const { return g.cut(x, z); }
+    int chain_nodes(int p_chain) const { return old.chain_end[(size_t)p_chain] - chain_from[(size_t)p_chain] + 1; }
+    int node_at(int p_chain, int i) const { // i-th node of a chain, downstream
+        const int q = chain_from[(size_t)p_chain] + i;
+        return q < old.chain_end[(size_t)p_chain] ? old.segments[(size_t)q].a : old.segments[(size_t)q - 1].b;
+    }
+
+    void look_round() {
+        int from = 0;
+        for (const int end : old.chain_end) { chain_from.push_back(from); from = end; }
+        mouths.resize(old.chain_end.size());
+        mouth_at.assign(old.chain_end.size(), -1);
+        disturbed.assign(old.nodes.size(), 0);
+        for (int c = 0; c < (int)chain_from.size(); c++) {
+            const int count = chain_nodes(c);
+            for (int i = 0; i < count; i++) {
+                const Node &n = old.nodes[(size_t)node_at(c, i)], &o = old.nodes[(size_t)node_at(c, i ? i - 1 : 1)];
+                const float ex = n.x - o.x, ez = n.z - o.z, len = std::max(0.1f, std::hypot(ex, ez)), r = (n.half + 2.0f) / len;
+                for (const float back : { 0.0f, 0.5f })
+                    for (const float k : { -r, -0.5f * r, 0.0f, 0.5f * r, r })
+                        disturbed[(size_t)node_at(c, i)] |= std::abs(cut(n.x - ex * back - ez * k, n.z - ez * back + ex * k)) > NOTICED;
+            }
+            const Node &mouth = old.nodes[(size_t)node_at(c, count - 1)];
+            float shore = -1e6f;
+            if (lake_at(old, mouth.x, mouth.z, shore) >= 0 && shore > 0.0f) continue;
+            float nearest = mouth.half + 14.0f;
+            int into = -1;
+            for (int o = 0; o < (int)chain_from.size(); o++) {
+                if (o == c) continue;
+                for (int i = 0; i < chain_nodes(o); i++) {
+                    const Node &n = old.nodes[(size_t)node_at(o, i)];
+                    const float far = std::hypot(n.x - mouth.x, n.z - mouth.z);
+                    if (far < nearest) { nearest = far; into = o; mouth_at[(size_t)c] = i; }
+                }
+            }
+            if (into >= 0) mouths[(size_t)into].push_back(c);
+        }
+    }
+
+    // Height of the water that was here a moment ago, -1e6 if there was none.
+    float level_was(int p_node) const {
+        const Node &n = was->nodes[(size_t)p_node];
+        if (n.frozen && since >= n.move.end()) return -1e6f;
+        return n.level + n.move.at(since);
+    }
+    float stream_was(float x, float z) const { // of a stream of ours
+        for (size_t k = old.nodes.size(); k < was->nodes.size(); k++) {
+            const Node &n = was->nodes[k];
+            if (std::hypot(n.x - x, n.z - z) < 5.0f && n.move.at(since) > -0.3f) return n.level + n.move.at(since);
+        }
+        return -1e6f;
+    }
+
+    void settle_pool(Pool &p, float p_flow, float &r_clock) {
+        if (!was) return;
+        float before = p.level - p.deep;
+        for (const Pool &o : was->pools) if (o.has(p.x, p.z)) before = std::max(before, o.level + o.move.at(since));
+        const float drop = before - p.level;
+        if (std::abs(drop) < 0.05f) return;
+        const float share = std::min(1.0f, std::abs(drop) / std::max(0.1f, p.deep));
+        p.move = { drop, r_clock, std::min(40.0f, std::max(1.5f, share * p.volume / cubic_metres(p_flow) / HURRY)) };
+        if (drop < 0.0f) r_clock = p.move.end(); // nothing runs over before it is full
+    }
+
+    // Other water at a point that a stream can run into.
+    struct Meeting { bool here = false; float level = 0; int chain = -1, node = -1; };
+    Meeting water_near(float x, float z, int p_chain, int p_after, int p_lake) {
+        Meeting m;
+        float shore = -1e6f;
+        const int l = lake_at(old, x, z, shore);
+        if (l >= 0 && l != p_lake && shore > 0.0f && !old.lakes[(size_t)l].frozen && g.height(g.cell(x, z)) < now.lakes[(size_t)l].level) return { true, now.lakes[(size_t)l].level };
+        for (size_t k = (size_t)natural; k < now.nodes.size(); k++)
+            if (std::hypot(now.nodes[k].x - x, now.nodes[k].z - z) < now.nodes[k].half) return { true, now.nodes[k].level };
+        for (const Pool &p : now.pools) if (p.has(x, z)) return { true, p.level };
+        const int bi = (int)((x - old.x0) / BIN), bj = (int)((z - old.z0) / BIN);
+        if (bi < 0 || bj < 0 || bi >= BINS || bj >= BINS) return m;
+        for (uint32_t q = old.bin_from[(size_t)bj * BINS + bi]; q < old.bin_from[(size_t)bj * BINS + bi + 1]; q++) {
+            const int k = old.bin_items[q];
+            const Segment &s = old.segments[(size_t)k];
+            if (disturbed[(size_t)s.a] || disturbed[(size_t)s.b] || now.nodes[(size_t)s.a].frozen || now.nodes[(size_t)s.b].frozen) continue;
+            if (s.chain == p_chain && k - chain_from[(size_t)s.chain] <= p_after) continue;
+            if (p_chain >= 0 && std::find(mouths[(size_t)p_chain].begin(), mouths[(size_t)p_chain].end(), s.chain) != mouths[(size_t)p_chain].end()) continue;
+            const Node &a = old.nodes[(size_t)s.a], &b = old.nodes[(size_t)s.b];
+            const float ex = b.x - a.x, ez = b.z - a.z, t = clamp01(((x - a.x) * ex + (z - a.z) * ez) / std::max(1e-3f, ex * ex + ez * ez));
+            if (std::hypot(x - a.x - ex * t, z - a.z - ez * t) > 0.8f * lerp(a.half, b.half, t)) continue;
+            return { true, lerp(now.nodes[(size_t)s.a].level, now.nodes[(size_t)s.b].level, t), s.chain, k - chain_from[(size_t)s.chain] + 1 };
+        }
+        return m;
+    }
+
+    struct Way {
+        std::vector<int> cells;  // from the source to other water, or to the middle of the last pond
+        std::vector<std::pair<std::vector<int>, float>> ponds; // cells, level of the lip
+        Meeting end;
+    };
+
+    // Fill and spill from a point. p_most: cells of a pond that the sun drinks dry as fast as it is fed;
+    // p_spent: cubic metres that come once and have to lie somewhere.
+    Way find_way(float x, float z, int p_chain, int p_after, int p_lake, int p_most, float p_spent = 0.0f) {
+        using Item = std::pair<float, int>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> open;
+        std::unordered_map<int, int> parent;
+        std::vector<int> taken;
+        Way way;
+        size_t basin = 0;
+        float level = -1e9f, held = 0.0f; // m3 in the pond that is filling
+        int last = g.cell(x, z), total = 0;
+        parent[last] = -1;
+        float lip = 0.0f; // how far inside its own lake the way begins: it does not go back in
+        if (p_lake >= 0 && lake_at(old, x, z, lip) != p_lake) lip = 0.0f;
+        lip = std::max(0.0f, lip) + 1.0f;
+        open.push({ g.height(last), last });
+        const auto close = [&](float p_level) {
+            std::vector<int> cells(taken.begin() + (ptrdiff_t)basin, taken.end());
+            // A pond that rises over the one before it is one with it.
+            while (!way.ponds.empty() && way.ponds.back().second <= p_level + 0.02f && cells.size() >= 4) {
+                cells.insert(cells.end(), way.ponds.back().first.begin(), way.ponds.back().first.end());
+                way.ponds.pop_back();
+            }
+            p_spent = std::max(0.0f, p_spent - held);
+            held = 0.0f;
+            float low = p_level;
+            for (const int c : cells) low = std::min(low, g.height(c));
+            if (cells.size() >= 4 && p_level - low > 0.35f) way.ponds.push_back({ std::move(cells), p_level });
+            basin = taken.size();
+        };
+        level = open.top().first;
+        while (!open.empty()) {
+            const auto [h, c] = open.top();
+            open.pop();
+            const int ci = c % FINES, cj = c / FINES;
+            if (std::min(std::min(ci, cj), std::min(FINES - 1 - ci, FINES - 1 - cj)) < 3) break; // no water crosses the border of a domain: it seeps away
+            if (h < level - 1e-3f) close(level); // over the lip and down
+            else held += (h - level) * (float)(taken.size() - basin) * FINE * FINE;
+            level = h;
+            taken.push_back(c);
+            last = c;
+            const float px = g.x(c), pz = g.z(c);
+            const Meeting m = water_near(px, pz, p_chain, p_after, p_lake);
+            if (m.here && m.level < level + 1.5f + (m.chain >= 0 ? 4.0f : 0.0f)) { way.end = m; break; }
+            if (((int)(taken.size() - basin) > p_most && held > p_spent) || ++total > MOST_CELLS) break;
+            g.around(c, [&](int n) {
+                if (parent.count(n)) return;
+                float shore = -1.0f;
+                if (p_lake >= 0 && lake_at(old, g.x(n), g.z(n), shore) == p_lake && shore > lip) return;
+                parent[n] = c;
+                open.push({ g.height(n), n });
+            });
+        }
+        close(level);
+        if (!way.end.here && !way.ponds.empty()) { // it ends in the last pond, at its deepest
+            for (const int c : way.ponds.back().first) if (g.height(c) < g.height(last)) last = c;
+        }
+        for (int c = last; c >= 0; c = parent[c]) way.cells.push_back(c);
+        std::reverse(way.cells.begin(), way.cells.end());
+        return way;
+    }
+
+    // Lays a stream and its ponds along a way. p_clock: when the water sets out.
+    void lay(const Way &p_way, const Node &p_source, float p_flow, float p_clock) {
+        const float film = 0.12f + 0.35f * river_depth(p_flow);
+        std::vector<Pool> ponds;
+        for (const auto &[cells, lip] : p_way.ponds) {
+            const float level = lip + (p_way.end.here || &lip != &p_way.ponds.back().second ? 0.6f * film : 0.0f);
+            Pool p = make_pool(g, cells, level, p_source.look);
+            if (p.cells) ponds.push_back(std::move(p));
+        }
+        // Every cell is a node, or the stream would hang over the edges of the rock; the corners are rounded off.
+        std::vector<std::pair<float, float>> at;
+        for (const int c : p_way.cells) at.push_back({ g.x(c), g.z(c) });
+        at.front() = { p_source.x, p_source.z };
+        for (int it = 0; it < 2; it++) {
+            const auto from = at;
+            for (size_t i = 1; i + 1 < at.size(); i++)
+                at[i] = { 0.5f * from[i].first + 0.25f * (from[i - 1].first + from[i + 1].first), 0.5f * from[i].second + 0.25f * (from[i - 1].second + from[i + 1].second) };
+        }
+        const int count = (int)at.size();
+        std::vector<float> bed((size_t)count);
+        std::vector<int> in_pond((size_t)count, -1);
+        for (int i = 0; i < count; i++) {
+            bed[(size_t)i] = g.ground(at[(size_t)i].first, at[(size_t)i].second);
+            for (size_t k = 0; k < ponds.size(); k++) if (ponds[k].has(at[(size_t)i].first, at[(size_t)i].second) && ponds[k].level > bed[(size_t)i]) in_pond[(size_t)i] = (int)k;
+        }
+        changed = true;
+
+        // The stream comes in pieces: down to the floor of a pond, and on from where that one runs over.
+        std::vector<uint8_t> filled(ponds.size(), 0);
+        float clock = p_clock, start_level = p_source.level - 0.03f;
+        for (int from = 0; from < count;) {
+            int to = from; // last node of this piece
+            while (to + 1 < count && (in_pond[(size_t)to + 1] < 0 || bed[(size_t)to + 1] <= bed[(size_t)to] + 0.05f)) to++;
+            clock = lay_piece(at, bed, from, to, start_level, to + 1 < count ? 1e6f : (p_way.end.here ? p_way.end.level - 0.03f : -1e6f), p_source.look, p_flow, clock, in_pond, ponds, filled);
+            if (to + 1 >= count) break;
+            const int pond = in_pond[(size_t)to + 1];
+            if (!filled[(size_t)pond]) { settle_pool(ponds[(size_t)pond], p_flow, clock); filled[(size_t)pond] = 1; }
+            int out = to + 1;
+            while (out < count && in_pond[(size_t)out] >= 0) out++;
+            if (out >= count) break;
+            start_level = ponds[(size_t)in_pond[(size_t)out - 1]].level - 0.03f;
+            from = out - 1;
+            in_pond[(size_t)from] = -1; // the lip
+        }
+        for (size_t k = 0; k < ponds.size(); k++) {
+            if (!filled[k]) settle_pool(ponds[k], p_flow, clock);
+            now.pools.push_back(std::move(ponds[k]));
+        }
+    }
+
+    // One chain over open ground; returns when the water is at its end.
+    float lay_piece(const std::vector<std::pair<float, float>> &p_at, const std::vector<float> &p_bed, int p_from, int p_to, float p_start, float p_end, const Look &p_look,
+                    float p_flow, float p_clock, const std::vector<int> &p_in_pond, std::vector<Pool> &p_ponds, std::vector<uint8_t> &p_filled) {
+        const int count = p_to - p_from + 1;
+        const float film = 0.12f + 0.35f * river_depth(p_flow), half = 0.45f * river_width(p_flow);
+        if (count < 2) return p_clock;
+        const int first = (int)now.nodes.size();
+        for (int i = 0; i < count; i++) {
+            Node n;
+            n.x = p_at[(size_t)(p_from + i)].first; n.z = p_at[(size_t)(p_from + i)].second;
+            n.level = p_bed[(size_t)(p_from + i)] + film;
+            n.look = p_look;
+            n.half = half; n.depth = film;
+            now.nodes.push_back(n);
+        }
+        Node *n = &now.nodes[(size_t)first];
+        n[0].level = std::max(n[0].level, p_start);
+        if (p_end > -1e5f && p_end < 1e5f) n[count - 1].level = p_end;
+        const bool sinks = p_end < -1e5f && p_in_pond[(size_t)p_to] < 0; // into the ground, thinner and thinner
+        if (sinks) for (int i = 0; i < count; i++) n[i].level -= film * std::max(0.0f, 1.0f - (float)(count - 1 - i) / 6.0f);
+        for (int i = count - 2; i >= 0; i--) n[i].level = std::max(n[i].level, n[i + 1].level); // never up on the way down
+        for (int i = 0; i < count; i++) {
+            const Node &a = n[i ? i - 1 : 0], &b = n[i + 1 < count ? i + 1 : i];
+            const float wx = b.x - a.x, wz = b.z - a.z, len = std::max(0.5f, std::hypot(wx, wz));
+            const float slope = std::max(0.0f, a.level - b.level) / len;
+            n[i].speed = river_speed(film, std::min(slope, 0.1f)) + 3.0f * smooth((slope - 0.4f) / 1.2f);
+            n[i].rough = smooth((slope - 0.03f) / 0.16f);
+            n[i].half = std::max(0.8f, half * (1.0f - 0.35f * smooth(slope / 0.5f))) * (i == 0 ? 0.8f : 1.0f) * (sinks ? std::min(1.0f, (float)(count - i) / 7.0f) : 1.0f);
+            n[i].sheet = (int)now.sheets.size();
+            Sheet s;
+            for (int u = 0; u < 7; u++) {
+                const float r = ACROSS[u] * n[i].half / len;
+                s[(size_t)u] = g.ground(n[i].x - wz * r, n[i].z + wx * r);
+            }
+            now.sheets.push_back(s);
+            if (i > 0) p_clock += std::hypot(n[i].x - n[i - 1].x, n[i].z - n[i - 1].z) / std::max(FRONT, n[i].speed);
+            const int pond = p_in_pond[(size_t)(p_from + i)];
+            if (pond >= 0 && !p_filled[(size_t)pond]) { // the pond rises from when the water comes to it; what goes on inside is a detail
+                float full = p_clock;
+                settle_pool(p_ponds[(size_t)pond], p_flow, full);
+                p_filled[(size_t)pond] = 1;
+            }
+            if (!was) continue;
+            const float before = i || p_from ? stream_was(n[i].x, n[i].z) : n[i].level;
+            if (before > -1e5f) { // it ran here already
+                if (std::abs(before - n[i].level) > 0.05f) n[i].move = { before - n[i].level, 0.0f, 2.0f };
+                p_clock = 0.0f;
+            } else {
+                n[i].move = { -(film + 0.7f), p_clock, 1.5f };
+            }
+        }
+        const int chain = (int)now.chain_end.size();
+        for (int i = 0; i + 1 < count; i++) now.segments.push_back({ first + i, first + i + 1, chain, false });
+        now.chain_end.push_back((int)now.segments.size());
+        // A steep stretch is a fall for the spray and the sound; its water stays on the rock.
+        for (int i = 0; i + 1 < count;) {
+            int e = i;
+            while (e + 1 < count && n[e].level - n[e + 1].level > 0.8f * std::hypot(n[e].x - n[e + 1].x, n[e].z - n[e + 1].z)) e++;
+            if (n[i].level - n[e].level >= FALL_DROP) {
+                const float ex = n[e].x - n[i].x, ez = n[e].z - n[i].z, len = std::max(0.1f, std::hypot(ex, ez));
+                open_falls.push_back({ n[e].x, n[e].z, n[i].level, n[e].level, ex / len, ez / len, n[e].half });
+            }
+            i = std::max(e, i + 1);
+        }
+        for (const Pool &p : p_ponds) if (p_to < (int)p_in_pond.size() && p_in_pond[(size_t)p_to] >= 0 && &p == &p_ponds[(size_t)p_in_pond[(size_t)p_to]]) p_clock = std::max(p_clock, p.move.end());
+        return p_clock;
+    }
+    std::vector<Fall> open_falls;
+
+    // Nodes [p_from, p_to) of a chain have lost their water; it runs off downstream.
+    void dry(int p_chain, int p_from, int p_to, float p_clock) {
+        for (int i = p_from; i < p_to; i++) {
+            const int k = node_at(p_chain, i);
+            Node &n = now.nodes[(size_t)k];
+            if (n.frozen) continue;
+            n.frozen = changed = true;
+            n.level = std::min(n.level, g.ground(n.x, n.z)) - 0.5f;
+            const float before = was ? level_was(k) : -1e6f;
+            n.move = {};
+            if (before > -1e5f) n.move = { before - n.level, p_clock, 5.0f };
+            p_clock += CELL / std::max(0.8f, n.speed);
+        }
+    }
+
+    void settle_lakes() {
+        std::vector<uint8_t> asked(old.lakes.size(), 0); // is anything dug at its shore at all?
+        std::vector<std::vector<int>> seeds(old.lakes.size());
+        for (int j = 0; j < NODES; j++)
+            for (int i = 0; i < NODES; i++) {
+                const size_t c = (size_t)j * NODES + i;
+                if (old.lake[c] == 0 || old.shore[c] > 8.0f) continue;
+                for (const float o : { 0.0f, 4.0f }) {
+                    const float x = old.x0 + i * CELL + o, z = old.z0 + j * CELL + o;
+                    if (cut(x, z) <= NOTICED) continue;
+                    asked[old.lake[c] - 1u] = 1;
+                    seeds[old.lake[c] - 1u].push_back(g.cell(x, z));
+                }
+            }
+        std::vector<std::array<float, 2>> spills(old.lakes.size());
+        for (size_t k = 0; k < old.lakes.size(); k++) {
+            if (!asked[k] || old.lakes[k].frozen) continue;
+            now.lakes[k].level = breach_of(old, (int)k, g.ground, g.cut, spills[k][0], spills[k][1]);
+        }
+        for (size_t k = 0; k < old.lakes.size(); k++) {
+            Lake &l = now.lakes[k];
+            const float drop = old.lakes[k].level - l.level;
+            if (was) {
+                const float before = was->lakes[k].level + was->lakes[k].move.at(since);
+                // A tank with a hole in it: h = h0 (1 - t / T)^2, T = 2 A h0 / Q0 (Torricelli), Q0 over a weir of 8 m.
+                const float head = before - l.level, area = (float)l.cells * CELL * CELL;
+                if (std::abs(head) > 0.05f)
+                    l.move = { head, 0.0f, head < 0.0f ? 20.0f : std::min(90.0f, std::max(6.0f, 2.0f * area * head / (1.7f * 8.0f * std::pow(head, 1.5f)) / HURRY)) };
+            }
+            if (asked[k] && !l.frozen) flood(seeds[k], l.level, l.look, RIVER_FROM * 4.0f);
+            changed |= drop > 0.05f;
+            if (drop <= 0.05f) continue;
+            float in = 0.0f;
+            for (int c = 0; c < (int)chain_from.size(); c++) {
+                const Node &mouth = old.nodes[(size_t)node_at(c, chain_nodes(c) - 1)];
+                float shore = -1e6f;
+                if (!mouth.frozen && lake_at(old, mouth.x, mouth.z, shore) == (int)k && shore > 0.0f) in += flow_of(old.nodes[(size_t)node_at(c, std::max(0, chain_nodes(c) - 2))]);
+            }
+            in = std::max(in, 0.4f * RIVER_FROM);
+            breaches.push_back({ (int)k, spills[k][0], spills[k][1], in, drop });
+        }
+    }
+    struct Breach { int lake; float x, z, flow, drop; };
+    std::vector<Breach> breaches;
+
+    void run_from_lakes() {
+        for (const Breach &b : breaches) {
+            const Lake &l = now.lakes[(size_t)b.lake];
+            const float spent = 0.7f * (float)old.lakes[(size_t)b.lake].cells * CELL * CELL * b.drop; // its shores slope
+            Node source;
+            source.x = b.x; source.z = b.z; source.level = l.level; source.look = l.look;
+            const Way way = find_way(b.x, b.z, -1, 0, b.lake, most_cells(b.flow), spent);
+            lay(way, source, b.flow, 0.0f);
+        }
+    }
+    static int most_cells(float p_flow) { return std::max(40, (int)(p_flow * EVAPORATION * (CELL * CELL) / (FINE * FINE))); }
+
+    // Pits that are open to water of this level are full of it.
+    void flood(const std::vector<int> &p_seeds, float p_level, const Look &p_look, float p_flow) {
+        std::vector<int> cells;
+        for (const int s : p_seeds)
+            if (g.height(s) < p_level - 0.05f && !flooded[(size_t)s]) { flooded[(size_t)s] = 1; cells.push_back(s); }
+        for (size_t q = 0; q < cells.size() && (int)cells.size() < MOST_CELLS; q++)
+            g.around(cells[q], [&](int n) {
+                if (flooded[(size_t)n] || cut(g.x(n), g.z(n)) <= NOTICED || g.height(n) >= p_level - 0.05f) return;
+                flooded[(size_t)n] = 1;
+                cells.push_back(n);
+            });
+        if (cells.size() < 3) return;
+        Pool p = make_pool(g, cells, p_level - 0.02f, p_look);
+        float clock = 0.0f;
+        settle_pool(p, p_flow, clock);
+        now.pools.push_back(std::move(p));
+        changed = true;
+    }
+    std::vector<uint8_t> flooded = std::vector<uint8_t>((size_t)FINES * FINES, 0);
+
+    float lake_drop(const Node &n, int *r_lake = nullptr) const { // how far the lake a node lies in went down; -1 outside of lakes
+        float in = -1e6f;
+        const int k = lake_at(old, n.x, n.z, in);
+        if (r_lake) *r_lake = k;
+        return k >= 0 && in > 0.0f ? old.lakes[(size_t)k].level - now.lakes[(size_t)k].level : -1.0f;
+    }
+
+    // The rivers that stay in their beds: levels go down with the bed, with the banks and with what they run into.
+    void settle_levels() {
+        for (int pass = 0; pass < 2; pass++) { // twice: a river may run into one that is worked out after it
+            for (int c = 0; c < (int)chain_from.size(); c++) {
+                const int count = chain_nodes(c);
+                std::vector<float> level((size_t)count);
+                for (int i = 0; i < count; i++) {
+                    const Node &n = old.nodes[(size_t)node_at(c, i)], &o = old.nodes[(size_t)node_at(c, i ? i - 1 : 1)];
+                    const float centre = std::max(cut(n.x, n.z), i ? cut(0.5f * (n.x + o.x), 0.5f * (n.z + o.z)) : 0.0f);
+                    float &h = level[(size_t)i];
+                    h = n.level;
+                    if (centre > NOTICED) h -= centre;
+                    const float ex = n.x - o.x, ez = n.z - o.z, side = (n.half + 2.0f) / std::max(0.1f, std::hypot(ex, ez));
+                    for (const float k : { -side, side }) // no water stands higher than its banks
+                        if (cut(n.x - ez * k, n.z + ex * k) > NOTICED)
+                            h = std::min(h, FILM + std::max(g.ground(n.x - ez * k, n.z + ex * k), g.ground(n.x, n.z)));
+                    const float drop = lake_drop(n);
+                    if (drop > 0.0f) h = std::min(h, n.level - drop);
+                }
+                const Node &mouth = old.nodes[(size_t)node_at(c, count - 1)];
+                if (mouth_at[(size_t)c] >= 0) // into another river: it went down as far as that one did
+                    for (int o = 0; o < (int)mouths.size(); o++)
+                        if (std::find(mouths[(size_t)o].begin(), mouths[(size_t)o].end(), c) != mouths[(size_t)o].end()) {
+                            const int k = node_at(o, mouth_at[(size_t)c]);
+                            level.back() = std::min(level.back(), mouth.level - (old.nodes[(size_t)k].level - now.nodes[(size_t)k].level));
+                        }
+                for (int i = count - 2; i >= 0; i--) // a pit fills until it runs over downstream
+                    level[(size_t)i] = std::min(old.nodes[(size_t)node_at(c, i)].level, std::max(level[(size_t)i], level[(size_t)i + 1]));
+                for (int i = 0; i < count; i++) now.nodes[(size_t)node_at(c, i)].level = level[(size_t)i];
+            }
+        }
+        for (int c = 0; c < (int)chain_from.size(); c++)
+            for (int i = 0; i < chain_nodes(c); i++) {
+                const int k = node_at(c, i);
+                Node &n = now.nodes[(size_t)k];
+                changed |= n.level < old.nodes[(size_t)k].level - 0.05f;
+                if (!was || n.frozen) continue;
+                const float before = level_was(k);
+                int lake = -1;
+                const float drop = lake_drop(old.nodes[(size_t)k], &lake);
+                if (before < -1e5f) n.move = { -(n.depth + 0.6f), (float)i * CELL / std::max(0.8f, n.speed), 2.0f }; // it comes back
+                else if (std::abs(before - n.level) > 0.05f) n.move = { before - n.level, 0.0f, drop > 0.0f ? std::max(3.0f, now.lakes[(size_t)lake].move.lasts) : 3.0f };
+            }
+        for (int c = 0; c < (int)chain_from.size(); c++) { // a lake that no longer reaches its outlet
+            const float drop = lake_drop(old.nodes[(size_t)node_at(c, 0)]);
+            if (drop > 0.0f && drop > old.nodes[(size_t)node_at(c, 1)].depth) dry(c, 1, runs_again(c, 1), 0.0f);
+        }
+    }
+
+    int runs_again(int p_chain, int p_from) const { // where another river brings water into a dry bed
+        int first = chain_nodes(p_chain);
+        for (const int o : mouths[(size_t)p_chain]) {
+            const Node &n = now.nodes[(size_t)node_at(o, chain_nodes(o) - 2 > 0 ? chain_nodes(o) - 2 : 0)];
+            if (!n.frozen && mouth_at[(size_t)o] >= p_from) first = std::min(first, mouth_at[(size_t)o]);
+        }
+        return first;
+    }
+
+    // Where the land at a river changed: does the water still find the way it had?
+    void follow_rivers() {
+        for (int c = 0; c < (int)chain_from.size(); c++) {
+            const int count = chain_nodes(c);
+            for (int i = 0; i < count; i++) {
+                if (!disturbed[(size_t)node_at(c, i)]) continue;
+                int last = i;
+                while (last + 1 < count && (disturbed[(size_t)node_at(c, last + 1)] || (last + 2 < count && disturbed[(size_t)node_at(c, last + 2)]))) last++;
+                const int source = std::max(0, i - 1);
+                const Node from = now.nodes[(size_t)node_at(c, source)];
+                i = last;
+                if (from.frozen) continue;
+                if (last + 1 >= count) { // a trench at the mouth changes nothing, a heap does
+                    bool heaped = false;
+                    for (int k = source + 1; k < count; k++) { const Node &n = old.nodes[(size_t)node_at(c, k)]; heaped |= cut(n.x, n.z) < -NOTICED; }
+                    if (!heaped) continue;
+                }
+                if (cut(from.x, from.z) < -NOTICED && g.ground(from.x, from.z) > from.level) { // the way out of a lake is filled up: the lake keeps its water
+                    dry(c, source, runs_again(c, source + 1), 0.0f);
+                    i = count;
+                    continue;
+                }
+                const float flow = flow_of(old.nodes[(size_t)node_at(c, source)]);
+                const Way way = find_way(from.x, from.z, c, last, -1, most_cells(flow));
+                if (keeps(way, c, source)) continue;
+                const int rejoins = way.end.chain == c ? way.end.node : runs_again(c, last + 1);
+                lay(way, from, flow, 0.0f);
+                dry(c, source + 1, std::max(source + 1, std::min(rejoins, count)), 0.0f);
+                i = std::max(last, way.end.chain == c ? way.end.node : count);
+            }
+        }
+    }
+
+    bool keeps(const Way &p_way, int p_chain, int p_source) const {
+        if (p_way.end.chain != p_chain) return false;
+        int outside = 0;
+        for (const int c : p_way.cells) {
+            float nearest = 1e9f;
+            for (int i = p_source; i < std::min(chain_nodes(p_chain) - 1, p_way.end.node + 1); i++) {
+                const Node &a = old.nodes[(size_t)node_at(p_chain, i)], &b = old.nodes[(size_t)node_at(p_chain, i + 1)];
+                const float ex = b.x - a.x, ez = b.z - a.z, t = clamp01(((g.x(c) - a.x) * ex + (g.z(c) - a.z) * ez) / std::max(1e-3f, ex * ex + ez * ez));
+                nearest = std::min(nearest, std::hypot(g.x(c) - a.x - ex * t, g.z(c) - a.z - ez * t) - lerp(a.half, b.half, t));
+            }
+            outside += nearest > 2.0f;
+        }
+        if (outside > (int)p_way.cells.size() / 5 + 3) return false;
+        const float level = now.nodes[(size_t)node_at(p_chain, p_source)].level;
+        for (const auto &[cells, lip] : p_way.ponds) if (lip > level + 0.15f) return false; // held up by a heap
+        return true;
+    }
+
+    // Pits beside or under a river that runs on.
+    void fill_pits() {
+        for (int c = 0; c < (int)chain_from.size(); c++)
+            for (int i = chain_nodes(c) - 1; i >= 0; i--) { // the lower level first: that is the one a pit across several gets
+                const int k = node_at(c, i);
+                const Node &n = now.nodes[(size_t)k];
+                if (n.frozen || !disturbed[(size_t)k]) continue;
+                std::vector<int> seeds;
+                const Node &o = now.nodes[(size_t)node_at(c, i ? i - 1 : 1)];
+                const float ex = n.x - o.x, ez = n.z - o.z, len = std::max(0.1f, std::hypot(ex, ez));
+                for (float r = -n.half - 2.0f; r <= n.half + 2.0f; r += FINE) {
+                    const float x = n.x - ez / len * r, z = n.z + ex / len * r;
+                    if (cut(x, z) > NOTICED) seeds.push_back(g.cell(x, z));
+                }
+                flood(seeds, n.level, n.look, flow_of(old.nodes[(size_t)k]));
+            }
+    }
+
+    void finish() {
+        now.falls.clear();
+        for (size_t q = 0; q < now.segments.size(); q++) {
+            Segment &s = now.segments[q];
+            const float drop = now.nodes[(size_t)s.a].level - now.nodes[(size_t)s.b].level;
+            if (q < old.segments.size() && std::abs(drop - (old.nodes[(size_t)s.a].level - old.nodes[(size_t)s.b].level)) > 0.05f) s.fall = drop >= FALL_DROP;
+            if (now.nodes[(size_t)s.a].frozen != now.nodes[(size_t)s.b].frozen && q < old.segments.size()) s.fall = false;
+            if (s.fall) now.note_fall(s);
+        }
+        now.falls.insert(now.falls.end(), open_falls.begin(), open_falls.end());
+        now.settles_in = 0.0f;
+        for (const Node &n : now.nodes) now.settles_in = std::max(now.settles_in, n.move.end());
+        for (const Lake &l : now.lakes) now.settles_in = std::max(now.settles_in, l.move.end());
+        for (const Pool &p : now.pools) now.settles_in = std::max(now.settles_in, p.move.end());
+        now.sort_into_bins();
+    }
+};
+} // namespace
+
+std::shared_ptr<Domain> Domain::settled(const Field &p_ground, const Field &p_cut, const Domain *p_was, float p_since) const {
+    auto now = std::make_shared<Domain>(*this);
+    Settler s(*this, *now, p_was, p_since, p_ground, p_cut);
+    s.look_round();
+    s.settle_lakes();
+    s.settle_levels();
+    s.follow_rivers();
+    s.run_from_lakes();
+    s.fill_pits();
+    if (!s.changed && !(p_was && p_was->settled_over)) return nullptr;
+    now->settled_over = true;
+    s.finish();
+    return now;
+}
+
+} // namespace vivid_hydrology

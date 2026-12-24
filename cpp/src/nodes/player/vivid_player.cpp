@@ -1,4 +1,6 @@
 #include "vivid_player.h"
+#include "../../core/vivid_audio.h"
+#include "../../core/vivid_fluid.h"
 #include "../../core/vivid_physics_layers.h"
 #include "data/resources/vivid_biome_data.h"
 #include "../terrain/vivid_world_save_system.h"
@@ -74,6 +76,7 @@ void VividPlayer::_bind_methods() {
     // A foot touched the ground. `position` is the contact point, `direction` the way of travel,
     // `side` -1 left / +1 right. Emitted from walked distance until a rigged character's feet
     // emit it from the animation; a character that floats has no contact and emits nothing.
+    ClassDB::bind_method(D_METHOD("get_sunk"), &VividPlayer::get_sunk);
     ADD_SIGNAL(MethodInfo("footstep", PropertyInfo(Variant::VECTOR3, "position"), PropertyInfo(Variant::VECTOR3, "direction"), PropertyInfo(Variant::INT, "side")));
 
     ClassDB::bind_method(D_METHOD("set_sprint_multiplier", "v"), &VividPlayer::set_sprint_multiplier);
@@ -152,6 +155,7 @@ void VividPlayer::_ready() {
         vivid_settings::save();
     }
     VividSettingsMenu::apply_display(get_window());
+    vivid_audio::setup();
 
     add_to_group("player"); // how enemies and VFX find the player
 
@@ -314,12 +318,19 @@ void VividPlayer::_physics_process(double delta) {
     const Vector3 pull = get_gravity() * gravity_scale;
     _turn_to_gravity(pull, delta);
     Vector3 direction = (get_global_transform().basis.xform(Vector3(input_dir.x, 0, input_dir.y))).normalized();
-    const bool grounded = _step_over_crack(velocity.dot(up), delta) || is_on_floor();
+    const VividTerrainManager *terrain = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"));
+    // WATER: levels are heights of the world, so where the pull is turned aside there is none.
+    const VividWater::State water = terrain && terrain->water && up.y > 0.7f ? terrain->water->at(get_global_position()) : VividWater::State();
+    const float tall = capsule_shape->get_height(), dry = sunk;
+    const Vector3 sole = get_global_position() - up * (tall * 0.5f);
+    sunk = water.near ? vivid_fluid::sunk(water.level, sole.y, tall) : 0.0f;
+    const bool swims = sunk > vivid_fluid::SWIMS_FROM;
+    const bool grounded = !swims && (_step_over_crack(velocity.dot(up), delta) || is_on_floor());
     const bool lifted = pull.dot(up) > 0.0f; // pulled off the ground (a zone, not a jump)
     float rise = velocity.dot(up);
     Vector3 slide = velocity - up * rise;
 
-    if (grounded) air_jumps_left = air_jumps;
+    if (grounded || swims) air_jumps_left = air_jumps;
     if (!grounded || lifted) {
         const Vector3 dv = pull * (float)delta;
         rise += dv.dot(up);
@@ -328,8 +339,27 @@ void VividPlayer::_physics_process(double delta) {
         rise = -0.1f; // Прижим к полу
     }
     if (!busy && input->is_action_just_pressed(act::JUMP) && (grounded || air_jumps_left > 0)) {
-        if (!grounded) air_jumps_left--;
-        rise = MAX(rise, jump_velocity);
+        if (!grounded && !swims) air_jumps_left--;
+        rise = MAX(rise, jump_velocity * (sunk >= 1.0f ? 0.6f : 1.0f)); // from the surface one leaps out on a bank
+    }
+    if (sunk > 0.0f) {
+        rise += vivid_fluid::lift(pull.length(), grounded ? 0.0f : sunk, vivid_fluid::BODY) * (float)delta;
+        rise = vivid_fluid::drag(rise, vivid_fluid::BODY_DRAG * sunk, (float)delta);
+        if (swims) {
+            // Up by holding jump, down by swimming where one looks.
+            const float dive = camera_rotation_x < -0.45f || sunk >= 1.0f ? -input_dir.y * std::sin(camera_rotation_x) : 0.0f;
+            const float want = !busy && input->is_action_pressed(act::JUMP) ? 1.0f : dive;
+            const float slow = 1.0f - std::exp(-(std::fabs(want) > 0.05f ? 4.0f : 1.6f) * (float)delta);
+            if (std::fabs(want) > 0.05f && (want < 0.0f || sunk >= 1.0f)) rise = Math::lerp(rise, want * speed * vivid_fluid::SWIM_SPEED, slow);
+            else rise *= 1.0f - slow; // settles at the surface instead of bobbing for ever
+        }
+        if (dry <= 0.0f && rise < -2.5f && terrain) terrain->water->splash(Vector3(sole.x, water.level, sole.z), MIN(3.0f, -rise / 6.0f));
+        wake_timer -= (float)delta;
+        const Vector3 through = velocity - water.flow;
+        if (wake_timer <= 0.0f && sunk < 1.0f && swims && through.length() > 1.0f) {
+            wake_timer = 0.28f;
+            terrain->water->splash(Vector3(sole.x, water.level, sole.z), 0.28f);
+        }
     }
 
     // Dash timers.
@@ -347,17 +377,17 @@ void VividPlayer::_physics_process(double delta) {
     } else {
         // Sprint: hold Shift for a faster ground speed (a run-pacing knob, not a new system).
         bool sprinting = input->is_action_pressed(act::SPRINT) && input_dir.length() > 0.01f;
-        float move_speed = speed * (sprinting ? sprint_multiplier : 1.0f);
+        float move_speed = speed * (sprinting ? sprint_multiplier : 1.0f) * vivid_fluid::slowed(sunk);
 
         // Интерполяция движения (Lerp)
-        float accel = grounded ? 10.0f : 3.0f;
-        slide = slide.lerp(direction * move_speed, MIN(1.0f, accel * (float)delta));
+        float accel = grounded ? 10.0f : (swims ? 4.0f : 3.0f);
+        const Vector3 stream = water.flow * vivid_fluid::carried(sunk);
+        slide = slide.lerp(direction * move_speed + stream, MIN(1.0f, accel * (float)delta));
     }
 
     if (over_crack && rise < 0.0f) rise = 0.0f;
     set_velocity(slide + up * rise);
     move_and_slide();
-    const VividTerrainManager *terrain = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"));
     if (terrain && up.y > 0.7f)
         if (const float buried = terrain->lift_out(get_global_position()); buried > 0.0f) {
             set_global_position(get_global_position() + Vector3(0, buried, 0));
