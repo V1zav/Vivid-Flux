@@ -1,6 +1,6 @@
 # Звук
 
-Сделано 2026-12-24 (AUDIO-MIX), ветка `feat/water`. Владелец — `cpp/src/core/vivid_audio.{h,cpp}`.
+Сделано 2026-12-24 (AUDIO-MIX). Владелец — `cpp/src/core/vivid_audio.{h,cpp}`.
 
 ## Шины
 
