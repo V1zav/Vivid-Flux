@@ -14,6 +14,7 @@ var _m: Node
 var _p: CharacterBody3D
 var _water: Node
 var _lake := Vector3.ZERO
+var _patience := 600
 var _river := {}
 var _from := Vector3.ZERO
 var _piece: RigidBody3D
@@ -36,6 +37,8 @@ func _initialize() -> void:
 		push_error("run with -- settings=user://smoke_settings.cfg")
 		quit(1)
 		return
+	var old := "user://saves/worlds/world_%d/voxel_deltas/" % TEST_SEED # or it finds the pit of the last run already dug
+	if DirAccess.dir_exists_absolute(old): for f in DirAccess.get_files_at(old): DirAccess.remove_absolute(old + f)
 	for kind in ["0_soil", "1_rock"]: # as light as wood: what breaks off must float
 		var ground: Resource = load("res://resources/ground/%s.tres" % kind)
 		ground.set("density", 500.0)
@@ -124,10 +127,14 @@ func _physics_process(_delta: float) -> bool:
 			weather.set("forced", 0)
 			Engine.time_scale = 8.0
 		1300:
-			Engine.time_scale = 1.0
 			var now: float = _state(_river.at).get("level", -99.0) - _water.call("get_stage")
 			var full: Array = _water.call("landmarks", _river.at).pools.filter(func(p): return p.at.distance_to(_river.at) < 30.0 and p.deep > 3.0)
-			_check(now < _from.y + 0.05 and (now < _from.y - 0.5 or full.size() > 0), "a river over dug land goes down with it or stands in a full pit: %.2f -> %.2f, %d pits" % [_from.y, now, full.size()])
+			var settled := now < _from.y + 0.05 and (now < _from.y - 0.5 or full.size() > 0)
+			if not settled and _patience > 0: # a worker settles it by the real clock, the frames here run ahead of that
+				_patience -= 1; _t -= 1; OS.delay_msec(10)
+				return false
+			Engine.time_scale = 1.0
+			_check(settled, "a river over dug land goes down with it or stands in a full pit: %.2f -> %.2f, %d pits" % [_from.y, now, full.size()])
 			_check(weather.call("get_flood") < 0.9, "and they dry: %.2f left" % weather.call("get_flood"))
 			var astray := root.find_children("*", "AudioStreamPlayer*", true, false).filter(func(p): return p.bus in [&"Master", &"World"])
 			_check(astray.is_empty(), "every sound has a bus with a volume of its own, %d without" % astray.size())
