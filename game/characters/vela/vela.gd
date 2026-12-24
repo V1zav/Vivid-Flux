@@ -23,6 +23,7 @@ const TRUNK := 1.38               # .. and from afar
 const NARROW := 40.0              # field of view at the face, or it would be bent as in a door viewer
 const Look := preload("res://characters/vela/vela_look.gd")
 const Moves := preload("res://characters/vela/vela_moves.gd")
+const SWIMS_FROM := 0.62           # of the body under water (vivid_fluid.h)
 const GLIDE_FROM := 13.0          # m/s: no legs run faster, here she lets the wind carry her ..
 const GLIDE_TO := 11.5            # .. and here she runs again. A stand-in until fast travel is a skill
 const BRAKES_FROM := 3.0          # m/s: slower she just stops
@@ -142,7 +143,8 @@ func _process(delta: float) -> void:
 		_bind_camera()
 	var flying: bool = _player.call(&"is_observer")
 	var shown := _eye if flying else _view
-	if not shown.current:
+	var other := _view if flying else _eye
+	if other.current or get_viewport().get_camera_3d() == null: # a camera of somebody else keeps the screen
 		shown.make_current()
 	visible = not flying
 	if flying:
@@ -203,11 +205,12 @@ func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
 
 func _choose_move(pace: float, delta: float) -> void:
 	var flew := _air_time
-	_air_time = 0.0 if _player.is_on_floor() else _air_time + delta
+	var swims: bool = _player.call(&"get_sunk") > SWIMS_FROM # no clip of her own for it yet: she glides or stands in the water
+	_air_time = 0.0 if swims or _player.is_on_floor() else _air_time + delta
 	var in_air := _air_time > 0.2 or (_air_time > 0.04 and _fall < -3.0) # a jump at once, a bump of the ground not at all
 	var walks := pace > 0.3 and Input.get_vector(&"move_left", &"move_right", &"move_forward", &"move_back") != Vector2.ZERO
 	_top_pace = maxf(pace, _top_pace * exp(-5.0 * delta))
-	_gliding = pace > (GLIDE_TO if _gliding else GLIDE_FROM)
+	_gliding = pace > (0.5 if swims else GLIDE_TO if _gliding else GLIDE_FROM)
 	if pace > 0.3 or in_air or _aim_time > 0.0:
 		_trial = &""
 	if pace > 0.3 or in_air or _trial != &"":
@@ -222,7 +225,7 @@ func _choose_move(pace: float, delta: float) -> void:
 		_moves.play(&"glide", 0.3)
 	elif in_air:
 		_fly(pace, delta)
-	elif flew > 0.2 and not walks:
+	elif flew > 0.2 and not walks and not swims:
 		_moves.play(&"land", 0.06)
 	elif walks:
 		_moves.go(pace, 0.1 if flew > 0.2 else 0.2, 0.0 if flew > 0.2 else 0.2) # the leap ends over her right foot
