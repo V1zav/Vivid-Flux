@@ -18,6 +18,7 @@
 
 #include "vivid_landform.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -54,6 +55,19 @@ struct Look {
     float warmth = 10.0f;                  // degrees; hot springs steam, cold water freezes
 };
 
+// Water on its way from what it was to what it will be: `from` metres over (or under) its final level until
+// `begin`, there after `lasts` more. Seconds count from the change of the land. Falls off like the level of a
+// tank with a hole (Torricelli). water.gdshader has the same formula.
+struct Move {
+    float from = 0, begin = 0, lasts = 0;
+    float at(float p_since) const {
+        if (lasts <= 0.0f || p_since >= begin + lasts) return 0.0f;
+        const float left = p_since <= begin ? 1.0f : 1.0f - (p_since - begin) / lasts;
+        return from * left * left;
+    }
+    float end() const { return lasts > 0.0f ? begin + lasts : 0.0f; }
+};
+
 struct Node {
     float x = 0, z = 0;
     float level = 0;  // surface of the water
@@ -64,6 +78,9 @@ struct Node {
     float rough = 0;  // 0 calm .. 1 white water
     bool frozen = false; // no running water: ice, or dried out (settled)
     Look look;
+    Move move;
+    int sheet = -1;      // a stream over open ground has no bed: index of Domain::sheets
+    bool runs() const { return !frozen || move.lasts > 0.0f; } // or the last of it is running off
 };
 
 struct Segment {
@@ -78,7 +95,25 @@ struct Lake {
     int cells = 0;
     bool frozen = false, terminal = false;
     Look look;
+    Move move;
 };
+
+struct Pool { // water that found a new place, on a 2 m grid (settled)
+    float level = 0, deep = 0, volume = 0;
+    float x = 0, z = 0;   // its deepest cell
+    float x0 = 0, z0 = 0; // corner of the grid
+    int w = 0, h = 0, cells = 0;
+    std::vector<uint8_t> wet;
+    Look look;
+    Move move;
+    bool has(float px, float pz) const {
+        if (px < x0 || pz < z0) return false;
+        const int i = (int)((px - x0) * 0.5f), j = (int)((pz - z0) * 0.5f);
+        return i < w && j < h && wet[(size_t)j * w + i];
+    }
+};
+constexpr float ACROSS[7] = { -1.0f, -0.62f, -0.28f, 0.0f, 0.28f, 0.62f, 1.0f }; // where a river's surface has vertices
+using Sheet = std::array<float, 7>; // height of the ground there
 
 struct Fall { // for spray and sound
     float x = 0, z = 0;       // middle of the foot
@@ -107,6 +142,10 @@ struct Domain {
     std::vector<int> chain_end;     // past the last segment of each chain
     std::vector<Lake> lakes;
     std::vector<Fall> falls;
+    std::vector<Pool> pools;        // these three only over changed land (settled)
+    std::vector<Sheet> sheets;
+    bool settled_over = false;
+    float settles_in = 0;           // seconds until nothing moves any more
     std::vector<uint8_t> lake;      // per grid node: lake index + 1, spread a few cells outside
     std::vector<float> shore;       // metres to the shore, + inside a lake; meaningful where `lake`
     std::vector<uint32_t> bin_from; // BINS * BINS + 1
@@ -116,13 +155,14 @@ struct Domain {
     float build_ms = 0;
 
     float carve(float x, float z, float p_land, float p_spread) const;
-    Water water_at(float x, float z) const;
+    Water water_at(float x, float z, float p_since = 1e9f) const; // p_since: seconds after the land changed
     Shore shore_at(float x, float z) const;
 
-    // The same water over land that has been cut since (WATER-SETTLES): a river goes down with its bed and
-    // falls where the bed ends, a pit in it stays full, a lake with a breached shore runs down to the breach
-    // and a river that began in it falls dry. Null when nothing changes. p_cut: metres taken off at a point.
-    std::shared_ptr<Domain> settled(const std::function<float(float, float)> &p_ground, const std::function<float(float, float)> &p_cut) const;
+    // The same water over changed land (WATER-SETTLES, vivid_hydrology_settle.cpp). Null when nothing changes.
+    // p_cut: metres taken off at a point, < 0 where ground was added. p_was: what is on screen now, p_since
+    // seconds after its own change, so that the new water moves on from there; null: the end at once.
+    std::shared_ptr<Domain> settled(const std::function<float(float, float)> &p_ground, const std::function<float(float, float)> &p_cut,
+                                    const Domain *p_was = nullptr, float p_since = 1e9f) const;
     void note_fall(const Segment &p_segment);
     void sort_into_bins(); // segments by place, for the questions above
 };

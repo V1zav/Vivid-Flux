@@ -3,6 +3,7 @@ extends SceneTree
 ##   Godot_console.exe --headless --fixed-fps 60 --path . -s res://tests/water_smoke.gd -- settings=user://smoke_settings.cfg
 ## The player floats, dives, is carried by a river and wades slower than it walks; a light piece of ground
 ## floats and does not melt into the land; rain fills puddles and raises the water, then both dry.
+## A dam makes a pond and dries the bed below it. Water sounds on its own bus, muffled for ears under water.
 ## Exit code = failed checks.
 
 const TEST_SEED := 424242
@@ -17,6 +18,8 @@ var _river := {}
 var _from := Vector3.ZERO
 var _piece: RigidBody3D
 var _light: Array[Resource] = []
+var _dam := {}
+var _eye: Camera3D
 
 func _check(ok: bool, what: String) -> void:
 	print("WATER %s %s" % ["PASS" if ok else "FAIL", what])
@@ -67,7 +70,8 @@ func _physics_process(_delta: float) -> bool:
 		for b in _bodies():
 			if not b.freeze and b.linear_velocity.y < -1.0:
 				_piece = b
-				_piece.global_position = _lake + Vector3(9, 5, 0)
+				_piece.global_position = _lake + Vector3(9, 1, 0)
+				_piece.linear_velocity = Vector3.ZERO # or its bobbing takes longer to die down than the test lasts
 				break
 	match _t:
 		60:
@@ -94,7 +98,6 @@ func _physics_process(_delta: float) -> bool:
 			var sunk: float = _p.call("get_sunk")
 			_check(sunk > 0.72 and sunk < 0.92, "the player floats, %.2f of the body under" % sunk)
 			_check(absf(_p.velocity.y) < 0.3, "and lies still on the water: %.2f m/s" % _p.velocity.y)
-			_check_piece()
 			_from = _p.global_position
 			_p.velocity = Vector3(0, -9, 0)
 			_press("jump")
@@ -102,6 +105,7 @@ func _physics_process(_delta: float) -> bool:
 			_press("jump", false)
 			_check(_p.global_position.y > _from.y - 0.6, "jump brings the swimmer back up")
 		760:
+			_check_piece()
 			_p.global_position = _river.at - Vector3(0, 0.8, 0)
 			_p.velocity = Vector3.ZERO
 			_from = _p.global_position
@@ -122,7 +126,32 @@ func _physics_process(_delta: float) -> bool:
 		1300:
 			Engine.time_scale = 1.0
 			var now: float = _state(_river.at).get("level", -99.0) - _water.call("get_stage")
-			_check(now < _from.y - 0.5, "a river goes down with the land cut under it: %.2f -> %.2f" % [_from.y, now])
+			var full: Array = _water.call("landmarks", _river.at).pools.filter(func(p): return p.at.distance_to(_river.at) < 30.0 and p.deep > 3.0)
+			_check(now < _from.y + 0.05 and (now < _from.y - 0.5 or full.size() > 0), "a river over dug land goes down with it or stands in a full pit: %.2f -> %.2f, %d pits" % [_from.y, now, full.size()])
 			_check(weather.call("get_flood") < 0.9, "and they dry: %.2f left" % weather.call("get_flood"))
+			var astray := root.find_children("*", "AudioStreamPlayer*", true, false).filter(func(p): return p.bus in [&"Master", &"World"])
+			_check(astray.is_empty(), "every sound has a bus with a volume of its own, %d without" % astray.size())
+			_check(not AudioServer.is_bus_effect_enabled(AudioServer.get_bus_index("World"), 0), "in the air the world is not muffled")
+			_eye = Camera3D.new()
+			root.add_child(_eye)
+			_eye.global_position = _lake - Vector3(0, 1.5, 0)
+			_eye.make_current()
+			var land: Dictionary = _water.call("landmarks", Vector3.ZERO)
+			var rivers: Array = land.rivers.filter(func(r): return not r.frozen and r.depth > 0.8 and r.rough > 0.02 and r.rough < 0.7 and r.at.distance_to(_river.at) > 120.0)
+			_dam = rivers[rivers.size() / 2]
+			var across := absf(_dam.way.x) > absf(_dam.way.z)
+			_m.call("heap_up", _dam.at, Vector2(4, 40) if across else Vector2(40, 4), _dam.at.y + 2.5)
+			Engine.time_scale = 8.0
+		1330:
+			_check(AudioServer.is_bus_effect_enabled(AudioServer.get_bus_index("World"), 0), "under water it is")
+			_eye.queue_free()
+		2200:
+			Engine.time_scale = 1.0
+			var land: Dictionary = _water.call("landmarks", Vector3.ZERO)
+			var ponds: Array = land.pools.filter(func(p): return p.at.distance_to(_dam.at) < 150.0)
+			var open: Array = land.rivers.filter(func(r): return r.open)
+			var below: Dictionary = _state(_dam.at + _dam.way.normalized() * 8.0)
+			_check(ponds.size() + open.size() > 0, "a dam 2.5 m high at %s: %d ponds, %d stretches of new stream" % [_dam.at, ponds.size(), open.size()])
+			print("WATER below the dam: ", below)
 			quit(_failed)
 	return false

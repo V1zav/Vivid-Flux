@@ -52,9 +52,10 @@ func _snap(name: String, from: Vector3, to: Vector3, wait := 5.0) -> void:
 	_cam.look_at(to)
 	_hide_hud()
 	for i in 3: await process_frame
-	await RenderingServer.frame_post_draw
+	RenderingServer.force_draw(false) # frame_post_draw never comes while the window is not shown
 	root.get_texture().get_image().save_png("res://logs/water_%s%s.png" % [name, _arg("tag", "")])
 	_shots += 1
+	printerr("shot ", name, " at ", Time.get_ticks_msec() / 1000.0)
 	print("WATER shot ", name, " from ", from, " to ", to, " gpu ", RenderingServer.viewport_get_measured_render_time_gpu(root.get_viewport_rid()), " ms")
 
 ## Dry ground by a lake, on the side where it comes first.
@@ -124,6 +125,17 @@ func _initialize() -> void:
 			var way: Vector3 = r.way.normalized()
 			var side := Vector3(-way.z, 0, way.x)
 			await _snap("river%d" % i, r.at - way * 14.0 + side * (r.width * 0.5 + 3.0) + Vector3(0, 3.5, 0), r.at + way * 12.0, 6.0)
+			print("WATER river ", i, " speed ", r.speed, " width ", r.width, " rough ", r.rough)
+	if only.has("flow"): # the same place three times, 0.4 s apart: what moves and which way
+		var rivers: Array = land.rivers.filter(func(r): return not r.frozen and r.width > 6.0 and r.rough < 0.3)
+		rivers.sort_custom(func(a, b): return a.speed < b.speed)
+		for part in [0.2, 0.5, 0.95]:
+			var r: Dictionary = rivers[int(rivers.size() * part)]
+			var way: Vector3 = r.way.normalized()
+			var side := Vector3(-way.z, 0, way.x)
+			print("WATER flow ", part, " speed ", r.speed, " width ", r.width, " rough ", r.rough)
+			for k in 3:
+				await _snap("flow%d_%d" % [int(part * 100), k], r.at + side * (r.width * 0.5 + 5.0) + Vector3(0, 5, 0), r.at + way * 2.0, 5.0 if k == 0 else 0.3)
 	if only.has("puddle"):
 		await _snap("puddle0", Vector3(14, 4, 10), Vector3(4, 1, -4), 4.0)
 		await _snap("puddle1", Vector3(60, 14, 60), Vector3(0, 2, 0), 4.0)
@@ -146,10 +158,85 @@ func _initialize() -> void:
 		await _snap("cut0", from, r.at, 6.0)
 		_m.call("deform_box", r.at + Vector3(0, 1.0, 0), Vector3(17, 7, 17))
 		await _snap("cut1", from, r.at, 6.0)
+	if only.has("dam"): # a river of the plain is dammed up, then the dam is cut through
+		var rivers: Array = land.rivers.filter(func(r): return not r.frozen and r.width > 7.0 and r.rough < 0.1 and absf(r.at.x) < 500.0 and absf(r.at.z) < 500.0)
+		var r: Dictionary = rivers[int(_arg("n", str(rivers.size() / 2)))] # n=: a stretch well below the outlet
+		var way: Vector3 = r.way.normalized()
+		var side := Vector3(-way.z, 0, way.x)
+		var from: Vector3 = r.at - way * 38.0 + side * 34.0 + Vector3(0, 20, 0)
+		print("WATER dam in ", rivers.size(), " places, at ", r)
+		await _snap("dam0", from, r.at, 7.0)
+		_m.call("heap_up", r.at, Vector2(4, 36) if absf(way.x) > absf(way.z) else Vector2(36, 4), r.at.y + 2.5)
+		for k in 3:
+			await _snap("dam%d" % (k + 1), from, r.at, [3.0, 6.0, 14.0][k])
+			var after: Dictionary = water.call("landmarks", r.at)
+			print("WATER dam settles in ", after.get("settles_in"), " open ", after.rivers.filter(func(q): return q.open).size(), " pools ", after.pools)
+		if not only.has("whole"):
+			_m.call("deform_box", r.at + Vector3(0, 2, 0), Vector3(6, 4, 6))
+			await _snap("dam4", from, r.at, 8.0)
+	if only.has("breach"): # a lake is let out through a trench: the stream on its way, the end
+		var best := {}
+		for l in land.lakes:
+			if l.frozen or l.closed or l.at.y - _m.call("ground_height", l.at.x, l.at.z) < 3.0: continue
+			for k in 16:
+				var way := Vector3(1, 0, 0).rotated(Vector3.UP, k * TAU / 16.0)
+				for r in range(24, 130, 4):
+					var p: Vector3 = l.at + way * r
+					var h: float = _m.call("ground_height", p.x, p.z)
+					if h < l.at.y - 4.0 and not water.call("state_at", p).near:
+						if best.is_empty() or r < best.r: best = {"lake": l, "way": way, "r": r}
+						break
+		print("WATER breach ", best)
+		if not best.is_empty():
+			var at: Vector3 = best.lake.at
+			var side := Vector3(-best.way.z, 0, best.way.x)
+			var mouth: Vector3 = at + best.way * best.r
+			var from: Vector3 = mouth + best.way * 45.0 + side * 30.0 + Vector3(0, 18, 0)
+			await _snap("breach0", from, mouth, 7.0)
+			for r in range(8, int(best.r) + 8, 6): _m.call("deform_box", at + best.way * r + Vector3(0, 3.0, 0), Vector3(5, 6.0, 5))
+			for k in 4:
+				await _snap("breach%d" % (k + 1), from, mouth, [2.0, 5.0, 8.0, 18.0][k])
+				var after: Dictionary = water.call("landmarks", at)
+				if k == 0:
+					print("WATER breach lake now ", after.lakes.filter(func(l): return l.at.x == at.x and l.at.z == at.z)[0].at.y)
+					for r in after.rivers.filter(func(r): return r.open): print("WATER open ", r.at, " ground ", _m.call("ground_height", r.at.x, r.at.z), " speed ", r.speed)
+					for r in range(0, int(best.r) + 20, 4): print("WATER trench ", r, " ", at + best.way * r, " ", _m.call("ground_height", at.x + best.way.x * r, at.z + best.way.z * r))
+				print("WATER breach settles in ", after.settles_in, " open ", after.rivers.filter(func(r): return r.open).size(), " pools ", after.pools.size())
+	if only.has("loud"): # what reaches the ear at 2, 10 and 40 m: peaks of the Ambience bus, dB of full scale
+		var bus := AudioServer.get_bus_index("Ambience")
+		var rivers: Array = land.rivers.filter(func(r): return not r.frozen)
+		rivers.sort_custom(func(a, b): return a.speed < b.speed)
+		var falls: Array = land.falls
+		falls.sort_custom(func(a, b): return a.drop > b.drop)
+		var spots := {"lake": land.lakes[0].at, "calm river": rivers[rivers.size() / 5].at, "quick river": rivers[rivers.size() * 9 / 10].at, "fall": falls[0].at}
+		for what in spots:
+			var heard := []
+			for far in [2.0, 10.0, 40.0]:
+				var at: Vector3 = spots[what] + Vector3(0, far, 0)
+				_cam.global_position = at
+				await _hold(at, 1.5)
+				var peak := -99.0
+				for f in 120:
+					await process_frame
+					peak = maxf(peak, AudioServer.get_bus_peak_volume_left_db(bus, 0))
+				heard.append(snappedf(peak, 0.1))
+			printerr("LOUD ", what, " ", heard)
+	if only.has("menu"): # the settings, page by page
+		var menu := _p.get_node("SettingsMenu") as CanvasLayer
+		menu.call("toggle")
+		var pages := menu.find_children("*", "TabContainer", true, false)[0] as TabContainer
+		for i in pages.get_tab_count():
+			pages.current_tab = i
+			for k in 5: await process_frame
+			RenderingServer.force_draw(false)
+			root.get_texture().get_image().save_png("res://logs/water_menu%d.png" % i)
+		menu.call("toggle")
 	if only.has("price"): await _price("water", Vector3(194, 30, -398), Vector3(84, 6, -508), func(on): water.visible = on)
 	if only.has("price"): await _price("puddles", Vector3(60, 14, 60), Vector3(0, 2, 0), func(on): weather.call("set_flood", 1.0 if on else 0.0))
 	for i in _args:
 		if i.begins_with("at="):
 			var v := i.get_slice("=", 1).split(",")
 			await _snap("at", Vector3(float(v[0]), float(v[1]), float(v[2])), Vector3(float(v[3]), float(v[4]), float(v[5])), 8.0)
+			var there: Dictionary = water.call("landmarks", Vector3(float(v[3]), float(v[4]), float(v[5])))
+			print("WATER at settles in ", there.get("settles_in"), " open ", there.rivers.filter(func(q): return q.open).size(), " pools ", there.pools)
 	quit()

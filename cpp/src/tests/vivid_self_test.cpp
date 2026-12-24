@@ -1,12 +1,15 @@
+#include "vivid_profiler.h"
 #include "../nodes/terrain/vivid_blocks.h"
 #include "../nodes/terrain/vivid_ground_statics.h"
 #include "vivid_self_test.h"
 #include "../core/vivid_input.h"
 #include "../core/vivid_settings.h"
+#include "../core/vivid_audio.h"
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/input_map.hpp>
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/audio_server.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 
@@ -1313,6 +1316,81 @@ void test_water_settles() {
     std::snprintf(buf, sizeof(buf), "%.2f m lower over a pit of 5 m", sunk);
     check(sunk < 1.5f, "water.settles_pit_stays_full", buf);
 
+    std::snprintf(buf, sizeof(buf), "%d ponds, the first %.2f m deep, %.2f m from the river's level", pit ? (int)pit->pools.size() : 0,
+                  pit && !pit->pools.empty() ? pit->pools[0].deep : 0.0f, pit && !pit->pools.empty() ? pit->pools[0].level - pit->nodes[(size_t)on].level : 0.0f);
+    check(pit && pit->pools.size() == 1 && pit->pools[0].deep > 4.5f && std::abs(pit->pools[0].level - pit->nodes[(size_t)on].level) < 0.1f, "water.a_pit_in_a_river_is_full", buf);
+
+    // Down the river from `on`, across it: for the two works below.
+    const vivid_hydrology::Node &after = n;
+    int q_on = chain_from;
+    while (d.segments[(size_t)q_on].a != on) q_on++;
+    const vivid_hydrology::Node &next = d.nodes[(size_t)d.segments[(size_t)q_on].b];
+    const float ux = (next.x - after.x) / std::hypot(next.x - after.x, next.z - after.z), uz = (next.z - after.z) / std::hypot(next.x - after.x, next.z - after.z);
+    const auto lowest_on = [&](const Domain &p_w, float x, float z) { const Water w = p_w.water_at(x, z); return w.here ? w.level : -1e6f; };
+    const auto never_climbs = [](const Domain &p_w, size_t p_first) {
+        float up = 0.0f;
+        for (size_t q = p_first; q < p_w.segments.size(); q++) up = std::max(up, p_w.nodes[(size_t)p_w.segments[q].b].level - p_w.nodes[(size_t)p_w.segments[q].a].level);
+        return up;
+    };
+
+    // A dam 3 m over the water, 60 m wide: the river stands behind it and finds a way round or over.
+    const Field dam = [&](float x, float z) {
+        const float along = (x - n.x) * ux + (z - n.z) * uz, side = std::abs((x - n.x) * uz - (z - n.z) * ux);
+        return std::abs(along) < 4.0f && side < 60.0f ? -std::max(0.0f, n.level + 3.0f - land(x, z)) : 0.0f;
+    };
+    const std::shared_ptr<Domain> held = settle(dam);
+    float stands = -1e6f;
+    if (held) stands = lowest_on(*held, n.x - ux * 9.0f, n.z - uz * 9.0f);
+    std::snprintf(buf, sizeof(buf), "%.2f m over the river behind a dam of 3 m, %d ponds, %d streams, climbs %.3f", stands - n.level, held ? (int)held->pools.size() : 0,
+                  held ? (int)(held->chain_end.size() - d.chain_end.size()) : 0, held ? never_climbs(*held, d.segments.size()) : 9.0f);
+    check(held && stands > n.level + 0.3f && stands < n.level + 3.9f && !held->pools.empty() && never_climbs(*held, d.segments.size()) < 1e-3f, "water.a_dam_makes_a_pond", buf);
+
+    // Every river of the domain dammed at its outlet, its middle and its mouth: it ends, soon, and no water climbs.
+    {
+        float worst_ms = 0.0f, worst_climb = 0.0f;
+        int dams = 0, dried = 0, first = 0;
+        for (const int end : d.chain_end) {
+            for (const int q : { first, (first + end) / 2, end - 1 }) {
+                const vivid_hydrology::Node &a = d.nodes[(size_t)d.segments[(size_t)q].a], &b = d.nodes[(size_t)d.segments[(size_t)q].b];
+                const float len = std::max(0.1f, std::hypot(b.x - a.x, b.z - a.z)), vx = (b.x - a.x) / len, vz = (b.z - a.z) / len;
+                const Field wall = [&](float x, float z) {
+                    const float along = (x - a.x) * vx + (z - a.z) * vz, side = std::abs((x - a.x) * vz - (z - a.z) * vx);
+                    return std::abs(along) < 6.0f && side < 35.0f ? -std::max(0.0f, a.level + 2.5f - land(x, z)) : 0.0f;
+                };
+                const uint64_t t0 = vivid_prof::now_usec();
+                const std::shared_ptr<Domain> dammed = d.settled([&](float x, float z) { return land(x, z) - wall(x, z); }, wall, &d, 0.0f);
+                worst_ms = std::max(worst_ms, (float)(vivid_prof::now_usec() - t0) / 1000.0f);
+                if (q == first && dammed && dammed->nodes[(size_t)d.segments[(size_t)q].b].frozen) dried++;
+                if (dammed) worst_climb = std::max(worst_climb, never_climbs(*dammed, d.segments.size()));
+                dams++;
+            }
+            first = end;
+        }
+        std::snprintf(buf, sizeof(buf), "%d dams, %d rivers dry from the outlet on, the slowest in %.0f ms, climbs %.3f", dams, dried, worst_ms, worst_climb);
+        check(worst_ms < 400.0f && worst_climb < 0.05f && dried > (int)d.chain_end.size() / 2, "water.any_dam_settles", buf);
+    }
+
+    // The same seen happening: at first nothing has moved, at the end it is the same water.
+    if (held) {
+        const std::shared_ptr<Domain> live = d.settled([&](float x, float z) { return land(x, z) - dam(x, z); }, dam, &d, 1e9f);
+        const float before = lowest_on(d, n.x - ux * 9.0f, n.z - uz * 9.0f);
+        const float at_once = live->water_at(n.x - ux * 9.0f, n.z - uz * 9.0f, 0.0f).level, later = live->water_at(n.x - ux * 9.0f, n.z - uz * 9.0f, live->settles_in).level;
+        std::snprintf(buf, sizeof(buf), "%.2f -> %.2f in %.0f s, was %.2f", at_once, later, live->settles_in, before);
+        check(live->settles_in > 1.0f && std::abs(later - stands) < 0.05f && at_once < later - 0.2f && std::abs(at_once - before) < 1.0f, "water.a_pond_takes_time", buf);
+    }
+    const Move tank{ 4.0f, 10.0f, 20.0f }; // half of the time to empty: a quarter of the head is left (Torricelli)
+    check(tank.at(0.0f) == 4.0f && std::abs(tank.at(20.0f) - 1.0f) < 1e-4f && tank.at(30.0f) == 0.0f, "water.drains_like_a_tank");
+
+    // A blind trench beside the river, deeper than its bed: it fills to the level of the river, which runs on.
+    const Field trench = [&](float x, float z) {
+        const float along = (x - n.x) * ux + (z - n.z) * uz, side = (x - n.x) * uz - (z - n.z) * ux;
+        return side > 0.0f && side < 70.0f && std::abs(along) < 4.0f ? std::max(0.0f, land(x, z) - (n.level - n.depth - 1.5f - 0.05f * side)) : 0.0f;
+    };
+    const std::shared_ptr<Domain> away = settle(trench);
+    const vivid_hydrology::Water in_trench = away ? away->water_at(n.x + uz * 40.0f, n.z - ux * 40.0f) : vivid_hydrology::Water();
+    std::snprintf(buf, sizeof(buf), "the trench holds water: %d, at %.2f m to the river", (int)in_trench.here, in_trench.level - n.level);
+    check(in_trench.here && in_trench.level < n.level + 0.05f, "water.a_blind_trench_fills_from_the_river", buf);
+
     // A trench 3 m under the level, from a lake to the nearest ground that is lower.
     for (size_t k = 0; k < d.lakes.size(); k++) {
         const Lake &l = d.lakes[k];
@@ -1329,6 +1407,21 @@ void test_water_settles() {
             const float drop = open ? l.level - open->lakes[k].level : 0.0f;
             std::snprintf(buf, sizeof(buf), "lake %d is %.2f m lower through a trench of 3 m", (int)k, drop);
             check(std::abs(drop - 3.0f) < 0.3f, "water.settles_lake_runs_out", buf);
+            const int streams = open ? (int)(open->chain_end.size() - d.chain_end.size()) : 0;
+            const vivid_hydrology::Node *foot = streams > 0 ? &open->nodes[(size_t)open->segments.back().b] : nullptr;
+            const bool ends_wet = foot && (d.water_at(foot->x, foot->z).here || (!open->pools.empty()));
+            std::snprintf(buf, sizeof(buf), "%d streams of %d nodes, ends in water: %d, climbs %.3f", streams, open ? (int)(open->nodes.size() - d.nodes.size()) : 0, (int)ends_wet, open ? never_climbs(*open, d.segments.size()) : 9.0f);
+            // What ran out lies in the ponds: not less than a half of it gone, not several times more made of nothing.
+            float gone = 0.7f * l.cells * CELL * CELL * drop, lies = 0.0f;
+            bool inside = true;
+            for (const Pool &pool : open ? open->pools : std::vector<Pool>()) {
+                lies += pool.volume;
+                inside &= pool.x0 > d.x0 + 4.0f && pool.z0 > d.z0 + 4.0f && pool.x0 + 2.0f * pool.w < d.x0 + SIZE - 4.0f && pool.z0 + 2.0f * pool.h < d.z0 + SIZE - 4.0f;
+            }
+            char more[96];
+            std::snprintf(more, sizeof(more), "%.0f m3 ran out, %.0f m3 in %d ponds", gone, lies, open ? (int)open->pools.size() : 0);
+            check(inside && (lies < 3.0f * gone + 4000.0f), "water.a_breach_makes_no_water", more);
+            check(streams > 0 && ends_wet && never_climbs(*open, d.segments.size()) < 1e-3f, "water.a_breach_sends_a_stream", buf);
             return;
         }
     }
@@ -1373,14 +1466,46 @@ void test_water_bodies() {
     for (int i = 0; i < 128 * 128; i++) flooded += hollows[i] < 77; // 0.3 of 255
     check(std::abs(flooded - 0.3f * 128 * 128) < 0.02f * 128 * 128, "water.puddles_take_their_share");
 
-    const std::vector<int16_t> wave = vivid_water_sound::bake(1.0f, 0.0f);
-    double sum = 0.0, step = 0.0;
-    for (size_t i = 1; i < wave.size(); i++) {
-        sum += (double)wave[i] * wave[i];
-        step = std::max(step, std::abs((double)wave[i] - wave[i - 1]));
+    // The voice of water is a texture: no louder at the seam, and no band of it falls apart into single
+    // drops. The kurtosis of steady noise is 3, the first voice of ours dripped with 17.
+    for (const vivid_water_sound::Voice &voice : { vivid_water_sound::BROOK, vivid_water_sound::RIVER, vivid_water_sound::FALL }) {
+        const std::vector<int16_t> wave = vivid_water_sound::bake(4.0f, voice);
+        double sum = 0.0, step = 0.0;
+        for (size_t i = 1; i < wave.size(); i++) {
+            sum += (double)wave[i] * wave[i];
+            step = std::max(step, std::abs((double)wave[i] - wave[i - 1]));
+        }
+        const float loud = (float)(std::sqrt(sum / (double)wave.size()) / 32768.0);
+        const float drip = std::max(vivid_water_sound::spikes(wave, 500.0f), std::max(vivid_water_sound::spikes(wave, 1000.0f), vivid_water_sound::spikes(wave, 3000.0f)));
+        std::snprintf(buf, sizeof(buf), "loudness %.3f, seam %d of %.0f, spikes %.1f", loud, std::abs(wave.front() - wave.back()), step, drip);
+        check(std::abs(loud - vivid_water_sound::LOUDNESS) < 0.01f && std::abs(wave.front() - wave.back()) <= step && drip < 5.0f, "water.sound_is_a_texture", buf);
     }
-    std::snprintf(buf, sizeof(buf), "loudness %.3f, seam %d of %.0f", std::sqrt(sum / (double)wave.size()) / 32768.0, std::abs(wave.front() - wave.back()), step);
-    check(std::abs(vivid_water_sound::minnaert(0.003f) - 1000.0f) < 1.0f && std::abs(wave.front() - wave.back()) <= step, "water.sound_has_no_seam", buf);
+}
+
+void test_sound_mix() {
+    check(std::abs(vivid_audio::gain_db(1.0f)) < 1e-4f && std::abs(vivid_audio::gain_db(0.5f) + 10.0f) < 1e-4f && vivid_audio::gain_db(0.0f) <= -80.0f, "sound.half_the_slider_is_half_as_loud");
+    const String saved_path = vivid_settings::get_path(), path = "user://selftest_sound.cfg";
+    vivid_settings::set_path(path);
+    vivid_audio::setup();
+    AudioServer *server = AudioServer::get_singleton();
+    bool all = true;
+    for (int i = 0; i < vivid_audio::CHANNEL_COUNT; i++) {
+        const vivid_audio::Channel &c = vivid_audio::CHANNELS[i];
+        const int bus = server->get_bus_index(c.bus);
+        all &= bus >= 0 && (bus == 0 || (server->get_bus_send(bus) == StringName(c.send) && server->get_bus_index(c.send) < bus));
+    }
+    check(all, "sound.every_channel_has_a_bus_that_runs_to_master");
+    vivid_audio::set_volume(vivid_audio::AMBIENCE, 0.25f);
+    const int ambience = server->get_bus_index(vivid_audio::AMBIENCE), effects = server->get_bus_index(vivid_audio::EFFECTS);
+    check(std::abs(server->get_bus_volume_db(ambience) + 20.0f) < 0.01f && server->get_bus_volume_db(effects) > -0.01f, "sound.a_slider_moves_its_own_bus");
+    vivid_settings::save();
+    vivid_settings::reset();
+    check(std::abs(vivid_audio::get_volume(vivid_audio::AMBIENCE) - 0.25f) < 1e-4f, "sound.volume_survives_a_restart");
+    vivid_audio::set_volume(vivid_audio::AMBIENCE, 0.0f);
+    check(server->is_bus_mute(ambience), "sound.zero_is_silence");
+    DirAccess::remove_absolute(ProjectSettings::get_singleton()->globalize_path(path));
+    vivid_settings::set_path(saved_path);
+    vivid_audio::setup();
 }
 
 } // namespace
@@ -1399,6 +1524,7 @@ int VividSelfTest::run() {
     test_surface_nets_bricks_match_full();
     test_surface_nets_skirts();
     test_input_bindings();
+    test_sound_mix();
     test_beam_optics();
     test_filter_scheme();
     test_enemy_path();

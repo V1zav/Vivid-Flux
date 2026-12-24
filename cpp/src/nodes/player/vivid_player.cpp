@@ -1,4 +1,5 @@
 #include "vivid_player.h"
+#include "../../core/vivid_audio.h"
 #include "../../core/vivid_fluid.h"
 #include "../../core/vivid_physics_layers.h"
 #include "data/resources/vivid_biome_data.h"
@@ -154,6 +155,7 @@ void VividPlayer::_ready() {
         vivid_settings::save();
     }
     VividSettingsMenu::apply_display(get_window());
+    vivid_audio::setup();
 
     add_to_group("player"); // how enemies and VFX find the player
 

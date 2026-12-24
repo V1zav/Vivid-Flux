@@ -1,4 +1,5 @@
 #include "vivid_hydrology.h"
+#include "vivid_hydrology_inner.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,8 +17,6 @@ constexpr float CLOSED_FROM = 7.0f;   // a hollow deeper than this keeps its wat
 constexpr float LAKE_FROM = 2.2f;     // an open hollow from this depth is a lake, a shallower one is cut through
 constexpr int LAKE_CELLS = 10;        // ... and from this size
 constexpr float LAKE_FEED = 170.0f;   // discharge that keeps a lake from drying out
-// A closed lake is as large as evaporation can drink: area = inflow * (rain / evaporation).
-constexpr float EVAPORATION = 0.045f;
 constexpr float OROGRAPHIC = 0.14f;   // more rain per metre above the hills
 constexpr float CLOSED_DEEP = 7.5f;
 constexpr float CASCADE = 0.16f;      // slope from which the drop is gathered into steps
@@ -27,9 +26,6 @@ constexpr float SOFT = 3.0f;          // beds closer than this blend, m
 constexpr float SHORE_FAR = 24.0f;    // the lake reshapes the land up to here, m
 constexpr float ARRIVAL_IN = 85.0f, ARRIVAL_OUT = 160.0f; // no water around the Arca gate
 
-inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
-inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
-inline float smooth(float t) { t = clamp01(t); return t * t * (3.0f - 2.0f * t); }
 inline uint32_t mix(uint32_t h) {
     h ^= h >> 15; h *= 0x2C1B3C6Du;
     h ^= h >> 12; h *= 0x297A2D39u;
@@ -85,7 +81,10 @@ float river_depth(float p_discharge) { return std::min(3.4f, 1.0f * std::pow(p_d
 float river_speed(float p_depth, float p_slope) {
     constexpr float ROUGHNESS = 0.045f; // Manning's n of a stony natural bed
     const float v = std::pow(std::max(0.1f, p_depth), 2.0f / 3.0f) * std::sqrt(std::max(0.0f, p_slope)) / ROUGHNESS;
-    return std::min(5.0f, std::max(0.35f, v));
+    // Even a level reach runs: v ~ Q^0.1, that is d^0.25 (Leopold, Maddock). The slope it needs is some
+    // 0.2 m in 100 m, less than our levels keep; a spring of 0.3 m trickles.
+    const float level_reach = 0.9f * std::pow(std::max(0.02f, p_depth), 0.25f);
+    return std::min(5.0f, std::max(level_reach, v));
 }
 
 // ===== Working a domain out =====
@@ -553,8 +552,6 @@ void Map::_build(Domain &d) const {
 
 // ===== Asking =====
 
-namespace {
-
 // Lake near a point: its index (or -1) and the metres to the shore. The 8 m contour is broken up
 // by a small noise, or every bay would be an octagon.
 int lake_at(const Domain &d, float x, float z, float &r_shore) {
@@ -570,7 +567,6 @@ int lake_at(const Domain &d, float x, float z, float &r_shore) {
     return id - 1;
 }
 
-} // namespace
 
 void Domain::sort_into_bins() {
     std::vector<std::vector<uint16_t>> bins((size_t)BINS * BINS);
@@ -597,141 +593,10 @@ void Domain::sort_into_bins() {
 
 void Domain::note_fall(const Segment &p_segment) {
     const Node &a = nodes[p_segment.a], &b = nodes[p_segment.b];
-    if (a.frozen && b.frozen) return;
+    if (!a.runs() && !b.runs()) return;
     const float ex = b.x - a.x, ez = b.z - a.z, len = std::max(1.0f, std::sqrt(ex * ex + ez * ez));
     const float foot = std::min(1.0f, LIP + 4.2f / len);
     falls.push_back({ a.x + ex * foot, a.z + ez * foot, a.level, b.level, ex / len, ez / len, a.half });
-}
-
-namespace {
-constexpr float NOTICED = 0.3f; // a cut shallower than this changes nothing
-constexpr float POND = 48.0f;   // metres to each side a river spreads over a pit dug across it
-constexpr float FILM = 0.12f;   // water over ground that has no channel any more
-constexpr int BIG_PIT = 4;      // cells: a lake fills a smaller pit beside it and stays
-
-// The level a lake runs down to: the lowest pass from its deepest place to ground that leads away.
-float breach_of(const Domain &d, int p_lake, const std::function<float(float, float)> &p_ground, const std::function<float(float, float)> &p_cut) {
-    const Lake &l = d.lakes[(size_t)p_lake];
-    using Item = std::pair<float, int>;
-    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> open;
-    std::vector<uint8_t> seen((size_t)NODES * NODES, 0);
-    auto push = [&](int i, int j) {
-        if (i < 0 || j < 0 || i >= NODES || j >= NODES || seen[(size_t)j * NODES + i]) return;
-        seen[(size_t)j * NODES + i] = 1;
-        const float x = d.x0 + i * CELL, z = d.z0 + j * CELL;
-        float h = p_ground(x, z); // a trench may run between the nodes
-        for (const auto &[ox, oz] : { std::pair<float, float>{ 4.0f, 0.0f }, { 0.0f, 4.0f }, { 4.0f, 4.0f } })
-            if (p_cut(x + ox, z + oz) > NOTICED) h = std::min(h, p_ground(x + ox, z + oz));
-        open.push({ h, j * NODES + i });
-    };
-    push((int)std::lround((l.x - d.x0) / CELL), (int)std::lround((l.z - d.z0) / CELL));
-    float pass = -1e9f;
-    int pit = 0;
-    while (!open.empty()) {
-        const auto [h, c] = open.top();
-        open.pop();
-        pass = std::max(pass, h);
-        if (pass >= l.level - 0.05f) break; // held all round
-        const int i = c % NODES, j = c / NODES;
-        if ((d.lake[(size_t)c] != p_lake + 1 || d.shore[(size_t)c] < 0.0f) && h < pass - 0.05f)
-            if (p_cut(d.x0 + i * CELL, d.z0 + j * CELL) <= NOTICED || ++pit >= BIG_PIT) return pass;
-        for (int oj = -1; oj <= 1; oj++)
-            for (int oi = -1; oi <= 1; oi++) push(i + oi, j + oj);
-    }
-    return l.level;
-}
-} // namespace
-
-std::shared_ptr<Domain> Domain::settled(const std::function<float(float, float)> &p_ground, const std::function<float(float, float)> &p_cut) const {
-    auto now = std::make_shared<Domain>(*this);
-    bool changed = false;
-
-    std::vector<uint8_t> asked(lakes.size(), 0); // is anything dug at its shore at all?
-    for (int j = 0; j < NODES; j++)
-        for (int i = 0; i < NODES; i++) {
-            const size_t c = (size_t)j * NODES + i;
-            if (lake[c] == 0 || asked[lake[c] - 1u] || shore[c] > 8.0f) continue;
-            for (const float o : { 0.0f, 4.0f }) asked[lake[c] - 1u] |= p_cut(x0 + i * CELL + o, z0 + j * CELL + o) > NOTICED;
-        }
-    for (size_t k = 0; k < lakes.size(); k++) {
-        if (!asked[k] || lakes[k].frozen) continue;
-        now->lakes[k].level = breach_of(*this, (int)k, p_ground, p_cut);
-        changed |= now->lakes[k].level < lakes[k].level - 0.05f;
-    }
-    // How far the lake a node lies in went down; -1 outside of lakes.
-    auto lake_drop = [&](const Node &n) {
-        float in = -1e6f;
-        const int k = lake_at(*this, n.x, n.z, in);
-        return k >= 0 && in > 0.0f ? lakes[(size_t)k].level - now->lakes[(size_t)k].level : -1.0f;
-    };
-
-    for (int pass = 0; pass < 2; pass++) { // twice: a river may run into one that is worked out after it
-        int from = 0;
-        for (const int end : chain_end) {
-            std::vector<int> way = { segments[(size_t)from].a };
-            for (int q = from; q < end; q++) way.push_back(segments[(size_t)q].b);
-            from = end;
-            const int count = (int)way.size();
-            std::vector<float> level((size_t)count);
-            for (int i = 0; i < count; i++) {
-                const Node &n = nodes[(size_t)way[(size_t)i]], &o = nodes[(size_t)way[(size_t)(i ? i - 1 : 1)]];
-                const float centre = std::max(p_cut(n.x, n.z), i ? p_cut(0.5f * (n.x + o.x), 0.5f * (n.z + o.z)) : 0.0f);
-                float &h = level[(size_t)i];
-                h = n.level;
-                if (centre > NOTICED) h -= centre;
-                const float ex = n.x - o.x, ez = n.z - o.z, side = (n.half + 2.0f) / std::max(0.1f, std::sqrt(ex * ex + ez * ez));
-                for (const float k : { -side, side }) // no water stands higher than its banks
-                    if (p_cut(n.x - ez * k, n.z + ex * k) > NOTICED)
-                        h = std::min(h, FILM + std::max(p_ground(n.x - ez * k, n.z + ex * k), p_ground(n.x, n.z)));
-                const float drop = lake_drop(n);
-                if (drop > 0.0f) h = std::min(h, n.level - drop);
-            }
-            const Node &mouth = nodes[(size_t)way.back()];
-            if (lake_drop(mouth) < 0.0f) { // into another river: it went down as far as that one did
-                float nearest = mouth.half + 14.0f, drop = 0.0f;
-                for (size_t k = 0; k < nodes.size(); k++) {
-                    const float far = std::hypot(nodes[k].x - mouth.x, nodes[k].z - mouth.z);
-                    if (far >= nearest || std::find(way.begin(), way.end(), (int)k) != way.end()) continue;
-                    nearest = far;
-                    drop = nodes[k].level - now->nodes[k].level;
-                }
-                level.back() = std::min(level.back(), mouth.level - drop);
-            }
-            for (int i = count - 2; i >= 0; i--) // a pit fills until it runs over downstream
-                level[(size_t)i] = std::min(nodes[(size_t)way[(size_t)i]].level, std::max(level[(size_t)i], level[(size_t)i + 1]));
-            bool dry = false;
-            for (int i = 0; i < count; i++) {
-                Node &n = now->nodes[(size_t)way[(size_t)i]];
-                changed |= level[(size_t)i] < n.level - 0.05f;
-                n.level = level[(size_t)i];
-                const float drop = lake_drop(n);
-                if (drop >= 0.0f) dry = i + 1 < count && drop > nodes[(size_t)way[(size_t)i + 1]].depth; // the lake no longer reaches its outlet
-                else if (dry) n.frozen = changed = true;
-                // A pit wider than the river is a pond up to its walls; over a plain it stays a ribbon.
-                if (pass == 0 || n.frozen || p_cut(n.x, n.z) <= NOTICED || n.level - p_ground(n.x, n.z) < 0.5f) continue;
-                const Node &o = nodes[(size_t)way[(size_t)(i ? i - 1 : 1)]];
-                const float ex = n.x - o.x, ez = n.z - o.z, len = std::max(0.1f, std::sqrt(ex * ex + ez * ez));
-                float wide = n.half;
-                for (const float side : { -1.0f, 1.0f })
-                    for (float r = n.half; r < POND; r += 2.0f) {
-                        const float x = n.x - ez / len * side * r, z = n.z + ex / len * side * r;
-                        if (p_cut(x, z) <= NOTICED || p_ground(x, z) > n.level) break;
-                        wide = std::max(wide, r + 2.0f);
-                    }
-                n.speed *= n.half / wide; // the same water through a wider place
-                n.half = wide;
-            }
-        }
-    }
-    if (!changed) return nullptr;
-    now->falls.clear();
-    for (Segment &s : now->segments) {
-        const float drop = now->nodes[(size_t)s.a].level - now->nodes[(size_t)s.b].level;
-        if (std::abs(drop - (nodes[(size_t)s.a].level - nodes[(size_t)s.b].level)) > 0.05f) s.fall = drop >= FALL_DROP;
-        if (s.fall) now->note_fall(s);
-    }
-    now->sort_into_bins();
-    return now;
 }
 
 float Domain::carve(float x, float z, float p_land, float p_spread) const {
@@ -795,22 +660,31 @@ float Domain::carve(float x, float z, float p_land, float p_spread) const {
     return shore > 0.0f ? lerp(cut, std::min(cut, h), smooth(shore / 5.0f)) : cut;
 }
 
-Water Domain::water_at(float x, float z) const {
+Water Domain::water_at(float x, float z, float p_since) const {
     Water w;
     float shore = -1e6f;
     const int l = lake_at(*this, x, z, shore);
     if (l >= 0 && shore > -DAM && !lakes[l].frozen) {
         w.here = true;
-        w.level = lakes[l].level;
+        w.level = lakes[l].level + lakes[l].move.at(p_since);
         w.look = &lakes[l].look;
     }
+    for (const Pool &p : pools) {
+        const float level = p.level + p.move.at(p_since);
+        if (!p.has(x, z) || (w.here && w.level >= level)) continue;
+        w.here = true;
+        w.level = level;
+        w.look = &p.look;
+    }
+    const bool still = w.here;
+    const float still_level = w.level;
     const int bi = (int)((x - x0) / BIN), bj = (int)((z - z0) / BIN);
     if (bi < 0 || bj < 0 || bi >= BINS || bj >= BINS) return w;
     float best = 1.5f; // the water reaches this far under the bank
     for (uint32_t q = bin_from[(size_t)bj * BINS + bi]; q < bin_from[(size_t)bj * BINS + bi + 1]; q++) {
         const Segment &g = segments[bin_items[q]];
         const Node &a = nodes[g.a], &b = nodes[g.b];
-        if (a.frozen && b.frozen) continue;
+        if (!a.runs() && !b.runs()) continue;
         const Near s = near_segment(*this, g, x, z);
         if (s.d - s.half > best) continue;
         best = s.d - s.half;
@@ -819,7 +693,10 @@ Water Domain::water_at(float x, float z) const {
         float v = lerp(a.speed, b.speed, s.t) * (1.0f - 0.75f * k * k); // slower at the banks
         if (shore > 0.0f) v *= 1.0f - smooth(shore / 25.0f);
         w.here = true;
-        w.level = std::max(s.level, l >= 0 && shore > 0.0f ? lakes[l].level : -1e6f);
+        const float moved = lerp(a.move.at(p_since), b.move.at(p_since), s.t);
+        const bool under = still && still_level > s.level + moved + 0.1f; // a pond stands over this bed
+        w.level = still && (under || shore > 0.0f) ? std::max(s.level + moved, still_level) : s.level + moved;
+        if (under) v *= 0.2f;
         w.vx = ex / len * v; w.vz = ez / len * v;
         w.rough = s.rough;
         w.fall = g.fall && s.t > LIP;

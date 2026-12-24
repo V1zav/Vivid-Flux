@@ -12,7 +12,10 @@ namespace godot {
 // relative to the domain's corner. Worker-safe: reads a finished domain, returns a mesh nobody else
 // has seen. Null when the domain is dry.
 //   UV      current, m/s                       UV2   -1..1 across a river, 1 on a lake
-//   COLOR   light from the depth x 2, clarity  CUSTOM0  metres across, metres along, fall 0..1, white water 0..1
+//   COLOR   light from the depth x 2, clarity  CUSTOM0  metres across, seconds along, fall 0..1, white water 0..1
+//   CUSTOM1  vivid_hydrology::Move (from, begin, lasts), phase of the standing waves
+// "Seconds along" is the time the water has been on its way: a pattern drawn at (seconds - clock) is
+// carried exactly at the speed of the current everywhere, drawn out where it hurries, and never pulses.
 Ref<ArrayMesh> build_water_mesh(const vivid_hydrology::Domain &p_domain);
 
 // Tileable ripples: RG slope, B height, A foam (cells). Baked once, a few ms.

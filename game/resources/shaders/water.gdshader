@@ -16,17 +16,30 @@ uniform int ring_count = 0;
 uniform vec3 absorb = vec3(0.42, 0.13, 0.095); // 1/м для чистой воды; завышено, чтобы цвет был виден на 1–3 м
 uniform float reflections : hint_range(0.0, 1.0) = 1.0;
 
+instance uniform float changed_at = 0.0; // часы, когда земля изменилась (vivid_hydrology::Move)
+
 varying vec3 world;
 varying vec3 base_normal;
-varying vec4 info; // поперёк, вдоль (м), водопад, белая вода
+varying vec4 info; // поперёк (м), вдоль (с пути), водопад, белая вода
+varying float standing; // фаза стоячей волны
 
 void vertex() {
     world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
     base_normal = NORMAL;
     info = CUSTOM0;
+    standing = CUSTOM1.w;
+    // Вода идёт от прежнего уровня к новому: h = h0 (1 - t / T)^2, как в баке с дырой (Торричелли).
+    float moved = 0.0;
+    if (CUSTOM1.z > 0.0) {
+        float since = mod(clock - changed_at + 3600.0, 3600.0);
+        float left = 1.0 - clamp((since - CUSTOM1.y) / CUSTOM1.z, 0.0, 1.0);
+        moved = CUSTOM1.x * left * left;
+    }
     float far = distance(world, CAMERA_POSITION_WORLD);
     // Вдали земля рисуется грубее и вылезает из русла: вода поднимается ей навстречу.
     float lift = stage + clamp((far - 50.0) * 0.0035, 0.0, 1.6) * (1.0 - info.z);
+    if (moved < -0.2) lift = 0.0; // ещё не дошла
+    lift += moved;
     VERTEX.y += lift;
     world.y += lift;
 }
@@ -67,10 +80,31 @@ void fragment() {
     float speed = length(UV);
 
     // --- рябь ---
-    vec2 flow = UV + wind * mix(0.12, 0.35, still);
+    // На реке узор едет в её собственных координатах: поперёк — метры, вдоль — секунды пути воды. Он движется
+    // точно со скоростью потока и сам вытягивается на быстрине. Доли на 3600 с целые: часы шейдера идут по кругу.
+    float river = (1.0 - still) * (1.0 - fall);
+    float gone_by = info.y - clock;
+    vec2 downstream = speed > 0.01 ? UV / speed : vec2(1.0, 0.0);
+    vec2 across = vec2(-downstream.y, downstream.x);
+    vec2 flow = UV + wind * mix(0.05, 0.35, still);
     vec4 fine = drift(world.xz, flow, 0.16, 1.3);
     vec4 broad = drift(world.xz * vec2(0.96, 1.04), flow * 0.8, 0.043, 2.6);
     vec2 slope = (fine.rg - 0.5) * 1.1 + (broad.rg - 0.5) * 1.4;
+    float crest = 0.0;
+    if (river > 0.0) {
+        vec2 a = texture(ripples, vec2(info.x * 0.13, gone_by * 0.30)).rg - 0.5;
+        vec2 b = texture(ripples, vec2(info.x * 0.31 + 0.4, gone_by * 0.70 + 0.2)).rg - 0.5;
+        vec2 carried = a * vec2(1.7, 0.9) + b * vec2(1.0, 0.6); // гребни вдоль потока круче, чем поперёк
+        slope = mix(slope, slope * 0.35 + across * carried.x + downstream * carried.y, river);
+        // Волна, которая бежит против течения с его же скоростью, стоит на месте (длина 2 pi v^2 / g).
+        float quick = smoothstep(1.1, 2.6, speed) * river * (1.0 - smoothstep(40.0, 110.0, far));
+        if (quick > 0.0) {
+            float ragged = texture(ripples, world.xz * 0.037).b * 5.0 + abs(UV2.x) * 1.6;
+            float swell = 0.6 + 0.8 * texture(ripples, world.xz * 0.019 + 0.3).b;
+            slope += downstream * cos(standing + ragged) * quick * swell * 0.75 / max(0.35, 0.16 + 0.16 * min(speed, 3.0));
+            crest = quick * swell * smoothstep(0.35, 1.0, sin(standing + ragged));
+        }
+    }
     float strength = mix(0.16 + 0.16 * min(speed, 3.0) + 0.5 * white, 0.13 + 0.05 * length(wind), still);
     strength *= 1.0 / (1.0 + far * 0.006);
     slope *= strength;
@@ -110,12 +144,21 @@ void fragment() {
     // --- пена ---
     float foam_map = mix(drift(world.xz, UV, 0.22, 1.1).a, drift(world.xz, UV, 0.09, 1.9).a, 0.4);
     float shore = (1.0 - smoothstep(0.0, 0.10 + 0.22 * min(1.0, speed * 0.5 + white), depth)) * (0.25 + 0.75 * min(1.0, speed * 0.6 + white));
-    float want = max(white * 0.95, shore);
+    if (river > 0.0) {
+        // Нити пены: их несёт середина потока, на быстрине они длиннее и гуще. По ним и видно, куда течёт.
+        // Дальше некоторой длины нить рвётся: на быстрине узор чаще (меняется вес слоёв, не координаты).
+        float torn = smoothstep(1.0, 3.2, speed);
+        float threads = mix(texture(ripples, vec2(info.x * 0.42, gone_by * 0.10)).a, texture(ripples, vec2(info.x * 0.36, gone_by * 0.40)).a, torn) * 0.62
+                + mix(texture(ripples, vec2(info.x * 0.17 + 0.6, gone_by * 0.05)).a, texture(ripples, vec2(info.x * 0.14 + 0.6, gone_by * 0.15)).a, torn) * 0.38;
+        foam_map = mix(foam_map, max(foam_map * 0.6, threads), river);
+    }
+    float carried_foam = river * (0.32 + 0.11 * min(speed, 3.0)) * (1.0 - smoothstep(0.75, 1.0, abs(UV2.x)) * 0.5);
+    float want = max(max(white * 0.95, shore), max(carried_foam, crest * 0.8));
     float foam = smoothstep(1.02 - want, 1.32 - want * 0.75, foam_map + 0.12) * step(0.02, want);
     if (fall > 0.0) {
         // Струи: узор тянется вдоль падения и летит вместе с водой.
-        vec2 p = vec2(info.x * 0.33, (info.y - clock * 7.0) * 0.045);
-        float jets = texture(ripples, p).b * 0.6 + texture(ripples, p * vec2(2.3, 1.7) + 0.4).b * 0.4;
+        vec2 p = vec2(info.x * 0.33, (info.y - clock) * 0.60);
+        float jets = texture(ripples, p).b * 0.6 + texture(ripples, p * vec2(2.3, 1.5) + 0.4).b * 0.4;
         foam = mix(foam, smoothstep(0.34, 0.80, jets + 0.08 * fall), fall);
         // Края рвутся на отдельные струи.
         if (abs(UV2.x) + (jets - 0.5) * 1.3 * fall > 1.0 - 0.10 * fall) discard;

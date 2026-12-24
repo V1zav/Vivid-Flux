@@ -215,6 +215,8 @@ public:
     void remove_runs_from(const Vector2i &p_chunk, const std::vector<VividVoxelEdits::Run> &p_runs, float p_floor); // ISLANDS
     enum BrushShape { BRUSH_SPHERE = 0, BRUSH_BOX = 1, BRUSH_BLADE = 2, BRUSH_WEDGE = 3 };
     // Ground put down or pressed in by a piece that landed (EDIT-LAYER).
+    // Puts ground down over a rectangle, from what is there up to p_top: a dam, a wall.
+    void heap_up(const Vector3 &p_centre, const Vector2 &p_half, float p_top);
     void add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers);
     // Top of the ground with the player's edits, as a height field (no tunnels). Main thread.
     float ground_height(float p_x, float p_z) const;

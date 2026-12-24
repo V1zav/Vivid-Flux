@@ -1114,6 +1114,16 @@ void VividTerrainManager::remove_runs_from(const Vector2i &p_chunk, const std::v
     _edit_chunk(p_chunk, p_floor, [&](VividVoxelEdits &r_edits, const VividEditBounds &p_region) { return r_edits.remove_runs(p_runs, world_time, p_region); });
 }
 
+void VividTerrainManager::heap_up(const Vector3 &p_centre, const Vector2 &p_half, float p_top) {
+    std::vector<VividVoxelEdits::Layer> layers;
+    for (int z = (int)std::floor(p_centre.z - p_half.y); z <= (int)std::ceil(p_centre.z + p_half.y); z++)
+        for (int x = (int)std::floor(p_centre.x - p_half.x); x <= (int)std::ceil(p_centre.x + p_half.x); x++) {
+            const float ground = ground_height((float)x, (float)z);
+            if (ground < p_top - 0.1f) layers.push_back({ x, z, ground - 1.0f, p_top, true });
+        }
+    add_terrain_layers(layers);
+}
+
 void VividTerrainManager::add_terrain_layers(const std::vector<VividVoxelEdits::Layer> &p_layers) {
     if (p_layers.empty()) return;
     Vector2i lo(INT_MAX, INT_MAX), hi(INT_MIN, INT_MIN);
@@ -1527,6 +1537,7 @@ void VividTerrainManager::_bind_methods() {
     ClassDB::bind_method(D_METHOD("count_seam_faults"), &VividTerrainManager::count_seam_faults);
     ClassDB::bind_method(D_METHOD("deform_blade", "center", "half", "basis", "momentum"), &VividTerrainManager::deform_blade, DEFVAL(Vector3()));
     ClassDB::bind_method(D_METHOD("deform_sphere", "world_center", "radius"), &VividTerrainManager::deform_sphere);
+    ClassDB::bind_method(D_METHOD("heap_up", "centre", "half", "top"), &VividTerrainManager::heap_up);
     ClassDB::bind_method(D_METHOD("deform_box", "world_center", "half_extents", "basis"), &VividTerrainManager::deform_box, DEFVAL(Basis()));
     ClassDB::bind_method(D_METHOD("ground_height", "x", "z"), &VividTerrainManager::ground_height);
     ClassDB::bind_method(D_METHOD("get_debris_count"), &VividTerrainManager::get_debris_count);

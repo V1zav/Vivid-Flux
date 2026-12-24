@@ -46,7 +46,7 @@
 |---|---|
 | `vivid_gravity_zone` | область со своей тягой (`Area3D`), радиус и время жизни; заготовка для стихии пространства |
 | `vivid_weather` | погода: фронты по сиду и часам мира, осадки по температуре и влажности места, намокание, снег, лужи, частицы, туман |
-| `vivid_water`, `vivid_water_mesh`, `vivid_water_sound` | реки, озёра, водопады: меш домена, `at()`, брызги, звук; сеть — `data/resources/vivid_hydrology`. Всё о воде — `WATER.md` |
+| `vivid_water`, `vivid_water_mesh`, `vivid_water_sound` | реки, озёра, водопады: меш домена, `at()`, брызги, звук; сеть — `data/resources/vivid_hydrology`, та же вода над изменённой землёй — `vivid_hydrology_settle`. Шины и громкость — `core/vivid_audio` (`AUDIO.md`). Всё о воде — `WATER.md` |
 | `vivid_ground_traces` | следы вокруг игрока (окно 64 м): `stamp` для чего угодно, `on_footstep` для ног |
 
 `cpp/src/nodes/enemy/` — враги (ENEMY, 2026-12-23):

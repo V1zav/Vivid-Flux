@@ -40,6 +40,7 @@ public:
 private:
     struct Mailbox;
     struct Task;
+    struct VoiceTask;
     struct Basin { // a domain on screen
         int ix = 0, iz = 0;
         bool ready = false;
@@ -47,6 +48,7 @@ private:
         std::shared_ptr<const vivid_hydrology::Domain> now; // WATER-SETTLES: over cut land; null = as generated
         bool busy = false;              // a worker has it
         float stale = -1.0f;            // seconds since the land in it was cut; < 0: nothing new
+        double born = 0.0;              // world time when `now` came on screen; its water moves until born + settles_in
     };
 
     VividTerrainManager *terrain = nullptr; // the parent
@@ -64,17 +66,22 @@ private:
     static constexpr int MISTS = 5;
     GPUParticles3D *mist[MISTS] = {};
     GPUParticles3D *spray = nullptr;
-    enum { STREAM = 0, FALL, VOICES };
+    enum { BROOK = 0, RIVER, FALL, VOICES }; // of vivid_water_sound
     struct Voice { AudioStreamPlayer3D *player = nullptr; Vector3 at; float loud = 0.0f, want = 0.0f; };
-    Voice voices[VOICES]; // the river and the fall one hears best from here
+    Voice voices[VOICES]; // each at the place one hears it best from
+    int next_voice = 0;   // still to be made
+    bool muffled = false; // the ears are under water
 
     static void _work(void *p_userdata);
+    static void _bake_voice(void *p_userdata);
     void _forget();
     void _look_around(const Vector3 &p_eye);
     void _dispatch(Basin &p_basin);
     const vivid_hydrology::Domain &_domain(const Basin &p_basin) const { return p_basin.now ? *p_basin.now : map->domain(p_basin.ix, p_basin.iz); }
+    float _since(const Basin &p_basin) const;
     const Basin *_basin_at(float p_x, float p_z) const;
     void _apply_one();
+    void _apply_voice();
     void _update_mist(const Vector3 &p_eye);
     void _listen(const Vector3 &p_ear);
     void _speak(const Vector3 &p_ear, float p_delta);
@@ -89,6 +96,7 @@ public:
     void init(VividTerrainManager *p_terrain) { terrain = p_terrain; }
     void _ready() override;
     void _process(double delta) override;
+    void _exit_tree() override;
 
     State at(const Vector3 &p_position) const;
     // The nearest fall within reach: the middle of its foot and how high it is.
