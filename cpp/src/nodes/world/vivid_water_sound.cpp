@@ -20,15 +20,15 @@ struct Dice {
 };
 } // namespace
 
-std::vector<int16_t> bake(float p_seconds, const Voice &p_voice, uint32_t p_seed) {
+std::vector<int16_t> bake(float p_seconds, const Kind &p_kind, uint32_t p_seed) {
     const int n = (int)(p_seconds * RATE);
     std::vector<float> wave((size_t)n, 0.0f);
     Dice dice{ 2166136261u ^ (p_seed * 0x9E3779B1u) };
 
     // Half an octave at a time: the number of bursts goes with the pitch.
-    for (float from = p_voice.low; from < p_voice.high * 0.99f; from *= 1.41421f) {
-        const float to = std::min(p_voice.high, from * 1.41421f), octaves = std::log2(to / from), middle = std::sqrt(from * to);
-        const int bursts = (int)(p_voice.crowd * octaves * middle / p_voice.cycles * p_seconds);
+    for (float from = p_kind.low; from < p_kind.high * 0.99f; from *= 1.41421f) {
+        const float to = std::min(p_kind.high, from * 1.41421f), octaves = std::log2(to / from), middle = std::sqrt(from * to);
+        const int bursts = (int)(p_kind.crowd * octaves * middle / p_kind.cycles * p_seconds);
         // The wander of this band: a few whole waves per loop, so that it closes.
         float waves[SWAYS], phases[SWAYS];
         for (int k = 0; k < SWAYS; k++) { waves[k] = std::floor((0.25f + 2.5f * dice.unit()) * p_seconds); phases[k] = TAU * dice.unit(); }
@@ -37,10 +37,10 @@ std::vector<int16_t> bake(float p_seconds, const Voice &p_voice, uint32_t p_seed
             const int at = (int)(dice.unit() * (float)n) % n;
             float sway = 0.0f;
             for (int k = 0; k < SWAYS; k++) sway += std::sin(phases[k] + TAU * waves[k] * (float)at / (float)n);
-            const float db = -p_voice.dark * std::max(0.0f, std::log2(pitch / p_voice.dark_from)) + p_voice.sway * sway / std::sqrt(0.5f * SWAYS);
+            const float db = -p_kind.dark * std::max(0.0f, std::log2(pitch / p_kind.dark_from)) + p_kind.sway * sway / std::sqrt(0.5f * SWAYS);
             const float loud = std::pow(10.0f, db / 20.0f) * (0.6f + 0.8f * dice.unit());
             // t e^-t: it swells before it dies, a burst that starts at full strength clicks.
-            const float decay = pitch / p_voice.cycles / RATE, fade = std::exp(-decay);
+            const float decay = pitch / p_kind.cycles / RATE, fade = std::exp(-decay);
             const float turn = TAU * pitch / RATE, c = std::cos(turn), s = std::sin(turn);
             const float start = TAU * dice.unit();
             float x = std::cos(start), y = std::sin(start), body = loud * 2.718f * decay;

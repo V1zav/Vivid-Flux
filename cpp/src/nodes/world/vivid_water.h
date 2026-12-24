@@ -40,7 +40,7 @@ public:
 private:
     struct Mailbox;
     struct Task;
-    struct VoiceTask;
+    struct SoundTask;
     struct Basin { // a domain on screen
         int ix = 0, iz = 0;
         bool ready = false;
@@ -66,14 +66,14 @@ private:
     static constexpr int MISTS = 5;
     GPUParticles3D *mist[MISTS] = {};
     GPUParticles3D *spray = nullptr;
-    enum { BROOK = 0, RIVER, FALL, VOICES }; // of vivid_water_sound
-    struct Voice { AudioStreamPlayer3D *player = nullptr; Vector3 at; float loud = 0.0f, want = 0.0f; };
-    Voice voices[VOICES]; // each at the place one hears it best from
-    int next_voice = 0;   // still to be made
+    enum { BROOK = 0, RIVER, FALL, SOURCES }; // of vivid_water_sound
+    struct SoundSource { AudioStreamPlayer3D *player = nullptr; Vector3 at; float loud = 0.0f, want = 0.0f; };
+    SoundSource sources[SOURCES]; // each at the place one hears it best from
+    int next_source = 0;   // still to be made
     bool muffled = false; // the ears are under water
 
     static void _work(void *p_userdata);
-    static void _bake_voice(void *p_userdata);
+    static void _bake_sound(void *p_userdata);
     void _forget();
     void _look_around(const Vector3 &p_eye);
     void _dispatch(Basin &p_basin);
@@ -81,7 +81,7 @@ private:
     float _since(const Basin &p_basin) const;
     const Basin *_basin_at(float p_x, float p_z) const;
     void _apply_one();
-    void _apply_voice();
+    void _apply_sound();
     void _update_mist(const Vector3 &p_eye);
     void _listen(const Vector3 &p_ear);
     void _speak(const Vector3 &p_ear, float p_delta);

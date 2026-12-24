@@ -1466,10 +1466,10 @@ void test_water_bodies() {
     for (int i = 0; i < 128 * 128; i++) flooded += hollows[i] < 77; // 0.3 of 255
     check(std::abs(flooded - 0.3f * 128 * 128) < 0.02f * 128 * 128, "water.puddles_take_their_share");
 
-    // The voice of water is a texture: no louder at the seam, and no band of it falls apart into single
-    // drops. The kurtosis of steady noise is 3, the first voice of ours dripped with 17.
-    for (const vivid_water_sound::Voice &voice : { vivid_water_sound::BROOK, vivid_water_sound::RIVER, vivid_water_sound::FALL }) {
-        const std::vector<int16_t> wave = vivid_water_sound::bake(4.0f, voice);
+    // The sound of water is a texture: no louder at the seam, and no band of it falls apart into single
+    // drops. The kurtosis of steady noise is 3, our first sound dripped with 17.
+    for (const vivid_water_sound::Kind &kind : { vivid_water_sound::BROOK, vivid_water_sound::RIVER, vivid_water_sound::FALL }) {
+        const std::vector<int16_t> wave = vivid_water_sound::bake(4.0f, kind);
         double sum = 0.0, step = 0.0;
         for (size_t i = 1; i < wave.size(); i++) {
             sum += (double)wave[i] * wave[i];
