@@ -369,6 +369,30 @@ Cover cover_at(const Params &p, float x, float z) {
     return c;
 }
 
+float noise2(float x, float z, uint32_t seed) { return gnoise(x, z, seed); }
+
+float climate_base(const Params &p, float x, float z) {
+    const uint32_t s = (uint32_t)p.seed + 900;
+    const float world = 5.0f + 10.0f * unit(hash2(7, 8, s)); // cool .. warm world
+    return world + 7.0f * gnoise(x / 1500.0f, z / 1500.0f, s + 1);
+}
+
+Climate climate_at(const Params &p, float x, float z, float y) {
+    const uint32_t s = (uint32_t)p.seed + 900;
+    static const float HEAT[KIND_COUNT] = { 0, 1, -1, 5, -1, 9, 12, -17, -2 };
+    static const float WET[KIND_COUNT] = { 0, 0, -0.05f, -0.2f, 0.3f, -0.35f, -0.15f, 0.1f, 0 };
+    const Regions g = regions_at(p, x, z);
+    Climate c;
+    c.temperature = climate_base(p, x, z) - CLIMATE_LAPSE * (y - CLIMATE_GROUND);
+    c.humidity = 0.55f + 0.35f * gnoise(x / 1100.0f, z / 1100.0f, s + 2) + 0.004f * std::max(0.0f, y); // hills catch rain
+    for (int k = 0; k < KIND_COUNT; k++) {
+        c.temperature += g.w[k] * HEAT[k];
+        c.humidity += g.w[k] * WET[k];
+    }
+    c.humidity = std::min(1.0f, std::max(0.05f, c.humidity));
+    return c;
+}
+
 float height_at(const Params &p, float x, float z, float p_base) {
     const uint32_t s = (uint32_t)p.seed;
     const Relief r = relief_at(p, x, z);

@@ -32,6 +32,7 @@
 #include "../nodes/player/vivid_crosshair.h"
 #include "../nodes/world/vivid_gravity_zone.h"
 #include "../nodes/world/vivid_ground_traces.h"
+#include "../nodes/world/vivid_water.h"
 #include "../nodes/world/vivid_weather.h"
 #include "../tests/vivid_self_test.h"
 
@@ -96,6 +97,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
     ClassDB::register_class<VividGravityZone>();
     ClassDB::register_class<VividGroundTraces>();
     ClassDB::register_class<VividWeather>();
+    ClassDB::register_class<VividWater>();
 #ifdef VIVID_VERBOSE
     ClassDB::register_class<VividSelfTest>(); // debug-only unit tests (tests/unit_tests.gd)
 #endif

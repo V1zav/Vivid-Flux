@@ -78,8 +78,9 @@ if [ $SMOKE = 1 ]; then
   godot --fixed-fps 60 -s res://tests/far_smoke.gd -- settings=user://smoke_settings.cfg keep >> "$OUT/smoke.txt" 2>&1 || fail "smoke far (far land does not show a felled mountain)" smoke
   godot --fixed-fps 60 -s res://tests/far_smoke.gd -- settings=user://smoke_settings.cfg reload >> "$OUT/smoke.txt" 2>&1 || fail "smoke far reload" smoke
   godot --fixed-fps 60 -s res://tests/walk_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke walk (cracks stay open and are stepped over, nobody is buried)" smoke
+  godot --fixed-fps 60 -s res://tests/water_smoke.gd -- settings=user://smoke_settings.cfg >> "$OUT/smoke.txt" 2>&1 || fail "smoke water (floating, current, puddles)" smoke
   grep -q "SCRIPT ERROR" "$OUT/smoke.txt" && fail "smoke: GDScript runtime error" smoke
-  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, seedhop, farcarve, elements, burn, spell lab, placing, world, debris, pieces, far, walk)"
+  echo "ok   smoke (carve/verify restored=$restored, quitfar x4, seedhop, farcarve, elements, burn, spell lab, placing, world, debris, pieces, far, walk, water)"
   : > "$OUT/enemy.txt"
   for m in lab land; do
     godot --fixed-fps 60 -s res://tests/enemy_smoke.gd -- $m settings=user://smoke_settings.cfg >> "$OUT/enemy.txt" 2>&1 || fail "smoke enemies $m (contract, ways, budget / far ones on the land)" enemy

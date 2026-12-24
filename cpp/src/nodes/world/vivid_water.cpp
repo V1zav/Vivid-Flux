@@ -1,0 +1,541 @@
+#include "vivid_water.h"
+#include "vivid_water_mesh.h"
+#include "vivid_water_sound.h"
+#include "../terrain/vivid_terrain_manager.h"
+#include "../../core/vivid_log.h"
+#include "../../core/vivid_physics_layers.h"
+#include "../../core/vivid_profiler.h"
+#include "../../data/resources/vivid_biome_data.h"
+
+#include <godot_cpp/classes/audio_stream_wav.hpp>
+#include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/gradient.hpp>
+#include <godot_cpp/classes/gradient_texture1_d.hpp>
+#include <godot_cpp/classes/gradient_texture2d.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/particle_process_material.hpp>
+#include <godot_cpp/classes/physics_direct_space_state3d.hpp>
+#include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/quad_mesh.hpp>
+#include <godot_cpp/classes/resource_loader.hpp>
+#include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/standard_material3d.hpp>
+#include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/worker_thread_pool.hpp>
+#include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/core/class_db.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <mutex>
+
+using namespace godot;
+
+namespace {
+constexpr float SEE = 950.0f;      // the far shell ends there
+constexpr float KEEP = 1500.0f;    // a mesh farther than this is dropped
+constexpr int AT_ONCE = 2;         // domains in work
+constexpr float SETTLE_PAUSE = 0.12f; // s without a new cut before the water is worked out again
+constexpr float STAGE_MAX = 0.24f; // how much a long rain raises the water; less than the bank (BANK)
+constexpr float RING_LIFE = 4.0f;
+constexpr float CLOCK_WRAP = 3600.0f; // the shader's clock stays small enough for its floats
+constexpr float MIST_REACH = 170.0f, MIST_DROP = 2.8f;
+constexpr float STEAM_FROM = 30.0f; // degrees; lakes on hot basalt
+constexpr float HEAR = 90.0f;       // metres, a small river; a tall fall is heard twice as far
+
+float distance_to_domain(const Vector3 &p, int ix, int iz) {
+    const float half = 0.5f * vivid_hydrology::SIZE;
+    const float dx = MAX(0.0f, std::fabs(p.x - ix * vivid_hydrology::SIZE) - half);
+    const float dz = MAX(0.0f, std::fabs(p.z - iz * vivid_hydrology::SIZE) - half);
+    return std::sqrt(dx * dx + dz * dz);
+}
+} // namespace
+
+struct VividWater::Mailbox {
+    struct Letter { const vivid_hydrology::Map *map; int ix, iz; Ref<ArrayMesh> mesh; std::shared_ptr<const vivid_hydrology::Domain> now; };
+    std::mutex mutex;
+    std::vector<Letter> letters;
+};
+
+struct VividWater::Task {
+    uint64_t manager_id = 0;
+    Ref<VividBiomeData> biome; // keeps the map alive
+    const vivid_hydrology::Map *map = nullptr;
+    int ix = 0, iz = 0;
+    int chunk_size = 32;
+    std::map<std::pair<int, int>, std::shared_ptr<const VividVoxelEdits>> edits; // own copies
+    std::shared_ptr<Mailbox> mail;
+};
+
+VividWater::VividWater() : mail(std::make_shared<Mailbox>()) {}
+VividWater::~VividWater() = default;
+
+void VividWater::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("state_at", "p_position"), &VividWater::state_at);
+    ClassDB::bind_method(D_METHOD("splash", "p_position", "p_power"), &VividWater::splash);
+    ClassDB::bind_method(D_METHOD("get_stage"), &VividWater::get_stage);
+    ClassDB::bind_method(D_METHOD("landmarks", "p_position"), &VividWater::landmarks);
+}
+
+void VividWater::_ready() {
+    add_to_group("water");
+    const Ref<Shader> shader = ResourceLoader::get_singleton()->load("res://resources/shaders/water.gdshader");
+    if (shader.is_null()) { VIVID_ERR("[WATER] res://resources/shaders/water.gdshader is missing"); return; }
+    material.instantiate();
+    material->set_shader(shader);
+    material->set_shader_parameter("ripples", ImageTexture::create_from_image(bake_ripples(256)));
+    material->set_render_priority(-1); // before rain, sparks and spells: they are in front of it or in it
+    for (GPUParticles3D *&m : mist) m = _make_drops(70, 2.6f, 3.2f, 0.10f, false);
+    spray = _make_drops(48, 0.8f, 0.16f, 0.65f, true);
+    for (int k = 0; k < VOICES; k++) {
+        const std::vector<int16_t> wave = vivid_water_sound::bake(4.0f + (float)k, (float)k);
+        PackedByteArray bytes;
+        bytes.resize((int64_t)(wave.size() * sizeof(int16_t)));
+        memcpy(bytes.ptrw(), wave.data(), wave.size() * sizeof(int16_t));
+        Ref<AudioStreamWAV> loop;
+        loop.instantiate();
+        loop->set_format(AudioStreamWAV::FORMAT_16_BITS);
+        loop->set_mix_rate(vivid_water_sound::RATE);
+        loop->set_data(bytes);
+        loop->set_loop_mode(AudioStreamWAV::LOOP_FORWARD);
+        loop->set_loop_end((int)wave.size());
+        voices[k].player = memnew(AudioStreamPlayer3D);
+        voices[k].player->set_stream(loop);
+        voices[k].player->set_attenuation_model(AudioStreamPlayer3D::ATTENUATION_DISABLED);
+        voices[k].player->set_attenuation_filter_db(0.0f);
+        add_child(voices[k].player);
+    }
+}
+
+GPUParticles3D *VividWater::_make_drops(int p_amount, float p_life, float p_size, float p_alpha, bool p_once) {
+    Ref<ParticleProcessMaterial> move;
+    move.instantiate();
+    move->set_emission_shape(ParticleProcessMaterial::EMISSION_SHAPE_BOX);
+    move->set_direction(Vector3(0, 1, 0));
+    move->set_spread(p_once ? 38.0f : 60.0f);
+    move->set_param_min(ParticleProcessMaterial::PARAM_INITIAL_LINEAR_VELOCITY, p_once ? 2.0f : 0.8f);
+    move->set_param_max(ParticleProcessMaterial::PARAM_INITIAL_LINEAR_VELOCITY, p_once ? 5.5f : 2.6f);
+    move->set_param_min(ParticleProcessMaterial::PARAM_SCALE, 0.5f);
+    move->set_param_max(ParticleProcessMaterial::PARAM_SCALE, 1.3f);
+    const float pull = (float)ProjectSettings::get_singleton()->get_setting("physics/3d/default_gravity");
+    move->set_gravity(Vector3(0, p_once ? -pull : -0.35f, 0));
+
+    Ref<Gradient> soft;
+    soft.instantiate();
+    soft->set_color(0, Color(1, 1, 1, 1));
+    soft->set_color(1, Color(1, 1, 1, 0));
+    Ref<GradientTexture2D> puff;
+    puff.instantiate();
+    puff->set_gradient(soft);
+    puff->set_fill(GradientTexture2D::FILL_RADIAL);
+    puff->set_fill_from(Vector2(0.5f, 0.5f));
+    puff->set_fill_to(Vector2(0.5f, 0.0f));
+    puff->set_width(32);
+    puff->set_height(32);
+    Ref<Gradient> life; // in and out, or every puff would pop
+    life.instantiate();
+    life->set_color(0, Color(1, 1, 1, p_once ? 1.0f : 0.0f));
+    life->set_color(1, Color(1, 1, 1, 0));
+    if (!p_once) life->add_point(0.25f, Color(1, 1, 1, 1));
+    Ref<GradientTexture1D> ramp;
+    ramp.instantiate();
+    ramp->set_gradient(life);
+    move->set_color_ramp(ramp);
+
+    Ref<StandardMaterial3D> look;
+    look.instantiate();
+    look->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+    look->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+    look->set_billboard_mode(BaseMaterial3D::BILLBOARD_PARTICLES);
+    look->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, true);
+    look->set_albedo(Color(0.80f, 0.86f, 0.90f, p_alpha));
+    look->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, puff);
+    Ref<QuadMesh> quad;
+    quad.instantiate();
+    quad->set_size(Vector2(p_size, p_size));
+    quad->set_material(look);
+
+    GPUParticles3D *p = memnew(GPUParticles3D);
+    p->set_amount(p_amount);
+    p->set_lifetime(p_life);
+    p->set_use_local_coordinates(false);
+    p->set_process_material(move);
+    p->set_draw_pass_mesh(0, quad);
+    p->set_visibility_aabb(AABB(Vector3(-20, -10, -20), Vector3(40, 30, 40)));
+    p->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
+    p->set_one_shot(p_once);
+    if (p_once) p->set_explosiveness_ratio(0.9f);
+    p->set_emitting(false);
+    add_child(p);
+    return p;
+}
+
+// ===== Meshes =====
+
+void VividWater::_work(void *p_userdata) {
+    Task *t = static_cast<Task *>(p_userdata);
+    VividTerrainManager *mgr = Object::cast_to<VividTerrainManager>(ObjectDB::get_instance(t->manager_id));
+    if (!mgr) { memdelete(t); return; } // only after the barrier drained; see VividVoxelJobs
+    if (!mgr->shutting_down.load()) {
+        const uint64_t t0 = vivid_prof::now_usec();
+        const bool had = t->map->has(t->ix, t->iz);
+        const vivid_hydrology::Domain &d = t->map->domain(t->ix, t->iz);
+        std::shared_ptr<const vivid_hydrology::Domain> now;
+        if (!t->edits.empty()) {
+            const auto cut = [t](float x, float z) {
+                const auto it = t->edits.find({ (int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size) });
+                if (it == t->edits.end()) return 0.0f;
+                const float h = t->biome->calculate_height(x, z);
+                return h - it->second->carve_height(x, z, h);
+            };
+            now = d.settled([t, &cut](float x, float z) { return t->biome->calculate_height(x, z) - cut(x, z); }, cut);
+        }
+        const Ref<ArrayMesh> mesh = build_water_mesh(now ? *now : d);
+        vivid_log::write_fmt(vivid_log::LEVEL_INFO,
+                             "[WATER] domain (%d, %d): %d rivers, %d lakes, %d falls%s; net %.0f ms%s, with the mesh %.0f ms on a worker",
+                             t->ix, t->iz, (int)d.chain_end.size(), (int)d.lakes.size(), (int)(now ? *now : d).falls.size(), now ? ", settled over cut land" : "", (double)d.build_ms,
+                             had ? " (earlier)" : "", (double)(vivid_prof::now_usec() - t0) / 1000.0);
+        std::lock_guard<std::mutex> lock(t->mail->mutex);
+        t->mail->letters.push_back({ t->map, t->ix, t->iz, mesh, now });
+    }
+    memdelete(t); // drops the biome reference before the barrier opens
+    mgr->jobs.background_in_flight.fetch_sub(1);
+}
+
+void VividWater::_forget() {
+    for (Basin &b : basins) if (b.mesh) b.mesh->queue_free();
+    basins.clear();
+    rings.clear();
+    rings_dirty = true;
+}
+
+void VividWater::_look_around(const Vector3 &p_eye) {
+    for (size_t i = basins.size(); i-- > 0;) {
+        if (basins[i].busy || distance_to_domain(p_eye, basins[i].ix, basins[i].iz) < KEEP) continue;
+        if (basins[i].mesh) basins[i].mesh->queue_free();
+        basins.erase(basins.begin() + (ptrdiff_t)i);
+    }
+    while (in_flight < AT_ONCE) {
+        const int cx = vivid_hydrology::Map::index(p_eye.x), cz = vivid_hydrology::Map::index(p_eye.z);
+        Basin best;
+        float nearest = SEE;
+        for (int iz = cz - 1; iz <= cz + 1; iz++) {
+            for (int ix = cx - 1; ix <= cx + 1; ix++) {
+                const float far = distance_to_domain(p_eye, ix, iz);
+                if (far >= nearest) continue;
+                bool known = false;
+                for (const Basin &b : basins) known |= b.ix == ix && b.iz == iz;
+                if (known) continue;
+                nearest = far;
+                best.ix = ix; best.iz = iz;
+            }
+        }
+        if (nearest >= SEE) return;
+        basins.push_back(best);
+        _dispatch(basins.back());
+    }
+}
+
+void VividWater::_dispatch(Basin &p_basin) {
+    p_basin.busy = true;
+    p_basin.stale = -1.0f;
+    Task *t = memnew(Task);
+    t->manager_id = terrain->get_instance_id();
+    t->biome = terrain->get_biome_data();
+    t->map = map;
+    t->ix = p_basin.ix; t->iz = p_basin.iz;
+    t->chunk_size = terrain->chunk_size;
+    t->mail = mail;
+    for (const Vector2i &c : terrain->persistence.edited_chunks_of(terrain->get_seed())) {
+        const float x = (c.x + 0.5f) * t->chunk_size, z = (c.y + 0.5f) * t->chunk_size;
+        if (vivid_hydrology::Map::index(x) != t->ix || vivid_hydrology::Map::index(z) != t->iz) continue; // a border is dry
+        const std::shared_ptr<VividVoxelEdits> e = terrain->persistence.loaded_edits_of(terrain->get_seed(), c);
+        if (!e || e->is_empty()) continue; // one not read yet says so when it is (edited)
+        auto copy = std::make_shared<VividVoxelEdits>();
+        copy->copy_from(*e);
+        t->edits[{ c.x, c.y }] = copy;
+    }
+    in_flight++;
+    terrain->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
+    WorkerThreadPool::get_singleton()->add_native_task(&VividWater::_work, t);
+}
+
+void VividWater::edited(const Vector2i &p_chunk) {
+    const float cs = (float)terrain->chunk_size;
+    const int ix = vivid_hydrology::Map::index((p_chunk.x + 0.5f) * cs), iz = vivid_hydrology::Map::index((p_chunk.y + 0.5f) * cs);
+    for (Basin &b : basins) if (b.ix == ix && b.iz == iz) b.stale = 0.0f;
+}
+
+const VividWater::Basin *VividWater::_basin_at(float p_x, float p_z) const {
+    const int ix = vivid_hydrology::Map::index(p_x), iz = vivid_hydrology::Map::index(p_z);
+    for (const Basin &b : basins) if (b.ix == ix && b.iz == iz) return &b;
+    return nullptr;
+}
+
+void VividWater::_apply_one() {
+    if (in_flight <= 0) return;
+    Mailbox::Letter letter;
+    {
+        std::lock_guard<std::mutex> lock(mail->mutex);
+        if (mail->letters.empty() || !terrain->take_turn(waited)) return;
+        letter = mail->letters.back();
+        mail->letters.pop_back();
+    }
+    in_flight--;
+    if (letter.map != map) return; // of another world
+    for (Basin &b : basins) {
+        if (b.ix != letter.ix || b.iz != letter.iz || !b.busy) continue;
+        b.ready = true;
+        b.busy = false;
+        b.now = letter.now;
+        if (b.mesh) { b.mesh->set_mesh(letter.mesh); return; }
+        if (letter.mesh.is_null()) return;
+        b.mesh = memnew(MeshInstance3D);
+        b.mesh->set_mesh(letter.mesh);
+        b.mesh->set_material_override(material);
+        b.mesh->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
+        b.mesh->set_position(Vector3((b.ix - 0.5f) * vivid_hydrology::SIZE, 0.0f, (b.iz - 0.5f) * vivid_hydrology::SIZE));
+        add_child(b.mesh);
+        return;
+    }
+}
+
+// ===== Every frame =====
+
+void VividWater::_process(double delta) {
+    if (!terrain || material.is_null() || terrain->shutting_down.load() || terrain->get_biome_data().is_null()) return;
+    VIVID_PROF_SCOPE(WATER);
+    const Camera3D *camera = get_viewport()->get_camera_3d();
+    if (!camera) return;
+    const Vector3 eye = camera->get_global_position();
+
+    const vivid_hydrology::Map *now_map = &terrain->get_biome_data()->hydrology();
+    if (now_map != map) { _forget(); map = now_map; look_timer = 0.0f; }
+    look_timer -= (float)delta;
+    if (look_timer <= 0.0f) {
+        look_timer = 0.3f;
+        _look_around(eye);
+    }
+    _apply_one();
+    for (Basin &b : basins) { // the edits of one blow come over a few frames, a digger's one after another
+        if (b.stale < 0.0f) continue;
+        b.stale += (float)delta;
+        if (b.stale > SETTLE_PAUSE && !b.busy && in_flight < AT_ONCE) _dispatch(b);
+    }
+
+    const float clock = (float)std::fmod(terrain->get_world_time(), (double)CLOCK_WRAP);
+    material->set_shader_parameter("clock", clock);
+    for (size_t i = rings.size(); i-- > 0;) {
+        const float age = clock - rings[i].born;
+        if (age < 0.0f || age > RING_LIFE) { rings.erase(rings.begin() + (ptrdiff_t)i); rings_dirty = true; }
+    }
+    if (rings_dirty) {
+        rings_dirty = false;
+        PackedVector4Array sent;
+        for (const Ring &r : rings) sent.push_back(Vector4(r.at.x, r.at.y, r.born, r.power));
+        sent.resize(16);
+        material->set_shader_parameter("rings", sent);
+        material->set_shader_parameter("ring_count", (int)rings.size());
+    }
+    mist_timer -= (float)delta;
+    if (mist_timer <= 0.0f) {
+        mist_timer = 0.5f;
+        _update_mist(eye);
+        _listen(eye);
+    }
+    _speak(eye, (float)delta);
+}
+
+void VividWater::_update_mist(const Vector3 &p_eye) {
+    struct Cloud { float far; Vector3 at; float half, size; };
+    std::vector<Cloud> list;
+    const auto add = [&](const Vector3 &p_at, float p_half, float p_size) {
+        const float far = p_eye.distance_to(p_at);
+        if (far < MIST_REACH) list.push_back({ far, p_at + Vector3(0.0f, 0.6f, 0.0f), p_half, MIN(1.0f, p_size) });
+    };
+    for (const Basin &b : basins) {
+        if (!b.ready) continue;
+        const vivid_hydrology::Domain &d = _domain(b);
+        for (const vivid_hydrology::Fall &f : d.falls)
+            if (f.top - f.foot >= MIST_DROP) add(Vector3(f.x, f.foot, f.z), f.half, (f.top - f.foot) / 12.0f);
+        for (const vivid_hydrology::Lake &l : d.lakes)
+            if (l.look.warmth > STEAM_FROM) add(Vector3(l.x, l.level, l.z), MIN(14.0f, 3.0f * std::sqrt((float)l.cells)), 0.2f);
+    }
+    std::sort(list.begin(), list.end(), [](const Cloud &a, const Cloud &b) { return a.far < b.far; });
+    // A cloud stays at its place while that one is among the nearest; a free cloud takes a new one.
+    bool taken[MISTS] = {};
+    std::vector<const Cloud *> homeless;
+    for (size_t i = 0; i < list.size() && i < (size_t)MISTS; i++) {
+        bool found = false;
+        for (int m = 0; m < MISTS && !found; m++)
+            if (!taken[m] && mist[m]->is_emitting() && mist[m]->get_global_position().distance_squared_to(list[i].at) < 0.01f) taken[m] = found = true;
+        if (!found) homeless.push_back(&list[i]);
+    }
+    for (int m = 0; m < MISTS; m++) {
+        if (taken[m]) continue;
+        if (homeless.empty()) { mist[m]->set_emitting(false); continue; }
+        const Cloud &c = *homeless.back();
+        homeless.pop_back();
+        const Ref<ParticleProcessMaterial> move = mist[m]->get_process_material();
+        move->set_emission_box_extents(Vector3(c.half, 0.4f, c.half));
+        move->set_param_max(ParticleProcessMaterial::PARAM_INITIAL_LINEAR_VELOCITY, 1.6f + 2.6f * c.size);
+        mist[m]->set_global_position(c.at);
+        mist[m]->set_amount_ratio(0.35f + 0.65f * c.size);
+        mist[m]->restart();
+        mist[m]->set_emitting(true);
+    }
+}
+
+// Which river and which fall are heard best from here; twice a second.
+void VividWater::_listen(const Vector3 &p_ear) {
+    for (Voice &v : voices) v.want = 0.0f;
+    const auto offer = [&](int p_voice, const Vector3 &p_at, float p_power, float p_reach) {
+        const float far = p_ear.distance_to(p_at) / p_reach;
+        if (far >= 1.0f) return;
+        const float loud = p_power * (1.0f - far) * (1.0f - far);
+        if (loud > voices[p_voice].want) { voices[p_voice].want = loud; voices[p_voice].at = p_at; }
+    };
+    for (const Basin &b : basins) {
+        if (!b.ready) continue;
+        const vivid_hydrology::Domain &d = _domain(b);
+        for (const vivid_hydrology::Node &n : d.nodes)
+            if (!n.frozen) offer(STREAM, Vector3(n.x, n.level, n.z), MIN(1.0f, 0.10f + 0.25f * n.speed + 0.5f * n.rough), HEAR);
+        for (const vivid_hydrology::Fall &f : d.falls) {
+            const float size = MIN(1.0f, (f.top - f.foot) / 12.0f);
+            offer(FALL, Vector3(f.x, f.foot, f.z), 0.3f + 0.7f * size, HEAR * (0.7f + 1.3f * size));
+        }
+    }
+}
+
+void VividWater::_speak(const Vector3 &p_ear, float p_delta) {
+    const bool under = at(p_ear).in;
+    for (Voice &v : voices) {
+        if (!v.player) continue;
+        v.loud = Math::move_toward(v.loud, v.want, p_delta * 0.8f);
+        if (v.loud < 0.004f) {
+            if (v.player->is_playing()) v.player->stop();
+            continue;
+        }
+        // Distance is in `loud` already; the player only gives the side it comes from.
+        const Vector3 from = v.player->is_playing() ? v.player->get_global_position().lerp(v.at, MIN(1.0f, 3.0f * p_delta)) : v.at;
+        v.player->set_global_position(from);
+        v.player->set_volume_db(20.0f * std::log10(v.loud) + (under ? -14.0f : -8.0f));
+        v.player->set_pitch_scale(under ? 0.55f : 1.0f); // muffled
+        if (!v.player->is_playing()) v.player->play();
+    }
+}
+
+// ===== For the game =====
+
+float VividWater::get_stage() const { return STAGE_MAX * flood; }
+
+void VividWater::set_flood(float p_flood, float p_raining) {
+    flood = CLAMP(p_flood, 0.0f, 1.0f);
+    if (material.is_null()) return;
+    material->set_shader_parameter("stage", get_stage());
+    material->set_shader_parameter("raining", p_raining);
+}
+
+VividWater::State VividWater::at(const Vector3 &p_position) const {
+    State s;
+    if (!terrain || terrain->get_biome_data().is_null()) return s;
+    const Ref<VividBiomeData> biome = terrain->get_biome_data();
+    const Basin *basin = _basin_at(p_position.x, p_position.z);
+    const bool cut = basin && basin->now;
+    const vivid_hydrology::Water w = cut ? basin->now->water_at(p_position.x, p_position.z) : biome->water_at(p_position.x, p_position.z);
+    if (!w.here) return s;
+    s.level = w.level + get_stage();
+    const float bed = cut ? terrain->ground_height(p_position.x, p_position.z) : biome->calculate_height(p_position.x, p_position.z);
+    if (s.level <= bed) return s; // a bank or an island
+    s.near = true;
+    s.depth = s.level - bed;
+    s.flow = Vector3(w.vx, 0.0f, w.vz);
+    s.rough = w.rough;
+    if (w.look) {
+        s.warmth = w.look->warmth;
+        s.tint = Color(w.look->r, w.look->g, w.look->b, w.look->clarity);
+    }
+    s.in = p_position.y < s.level;
+    if (s.in && p_position.y < bed - 0.6f) {
+        // Below the untouched bed: a pit dug in it is flooded, a tunnel under a sound one is dry.
+        PhysicsDirectSpaceState3D *space = get_world_3d()->get_direct_space_state();
+        s.in = space && space->intersect_ray(PhysicsRayQueryParameters3D::create(p_position,
+                Vector3(p_position.x, s.level, p_position.z), vivid_layers::TERRAIN)).is_empty();
+        s.near = s.in;
+        s.depth = s.level - p_position.y;
+    }
+    return s;
+}
+
+bool VividWater::nearest_fall(const Vector3 &p_position, float p_reach, Vector3 &r_at, float &r_drop) const {
+    bool found = false;
+    for (const Basin &b : basins) {
+        if (!b.ready) continue;
+        for (const vivid_hydrology::Fall &f : _domain(b).falls) {
+            const Vector3 at(f.x, f.foot, f.z);
+            const float far = p_position.distance_to(at);
+            if (far >= p_reach) continue;
+            p_reach = far;
+            r_at = at;
+            r_drop = f.top - f.foot;
+            found = true;
+        }
+    }
+    return found;
+}
+
+void VividWater::splash(const Vector3 &p_position, float p_power) {
+    if (!terrain) return;
+    const float clock = (float)std::fmod(terrain->get_world_time(), (double)CLOCK_WRAP);
+    if (rings.size() >= 16) rings.erase(rings.begin());
+    rings.push_back({ Vector2(p_position.x, p_position.z), clock, MIN(p_power, 3.0f) * 0.5f });
+    rings_dirty = true;
+    if (p_power < 0.3f || !spray) return;
+    const Ref<ParticleProcessMaterial> move = spray->get_process_material();
+    const float size = MIN(2.5f, p_power);
+    move->set_emission_box_extents(Vector3(0.3f, 0.05f, 0.3f) * size);
+    move->set_param_max(ParticleProcessMaterial::PARAM_INITIAL_LINEAR_VELOCITY, 2.5f + 2.5f * size);
+    spray->set_global_position(p_position);
+    spray->set_amount_ratio(MIN(1.0f, 0.3f + 0.4f * p_power));
+    spray->restart();
+    spray->set_emitting(true);
+}
+
+Dictionary VividWater::state_at(const Vector3 &p_position) const {
+    const State s = at(p_position);
+    Dictionary d;
+    d["in"] = s.in; d["near"] = s.near; d["level"] = s.level; d["depth"] = s.depth;
+    d["flow"] = s.flow; d["rough"] = s.rough; d["warmth"] = s.warmth;
+    return d;
+}
+
+Dictionary VividWater::landmarks(const Vector3 &p_position) const {
+    Dictionary out;
+    if (!terrain || terrain->get_biome_data().is_null()) return out;
+    const Basin *basin = _basin_at(p_position.x, p_position.z);
+    const vivid_hydrology::Domain &d = basin && basin->now ? *basin->now : terrain->get_biome_data()->hydrology().domain_of(p_position.x, p_position.z);
+    Array falls, lakes, rivers;
+    for (const vivid_hydrology::Fall &f : d.falls) {
+        Dictionary e;
+        e["at"] = Vector3(f.x, f.foot, f.z); e["drop"] = f.top - f.foot; e["way"] = Vector3(f.dx, 0, f.dz); e["width"] = 2.0f * f.half;
+        falls.push_back(e);
+    }
+    for (const vivid_hydrology::Lake &l : d.lakes) {
+        Dictionary e;
+        e["at"] = Vector3(l.x, l.level, l.z); e["area"] = l.cells * vivid_hydrology::CELL * vivid_hydrology::CELL;
+        e["frozen"] = l.frozen; e["closed"] = l.terminal; e["warmth"] = l.look.warmth;
+        lakes.push_back(e);
+    }
+    for (const vivid_hydrology::Segment &s : d.segments) {
+        const vivid_hydrology::Node &a = d.nodes[s.a], &b = d.nodes[s.b];
+        Dictionary e;
+        e["at"] = Vector3(a.x, a.level, a.z); e["way"] = Vector3(b.x - a.x, b.level - a.level, b.z - a.z);
+        e["width"] = 2.0f * a.half; e["depth"] = a.depth; e["speed"] = a.speed; e["frozen"] = a.frozen; e["rough"] = a.rough; e["chain"] = s.chain;
+        rivers.push_back(e);
+    }
+    out["falls"] = falls; out["lakes"] = lakes; out["rivers"] = rivers;
+    return out;
+}

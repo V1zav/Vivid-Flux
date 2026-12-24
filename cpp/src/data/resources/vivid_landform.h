@@ -13,6 +13,8 @@
 //   regions — warped Voronoi cells; a cell's landform comes from a low-discrepancy sequence, so
 //             shares hold exactly and neighbours differ. Heights blend across cell borders.
 
+#include <cstdint>
+
 namespace vivid_landform {
 
 enum Kind {
@@ -53,6 +55,7 @@ struct Params {
     float basalt_height = 9.0f;
     float glacier_depth = 7.0f;
     float facets_height = 14.0f;
+    float water = 1.0f; // rain of the world, 0 is a dry one (vivid_hydrology)
 
     // Derived by prepare_relief() / prepare_regions().
     float edge_hills = 0.0f;
@@ -63,7 +66,7 @@ struct Params {
 
 // Bump whenever the same Params would give a different surface: it is part of the world hash, so
 // saved height caches of older worlds are recomputed instead of loaded (GEN-VERSION).
-constexpr int GENERATOR_VERSION = 5;
+constexpr int GENERATOR_VERSION = 6;
 
 // Call after changing the seed or a relief share; a few ms (samples the relief field).
 void prepare_relief(Params &p);
@@ -91,6 +94,25 @@ struct Cover {
     float dust = 0.0f;
 };
 Cover cover_at(const Params &p, float x, float z);
+
+// CLIMATE: temperature of the world (seed), of the place (a slow field, the landform) and of the
+// height. A real lapse of 6.5 degrees per kilometre would be nothing on 60 m mountains, so it is
+// steeper here: LAPSE puts the frost line near the lasting snow of terrain.gdshader.
+constexpr float CLIMATE_LAPSE = 0.35f;  // degrees per metre
+constexpr float CLIMATE_GROUND = 4.0f;  // the height the base temperature is given for
+// What a landform adds to it, by the cover weights the terrain shader has (basalt, ice, crystal, dust).
+constexpr float CLIMATE_COVER[4] = { 12.0f, -17.0f, -2.0f, 6.0f };
+constexpr float LASTING_FROST = -3.0f; // mean temperature under which snow stays the year round
+inline float snow_line(float p_base) { return CLIMATE_GROUND + (p_base - LASTING_FROST) / CLIMATE_LAPSE; }
+struct Climate {
+    float temperature = 10.0f; // degrees
+    float humidity = 0.5f;     // 0 desert .. 1 marsh: share of the weather fronts that bring rain
+};
+float climate_base(const Params &p, float x, float z); // world and place, no landform, no height
+Climate climate_at(const Params &p, float x, float z, float y);
+
+// Smooth noise, about -1..1, for whoever shapes the land with the same functions.
+float noise2(float x, float z, uint32_t seed);
 
 // p_base: the biome's rolling noise at this point, -1..1.
 float height_at(const Params &p, float x, float z, float p_base);

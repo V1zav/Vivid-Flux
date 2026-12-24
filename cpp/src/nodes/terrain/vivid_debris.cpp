@@ -4,6 +4,7 @@
 #include "vivid_surface_nets_mesher.h"
 #include "vivid_terrain_chunk.h"
 #include "vivid_terrain_manager.h"
+#include "../../core/vivid_fluid.h"
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_physics_layers.h"
 #include "../../core/vivid_profiler.h"
@@ -2611,6 +2612,26 @@ Vector3 VividDebris::_pull_on(const Piece &p_piece, const RigidBody3D *p_body) c
     return usual.lerp(told, MIN(1.0f, inside));
 }
 
+// WATER: what water adds to the acceleration of a piece, taken for a ball of the same volume; r_damp
+// is the linear damping its drag amounts to at this speed. Ice floats, rock sinks.
+Vector3 VividDebris::_in_water(Piece &p_piece, const Vector3 &p_at, const Vector3 &p_pull, const Vector3 &p_velocity, float &r_damp) {
+    r_damp = 0.0f;
+    const bool was = p_piece.wet;
+    p_piece.wet = p_piece.afloat = false;
+    if (!manager->water) return Vector3();
+    const VividWater::State water = manager->water->at(p_at);
+    if (!water.near) return Vector3();
+    const float radius = 0.62f * std::cbrt((float)p_piece.samples), density = p_piece.unit_mass / 1000.0f;
+    const float sunk = vivid_fluid::sunk(water.level, p_at.y - radius, 2.0f * radius);
+    if (sunk <= 0.0f) return Vector3();
+    p_piece.wet = true;
+    p_piece.afloat = density < 1.0f;
+    const float speed = p_velocity.length();
+    if (!was && speed > 2.0f) manager->water->splash(Vector3(p_at.x, water.level, p_at.z), CLAMP(radius * speed / 6.0f, 0.3f, 5.0f));
+    r_damp = vivid_fluid::ball_drag(radius, density) * sunk * (p_velocity - water.flow).length() + (p_piece.afloat ? 0.8f * sunk : 0.0f); // waves carry its bobbing away
+    return -p_pull * (sunk / density) + water.flow * r_damp;
+}
+
 void VividDebris::_step_blocks(int p_ticks) {
     blocks_due = MIN(blocks_due + p_ticks, BLOCKS_CATCH_UP);
     if (blocks_job || blocks_due <= 0) return;
@@ -2622,6 +2643,9 @@ void VividDebris::_step_blocks(int p_ticks) {
         p.block.fixed = !p.released || p.settled;
         if (p.block.fixed) continue; // `at` is never read back from the engine: it answers with the step before
         p.block.pull = _pull_on(p, body) * p.gravity_scale;
+        float damp;
+        const Vector3 lift = _in_water(p, p.block.at.origin, p.block.pull, p.block.v, damp);
+        p.block.pull += lift - p.block.v * MIN(damp, 8.0f);
         awake.push_back(&p);
     }
     if (awake.empty()) { blocks_due = 0; return; }
@@ -2846,6 +2870,17 @@ void VividDebris::process(double delta) {
             if (p.shape) _smooth(p, body, stepped, blocks_fraction, blocks_passed);
             else _smooth(p, body, stepped, fraction, passed);
             p.dent_pause -= (float)delta;
+            if (new_tick && !p.shape && ((tick + i) % 4 == 0 || p.wet)) {
+                const bool was = p.wet;
+                float damp;
+                const Vector3 lift = _in_water(p, body->get_global_position(), body->get_gravity() * p.gravity_scale, body->get_linear_velocity(), damp);
+                if (p.wet || was) {
+                    body->set_constant_force(lift * body->get_mass());
+                    body->set_linear_damp(p.wet ? damp : (std::abs(p.gravity_scale) < 0.01f ? 0.6f : 0.0f));
+                    body->set_angular_damp(p.wet ? 1.0f : (std::abs(p.gravity_scale) < 0.01f ? 0.6f : 0.0f));
+                    body->set_can_sleep(!p.afloat); // the current moves it on
+                }
+            }
             if (new_tick && !p.shape && (tick + i) % 6 == 0 && _in_block(body->get_global_position())) p.lost = true; // ground to dust
             const bool driven = new_tick && !p.shape && (tick + i) % 6 == 0 && _in_ground(body);
             if (stepped) {
@@ -2928,7 +2963,7 @@ void VividDebris::process(double delta) {
             const bool slow = stays || (p.shape ? p.block.v.length() + p.block.w.length() * p.radius < MAX(p.spec.merges ? 4.0f : 1.0f, CLAMP(p.restless / BLOCK_PATIENCE, 1.0f, 3.0f)) * BLOCK_STILL && p.block.crushed <= CRUSH_TOLD
                                       : body->get_linear_velocity().length() < SETTLE_SPEED * ease && body->get_angular_velocity().length() < SETTLE_SPIN * ease);
             // A piece that floats is free to be pushed; one that only just began to fall is slow too.
-            p.still = slow && (stays || p.slack == Vector3()) && p.stir <= 0.0f && p.gravity_scale > 0.0f ? p.still + (float)delta : 0.0f;
+            p.still = slow && (stays || p.slack == Vector3()) && p.stir <= 0.0f && p.gravity_scale > 0.0f && !p.afloat ? p.still + (float)delta : 0.0f;
             if (p.still == 0.0f) p.props.clear();
             else if (stepped && p.props.empty() && p.still > SETTLE_SECONDS / 4.0f) _note_props(p, body);
             if ((!p.shape && body->is_sleeping()) || (p.still > SETTLE_SECONDS / (p.spec.merges ? 3.0f : 1.0f) && !p.props.empty()) || driven) {

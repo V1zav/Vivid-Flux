@@ -17,6 +17,10 @@
 #include "../nodes/magic/vivid_beam_optics.h"
 #include "../data/resources/vivid_landform.h"
 #include "../nodes/world/vivid_weather.h"
+#include "../nodes/world/vivid_water_mesh.h"
+#include "../nodes/world/vivid_water_sound.h"
+#include "../core/vivid_fluid.h"
+#include "../data/resources/vivid_hydrology.h"
 #include "../data/elements/vivid_spell_filter.h"
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
@@ -30,6 +34,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -1209,6 +1214,175 @@ void test_weather_schedule() {
     check(VividWeather::kind_at(3715, 10.0, 180.0f, 1.0f, 0.0f) == VividWeather::CLEAR, "weather.starts_clear");
 }
 
+// WATER: what must hold for any world, on two seeds and two domains.
+void test_hydrology() {
+    using namespace vivid_hydrology;
+    check(std::abs(river_width(4.0f * RIVER_FROM) / river_width(RIVER_FROM) - 2.0f) < 0.01f &&
+          std::abs(river_depth(4.0f * RIVER_FROM) / river_depth(RIVER_FROM) - std::pow(4.0f, 0.4f)) < 0.01f, "water.hydraulic_geometry");
+    check(std::abs(river_speed(1.0f, 0.0081f) - 2.0f) < 0.01f, "water.manning"); // 1 * 0.09 / 0.045
+    for (const int seed : { 3715, 424242 }) {
+        vivid_landform::Params p;
+        p.seed = seed;
+        const auto land = [p](float x, float z) { return vivid_landform::height_at(p, x, z, 0.0f); };
+        const Map map(p, land), again(p, land);
+        char buf[160];
+        for (const int ix : { 0, 1 }) {
+            const Domain &d = map.domain(ix, -ix), &e = again.domain(ix, -ix);
+            std::snprintf(buf, sizeof(buf), "seed %d domain %d: rain %.0f, reached the lowest lake %.0f", seed, ix, d.rain, d.drained);
+            check(d.rain > 1000.0f && std::abs(d.rain - d.drained) < 1e-3f * d.rain, "water.no_drop_lost", buf);
+            float climb = 0.0f;
+            for (const Segment &g : d.segments) climb = std::max(climb, d.nodes[(size_t)g.b].level - d.nodes[(size_t)g.a].level);
+            std::snprintf(buf, sizeof(buf), "%d segments, worst climb %.3f m", (int)d.segments.size(), climb);
+            check(climb < 1e-3f, "water.runs_down", buf);
+            bool same = d.nodes.size() == e.nodes.size() && d.lakes.size() == e.lakes.size();
+            for (size_t i = 0; same && i < d.nodes.size(); i++) same = d.nodes[i].level == e.nodes[i].level && d.nodes[i].x == e.nodes[i].x;
+            check(same, "water.same_every_time");
+            // At a border the land is untouched and dry, so two domains agree without asking each other.
+            bool untouched = true;
+            for (float along = 0.0f; along < SIZE; along += 7.0f)
+                for (const float in : { 0.01f, 12.0f, SIZE - 12.0f }) {
+                    for (const bool turned : { false, true }) {
+                        const float x = d.x0 + (turned ? in : along), z = d.z0 + (turned ? along : in), h = land(x, z);
+                        untouched = untouched && d.carve(x, z, h, 0.0f) == h && !d.water_at(x, z).here;
+                    }
+                }
+            check(untouched, "water.border_untouched");
+            // Water is held: beside a wet point the ground stands over the level or is wet as well.
+            int wet = 0, open = 0;
+            for (float z = d.z0; z < d.z0 + SIZE; z += 4.0f)
+                for (float x = d.x0; x < d.x0 + SIZE; x += 4.0f) {
+                    const Water w = d.water_at(x, z);
+                    if (!w.here || w.fall || w.level <= d.carve(x, z, land(x, z), 0.0f)) continue;
+                    wet++;
+                    for (const auto &[ox, oz] : { std::pair<float, float>{ 2.0f, 0.0f }, { -2.0f, 0.0f }, { 0.0f, 2.0f }, { 0.0f, -2.0f } }) {
+                        const Water n = d.water_at(x + ox, z + oz);
+                        if (!n.here && d.carve(x + ox, z + oz, land(x + ox, z + oz), 0.0f) < w.level - 0.05f) { open++; break; }
+                    }
+                }
+            std::snprintf(buf, sizeof(buf), "%d wet points of 4 m, %d stand open", wet, open);
+            check(wet > 500 && open * 200 < wet, "water.held_by_banks", buf);
+        }
+        bool dry = true;
+        for (float a = 0.0f; a < 6.28f; a += 0.2f)
+            for (const float r : { 0.0f, 10.0f, 25.0f, 40.0f }) dry = dry && !map.domain(0, 0).water_at(r * std::cos(a), r * std::sin(a)).here;
+        check(dry, "water.arrival_is_dry");
+    }
+}
+
+// WATER-SETTLES: the land is cut, the answer is known.
+void test_water_settles() {
+    using namespace vivid_hydrology;
+    using Field = std::function<float(float, float)>;
+    vivid_landform::Params p;
+    p.seed = 3715;
+    const Map map(p, [p](float x, float z) { return vivid_landform::height_at(p, x, z, 0.0f); });
+    const Domain &d = map.domain(0, 0);
+    const Field land = [&](float x, float z) { return map.carve(x, z, vivid_landform::height_at(p, x, z, 0.0f)); };
+    const auto settle = [&](const Field &p_cut) { return d.settled([&](float x, float z) { return land(x, z) - p_cut(x, z); }, p_cut); };
+    char buf[128];
+    check(!settle([](float, float) { return 0.0f; }), "water.settles_nothing_cut");
+
+    // A stretch of river away from lakes, with the widest channel: its middle node.
+    int from = 0, on = -1, chain_from = 0, chain_to = 0;
+    for (const int end : d.chain_end) {
+        for (int q = from + 8; q < end - 8; q++) {
+            const vivid_hydrology::Node &n = d.nodes[(size_t)d.segments[(size_t)q].a];
+            if (n.frozen || d.lake[(size_t)((int)((n.z - d.z0) / CELL) * NODES + (int)((n.x - d.x0) / CELL))]) continue;
+            if (on < 0 || n.half > d.nodes[(size_t)on].half) { on = d.segments[(size_t)q].a; chain_from = from; chain_to = end; }
+        }
+        from = end;
+    }
+    check(on >= 0, "water.settles_found_a_river");
+    if (on < 0) return;
+    const vivid_hydrology::Node &n = d.nodes[(size_t)on];
+    const auto within = [&](float x, float z, float r) { return std::hypot(x - n.x, z - n.z) < r; };
+
+    const std::shared_ptr<Domain> slice = settle([&](float x, float z) { return within(x, z, 40.0f) ? 6.0f : 0.0f; });
+    float climb = 0.0f, rise = 0.0f;
+    if (slice) {
+        for (int q = chain_from; q < chain_to; q++) climb = std::max(climb, slice->nodes[(size_t)slice->segments[(size_t)q].b].level - slice->nodes[(size_t)slice->segments[(size_t)q].a].level);
+        for (size_t i = 0; i < d.nodes.size(); i++) rise = std::max(rise, slice->nodes[i].level - d.nodes[i].level);
+    }
+    // It cannot sink under the river below the cut, or it would be a pond that overflows.
+    std::snprintf(buf, sizeof(buf), "%.2f m lower, climbs %.3f, falls %d -> %d", slice ? n.level - slice->nodes[(size_t)on].level : 0.0f, climb, (int)d.falls.size(), slice ? (int)slice->falls.size() : 0);
+    check(slice && climb < 1e-3f && rise < 1e-3f, "water.settles_never_climbs", buf);
+    const std::shared_ptr<Domain> all = settle([&](float, float) { return 6.0f; });
+    check(all && std::abs(n.level - all->nodes[(size_t)on].level - 6.0f) < 0.6f, "water.settles_with_its_bed");
+    const std::shared_ptr<Domain> pit = settle([&](float x, float z) { return within(x, z, 3.0f) ? 5.0f : 0.0f; });
+    const float sunk = pit ? n.level - pit->nodes[(size_t)on].level : 0.0f;
+    std::snprintf(buf, sizeof(buf), "%.2f m lower over a pit of 5 m", sunk);
+    check(sunk < 1.5f, "water.settles_pit_stays_full", buf);
+
+    // A trench 3 m under the level, from a lake to the nearest ground that is lower.
+    for (size_t k = 0; k < d.lakes.size(); k++) {
+        const Lake &l = d.lakes[k];
+        if (l.frozen || l.terminal || l.level - land(l.x, l.z) < 3.8f) continue;
+        for (float a = 0.0f; a < 6.2f; a += 0.4f) {
+            const float dx = std::cos(a), dz = std::sin(a);
+            float out = 0.0f;
+            for (float r = 20.0f; r < 160.0f && out == 0.0f; r += 4.0f) if (land(l.x + dx * r, l.z + dz * r) < l.level - 4.0f && !d.water_at(l.x + dx * r, l.z + dz * r).here) out = r;
+            if (out == 0.0f || std::abs(l.x + dx * out - d.x0 - 0.5f * SIZE) > 0.45f * SIZE || std::abs(l.z + dz * out - d.z0 - 0.5f * SIZE) > 0.45f * SIZE) continue;
+            const std::shared_ptr<Domain> open = settle([&](float x, float z) {
+                const float r = (x - l.x) * dx + (z - l.z) * dz, side = std::abs((x - l.x) * dz - (z - l.z) * dx);
+                return r > 0.0f && r < out + 8.0f && side < 9.0f ? std::max(0.0f, land(x, z) - (l.level - 3.0f)) : 0.0f;
+            });
+            const float drop = open ? l.level - open->lakes[k].level : 0.0f;
+            std::snprintf(buf, sizeof(buf), "lake %d is %.2f m lower through a trench of 3 m", (int)k, drop);
+            check(std::abs(drop - 3.0f) < 0.3f, "water.settles_lake_runs_out", buf);
+            return;
+        }
+    }
+    check(false, "water.settles_lake_runs_out", "no lake to try");
+}
+
+// Bodies in water against Archimedes and the terminal speed; what falls by the temperature.
+void test_water_bodies() {
+    using namespace vivid_fluid;
+    const float g = 9.8f, dt = 1.0f / 60.0f;
+    for (const float density : { 0.917f, 0.5f }) { // an ice cube shows a twelfth
+        float y = 0.0f, v = 0.0f; // sole of a 2 m body, level at 0
+        for (int i = 0; i < 3600; i++) {
+            const float under = sunk(0.0f, y, 2.0f);
+            v = drag(v + (lift(g, under, density) - g) * dt, 2.0f * under + 0.5f, dt);
+            y += v * dt;
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "density %.3f floats %.3f under", density, sunk(0.0f, y, 2.0f));
+        check(std::abs(sunk(0.0f, y, 2.0f) - density) < 0.02f, "water.floats_by_density", buf);
+    }
+    const float density = 2.6f, k = ball_drag(0.5f, density);
+    float v = 0.0f;
+    for (int i = 0; i < 1200; i++) v = drag(v + (lift(g, 1.0f, density) - g) * dt, k, dt);
+    const float terminal = std::sqrt(g * (1.0f - 1.0f / density) / k);
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%.2f m/s, by formula %.2f", -v, terminal);
+    check(std::abs(-v - terminal) < 0.05f * terminal, "water.stone_sinks_at_its_speed", buf);
+    check(drag(100.0f, 50.0f, 1.0f) > 0.0f && drag(-100.0f, 50.0f, 1.0f) < 0.0f, "water.drag_never_turns_back");
+
+    using W = VividWeather;
+    check(W::fall_at(W::RAIN, 10.0f, 0.6f, 0.5f, W::CLEAR) == W::RAIN && W::fall_at(W::RAIN, -4.0f, 0.6f, 0.5f, W::CLEAR) == W::SNOW &&
+          W::fall_at(W::SNOW, 8.0f, 0.6f, 0.5f, W::CLEAR) == W::RAIN && W::fall_at(W::CLEAR, -9.0f, 1.0f, 0.0f, W::CLEAR) == W::CLEAR, "weather.kind_by_temperature");
+    check(W::fall_at(W::RAIN, 20.0f, 0.1f, 0.5f, W::CLEAR) == W::CLEAR, "weather.desert_stays_dry");
+    check(W::fall_at(W::RAIN, 1.0f, 0.6f, 0.0f, W::SNOW) == W::SNOW && W::fall_at(W::RAIN, 0.0f, 0.6f, 0.0f, W::RAIN) == W::RAIN, "weather.border_does_not_flicker");
+    vivid_landform::Params p;
+    const float low = vivid_landform::climate_at(p, 90.0f, 40.0f, 5.0f).temperature, high = vivid_landform::climate_at(p, 90.0f, 40.0f, 45.0f).temperature;
+    check(std::abs(low - high - 40.0f * vivid_landform::CLIMATE_LAPSE) < 0.01f, "weather.colder_with_height");
+
+    const PackedByteArray hollows = bake_hollows(128)->get_data();
+    int flooded = 0;
+    for (int i = 0; i < 128 * 128; i++) flooded += hollows[i] < 77; // 0.3 of 255
+    check(std::abs(flooded - 0.3f * 128 * 128) < 0.02f * 128 * 128, "water.puddles_take_their_share");
+
+    const std::vector<int16_t> wave = vivid_water_sound::bake(1.0f, 0.0f);
+    double sum = 0.0, step = 0.0;
+    for (size_t i = 1; i < wave.size(); i++) {
+        sum += (double)wave[i] * wave[i];
+        step = std::max(step, std::abs((double)wave[i] - wave[i - 1]));
+    }
+    std::snprintf(buf, sizeof(buf), "loudness %.3f, seam %d of %.0f", std::sqrt(sum / (double)wave.size()) / 32768.0, std::abs(wave.front() - wave.back()), step);
+    check(std::abs(vivid_water_sound::minnaert(0.003f) - 1000.0f) < 1.0f && std::abs(wave.front() - wave.back()) <= step, "water.sound_has_no_seam", buf);
+}
+
 } // namespace
 
 int VividSelfTest::run() {
@@ -1232,6 +1406,9 @@ int VividSelfTest::run() {
     test_landform_shares();
     test_landform_walls();
     test_weather_schedule();
+    test_hydrology();
+    test_water_settles();
+    test_water_bodies();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);
     return g_failures;

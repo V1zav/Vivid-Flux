@@ -1,0 +1,179 @@
+shader_type spatial;
+// Поверхность воды: реки, озёра, водопады одним мешем на бассейн (VividWater). Рисуется после непрозрачного:
+// дно, преломление и отражения берутся из кадра, свет в толще гаснет по Бугеру — Ламберту — Беру.
+render_mode cull_disabled, depth_draw_always;
+
+uniform sampler2D screen_texture : hint_screen_texture, repeat_disable, filter_linear;
+uniform sampler2D depth_texture : hint_depth_texture, repeat_disable, filter_nearest;
+uniform sampler2D ripples : repeat_enable, filter_linear_mipmap_anisotropic; // RG наклон, B высота, A пена
+
+uniform float clock = 0.0;            // время мира: остановленные часы останавливают и воду
+uniform vec2 wind = vec2(0.5, 0.2);   // м/с у самой воды
+uniform float raining : hint_range(0.0, 1.0) = 0.0;
+uniform float stage = 0.0;            // насколько дождь поднял воду, м
+uniform vec4 rings[16];               // x, z, время рождения, сила
+uniform int ring_count = 0;
+uniform vec3 absorb = vec3(0.42, 0.13, 0.095); // 1/м для чистой воды; завышено, чтобы цвет был виден на 1–3 м
+uniform float reflections : hint_range(0.0, 1.0) = 1.0;
+
+varying vec3 world;
+varying vec3 base_normal;
+varying vec4 info; // поперёк, вдоль (м), водопад, белая вода
+
+void vertex() {
+    world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+    base_normal = NORMAL;
+    info = CUSTOM0;
+    float far = distance(world, CAMERA_POSITION_WORLD);
+    // Вдали земля рисуется грубее и вылезает из русла: вода поднимается ей навстречу.
+    float lift = stage + clamp((far - 50.0) * 0.0035, 0.0, 1.6) * (1.0 - info.z);
+    VERTEX.y += lift;
+    world.y += lift;
+}
+
+vec3 to_view(vec2 p_uv, float p_depth, mat4 p_inv) {
+    vec4 v = p_inv * vec4(p_uv * 2.0 - 1.0, p_depth, 1.0);
+    return v.xyz / v.w;
+}
+
+// Две фазы карты течения: узор сносит, и пока один слой гаснет, другой начинает заново
+// (Vlachos, Valve 2010; Flick, Catlike Coding).
+vec4 drift(vec2 p_at, vec2 p_flow, float p_scale, float p_period) {
+    float beat = clock / p_period + texture(ripples, p_at * 0.021).b;
+    float a = fract(beat), b = fract(beat + 0.5);
+    vec4 first = texture(ripples, (p_at - p_flow * a * p_period) * p_scale);
+    vec4 second = texture(ripples, (p_at - p_flow * b * p_period) * p_scale + 0.37);
+    return mix(second, first, 1.0 - abs(1.0 - 2.0 * a));
+}
+
+// Круги от капель (Lagarde, Water drop 2b): в каждой клетке своя капля, кольцо расходится и гаснет.
+vec2 drops(vec2 p_at, float p_time) {
+    vec2 cell = floor(p_at), f = fract(p_at) - 0.5;
+    vec3 h = fract(sin(vec3(dot(cell, vec2(127.1, 311.7)), dot(cell, vec2(269.5, 183.3)), dot(cell, vec2(419.2, 371.9)))) * 43758.5453);
+    float t = fract(p_time + h.z);
+    vec2 d = f - (h.xy - 0.5) * 0.5;
+    float r = length(d) * 4.0;
+    float wave = clamp((t - 1.0 + (1.0 - r)) * 9.0 + 3.0, 0.0, 3.0);
+    float ring = sin(clamp((t - r) * 9.0, 0.0, 3.0) * 3.14159) * max(0.0, 1.0 - t) * step(r, 1.0);
+    return d / max(0.02, length(d)) * ring * step(0.0, wave);
+}
+
+void fragment() {
+    vec3 ray = normalize(world - CAMERA_POSITION_WORLD);
+    float far = distance(world, CAMERA_POSITION_WORLD);
+    float fall = smoothstep(0.35, 0.9, info.z);
+    float still = UV2.y;
+    float white = info.w;
+    float speed = length(UV);
+
+    // --- рябь ---
+    vec2 flow = UV + wind * mix(0.12, 0.35, still);
+    vec4 fine = drift(world.xz, flow, 0.16, 1.3);
+    vec4 broad = drift(world.xz * vec2(0.96, 1.04), flow * 0.8, 0.043, 2.6);
+    vec2 slope = (fine.rg - 0.5) * 1.1 + (broad.rg - 0.5) * 1.4;
+    float strength = mix(0.16 + 0.16 * min(speed, 3.0) + 0.5 * white, 0.13 + 0.05 * length(wind), still);
+    strength *= 1.0 / (1.0 + far * 0.006);
+    slope *= strength;
+    if (far < 45.0) {
+        float near = 1.0 - smoothstep(25.0, 45.0, far);
+        if (raining > 0.01) slope += (drops(world.xz * 1.7, clock * 1.3) + drops(world.xz * 2.3 + 7.3, clock * 1.1 + 0.4)) * raining * near * 0.35;
+        for (int i = 0; i < ring_count; i++) {
+            float age = clock - rings[i].z;
+            vec2 d = world.xz - rings[i].xy;
+            float r = length(d);
+            float front = r - age * 1.5; // скорость волны около метра длиной
+            float shape = exp(-front * front * 3.0) * exp(-age * 1.1) * rings[i].w / (0.6 + r * 0.6);
+            slope += d / max(r, 0.05) * cos(front * 7.0) * shape * near;
+        }
+    }
+    vec3 n = normalize(base_normal + vec3(slope.x, 0.0, slope.y));
+    if (!FRONT_FACING) n = -n;
+    NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
+
+    // --- что видно сквозь воду ---
+    float along = length(VERTEX) / max(0.001, -VERTEX.z);
+    float raw = textureLod(depth_texture, SCREEN_UV, 0.0).r;
+    float under = max(0.0, (VERTEX.z - to_view(SCREEN_UV, raw, INV_PROJECTION_MATRIX).z) * along);
+    float depth = under * max(0.08, abs(ray.y)); // до дна по вертикали
+    vec2 bent = SCREEN_UV + slope * vec2(1.0, -1.0) * 0.35 * min(1.0, under) / (1.0 + far * 0.12);
+    float bent_raw = textureLod(depth_texture, bent, 0.0).r;
+    float bent_under = (VERTEX.z - to_view(bent, bent_raw, INV_PROJECTION_MATRIX).z) * along;
+    if (bent_under > 0.0) under = bent_under; // иначе в воду попал бы берег перед ней
+    else bent = SCREEN_UV;
+    vec3 bed = textureLod(screen_texture, bent, 0.0).rgb;
+
+    float clarity = max(0.12, COLOR.a);
+    vec3 look = COLOR.rgb * 0.5;
+    vec3 sigma = absorb / clarity + vec3(0.30) * (1.0 / clarity - 1.0);
+    vec3 pass = exp(-sigma * under);
+
+    // --- пена ---
+    float foam_map = mix(drift(world.xz, UV, 0.22, 1.1).a, drift(world.xz, UV, 0.09, 1.9).a, 0.4);
+    float shore = (1.0 - smoothstep(0.0, 0.10 + 0.22 * min(1.0, speed * 0.5 + white), depth)) * (0.25 + 0.75 * min(1.0, speed * 0.6 + white));
+    float want = max(white * 0.95, shore);
+    float foam = smoothstep(1.02 - want, 1.32 - want * 0.75, foam_map + 0.12) * step(0.02, want);
+    if (fall > 0.0) {
+        // Струи: узор тянется вдоль падения и летит вместе с водой.
+        vec2 p = vec2(info.x * 0.33, (info.y - clock * 7.0) * 0.045);
+        float jets = texture(ripples, p).b * 0.6 + texture(ripples, p * vec2(2.3, 1.7) + 0.4).b * 0.4;
+        foam = mix(foam, smoothstep(0.34, 0.80, jets + 0.08 * fall), fall);
+        // Края рвутся на отдельные струи.
+        if (abs(UV2.x) + (jets - 0.5) * 1.3 * fall > 1.0 - 0.10 * fall) discard;
+    }
+    foam *= 1.0 / (1.0 + far * 0.0012);
+
+    // --- отражение ---
+    float facing = clamp(dot(-ray, n), 0.0, 1.0);
+    float fresnel = 0.02 + 0.98 * pow(1.0 - facing, 5.0);
+    vec3 mirrored = vec3(0.0);
+    float hit = 0.0;
+    if (FRONT_FACING && reflections > 0.0 && fresnel > 0.035 && fall < 0.5 && far < 120.0) {
+        vec3 calm = normalize(mix(base_normal, n, 0.45));
+        vec3 way = reflect(normalize(VERTEX), normalize((VIEW_MATRIX * vec4(calm, 0.0)).xyz));
+        float grain = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
+        float stride = 0.5 + far * 0.02;
+        float gone = stride * (0.4 + grain);
+        vec3 last = VERTEX;
+        for (int i = 0; i < 18; i++) {
+            vec3 p = VERTEX + way * gone;
+            if (p.z > -0.1) break;
+            vec4 c = PROJECTION_MATRIX * vec4(p, 1.0);
+            vec2 uv = c.xy / c.w * 0.5 + 0.5;
+            if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+            float z = to_view(uv, textureLod(depth_texture, uv, 0.0).r, INV_PROJECTION_MATRIX).z;
+            if (z > p.z) { // луч ушёл за что-то
+                if (z - p.z < stride * 1.6 + 1.5) {
+                    vec3 a = last, b = p;
+                    for (int k = 0; k < 4; k++) {
+                        vec3 m = (a + b) * 0.5;
+                        vec4 mc = PROJECTION_MATRIX * vec4(m, 1.0);
+                        uv = mc.xy / mc.w * 0.5 + 0.5;
+                        if (to_view(uv, textureLod(depth_texture, uv, 0.0).r, INV_PROJECTION_MATRIX).z > m.z) b = m; else a = m;
+                    }
+                    vec2 edge = smoothstep(vec2(0.0), vec2(0.2, 0.1), uv) * smoothstep(vec2(0.0), vec2(0.2, 0.1), 1.0 - uv);
+                    // Гаснет с дальностью: резкий конец лучей виден на озере ровной чертой.
+                    hit = edge.x * edge.y * reflections * (1.0 - smoothstep(35.0, 120.0, far)) * (1.0 - smoothstep(9.0, 17.0, float(i)));
+                    mirrored = textureLod(screen_texture, uv, 0.0).rgb;
+                }
+                break;
+            }
+            last = p;
+            stride *= 1.32;
+            gone += stride;
+        }
+    }
+
+    if (FRONT_FACING) {
+        ALBEDO = mix(look * (1.0 - pass) * 0.62, vec3(0.80, 0.84, 0.86), foam);
+        EMISSION = mix(bed * pass * (1.0 - fresnel), vec3(0.0), foam) + mirrored * fresnel * hit * (1.0 - foam);
+        ROUGHNESS = mix(0.06 + min(0.25, far * 0.0008) + 0.2 * raining * still, 0.85, foam);
+        SPECULAR = 0.5 * (1.0 - hit * 0.9) * (1.0 - 0.7 * foam);
+    } else {
+        // Из-под воды: через круг Снеллиуса видно небо, дальше — зеркало толщи (критический угол 48.6°).
+        float window = smoothstep(0.62, 0.72, abs(dot(ray, n)));
+        ALBEDO = mix(look, vec3(0.8), foam * 0.5);
+        EMISSION = bed * window * 0.85 * (1.0 - foam * 0.6);
+        ROUGHNESS = 0.5;
+        SPECULAR = 0.0;
+    }
+}

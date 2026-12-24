@@ -56,20 +56,30 @@ void VividMinimap::_build(void *p_userdata) {
         PackedByteArray out;
         out.resize(PIXELS * PIXELS * 3);
         uint8_t *px = out.ptrw();
+        const float snow_from = vivid_landform::snow_line(t->biome->climate_base(t->centre.x, t->centre.y));
         const Vector3 sun = Vector3(-0.5f, 0.75f, -0.45f).normalized();
         for (int j = 0; j < PIXELS; j++) {
             for (int i = 0; i < PIXELS; i++) {
                 const float here = h[(size_t)j * M + i];
                 const float dx = here - h[(size_t)j * M + i + 1], dz = here - h[(size_t)(j + 1) * M + i];
                 const Vector3 n = Vector3(dx, METRES_PER_PIXEL, dz).normalized();
-                const Color &k = c[j * PIXELS + i]; // basalt, ice, crystal, dust
+                const Color &mix = c[j * PIXELS + i]; // see VividBiomeData::cover_colors
+                const float sand = MIN(MIN(mix.r, mix.g), MIN(mix.b, mix.a));
+                const Color k = (mix - Color(sand, sand, sand, sand)) / MAX(0.05f, 1.0f - sand); // basalt, ice, crystal, dust
                 Color ground = Color(0.27f, 0.38f, 0.17f).lerp(Color(0.42f, 0.38f, 0.33f), CLAMP((0.9f - n.y) * 6.0f, 0.0f, 1.0f));
-                ground = ground.lerp(Color(0.92f, 0.94f, 0.97f), CLAMP((here - 32.0f) / 8.0f, 0.0f, 1.0f)); // lasting snow
+                ground = ground.lerp(Color(0.92f, 0.94f, 0.97f), CLAMP((here - snow_from) / 8.0f, 0.0f, 1.0f)); // lasting snow
                 ground = ground.lerp(Color(0.20f, 0.19f, 0.21f), k.r).lerp(Color(0.62f, 0.80f, 0.90f), k.g)
-                               .lerp(Color(0.62f, 0.45f, 0.78f), k.b).lerp(Color(0.66f, 0.50f, 0.33f), k.a);
+                               .lerp(Color(0.62f, 0.45f, 0.78f), k.b).lerp(Color(0.66f, 0.50f, 0.33f), k.a).lerp(Color(0.52f, 0.48f, 0.40f), sand);
+                const vivid_hydrology::Water w = t->biome->water_at(spots[j * PIXELS + i].x, spots[j * PIXELS + i].z);
+                const bool wet = w.here && w.level > here;
                 const float light = 0.45f + 0.75f * MAX(0.0f, n.dot(sun));
                 const bool contour = (int)std::floor(here / 10.0f) != (int)std::floor((here - dx) / 10.0f) ||
                                      (int)std::floor(here / 10.0f) != (int)std::floor((here - dz) / 10.0f);
+                if (wet) {
+                    ground = Color(0.24f, 0.46f, 0.62f).lerp(Color(0.10f, 0.24f, 0.42f), MIN(1.0f, (w.level - here) / 4.0f)).lerp(Color(0.85f, 0.92f, 0.96f), w.fall ? 0.9f : 0.5f * w.rough);
+                    for (int b = 0; b < 3; b++) *px++ = (uint8_t)CLAMP(ground[b] * 255.0f, 0.0f, 255.0f);
+                    continue;
+                }
                 for (int b = 0; b < 3; b++)
                     *px++ = (uint8_t)CLAMP(ground[b] * light * (contour ? 0.78f : 1.0f) * 255.0f, 0.0f, 255.0f);
             }

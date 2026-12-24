@@ -41,6 +41,8 @@ private:
     float observer_speed = 30.0f;
     float step_distance = 0.0f;       // walked since the last footstep
     int step_side = 1;
+    float sunk = 0.0f;       // share of the body under water (WATER)
+    float wake_timer = 0.0f; // till the next ring a swimmer leaves
     void _move_observer(const Vector2 &p_dir, double delta);
     void _turn_to_gravity(const Vector3 &p_pull, double delta);
     static constexpr float FOOT = 0.9f, STEP_UP = 0.5f, STRIDE = 1.6f; // metres: middle to sole, bank higher than the foot, widest crack walked over
@@ -116,6 +118,7 @@ public:
     // The pull itself is PhysicsBody3D::get_gravity(): the world plus any Area3D zone here.
     void set_gravity_scale(float p_scale) { gravity_scale = p_scale; }
     float get_gravity_scale() const { return gravity_scale; }
+    float get_sunk() const { return sunk; } // 0 dry .. 1 under water
     void set_air_jumps(int p_count) { air_jumps = MAX(0, p_count); }
     int get_air_jumps() const { return air_jumps; }
 

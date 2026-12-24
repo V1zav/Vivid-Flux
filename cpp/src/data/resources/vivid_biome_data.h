@@ -1,9 +1,13 @@
 #ifndef VIVID_BIOME_DATA_H
 #define VIVID_BIOME_DATA_H
 
+#include "vivid_hydrology.h"
 #include "vivid_landform.h"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <godot_cpp/classes/resource.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
 #include <godot_cpp/variant/vector3.hpp>
@@ -37,6 +41,15 @@ class VividBiomeData : public Resource {
     GDCLASS(VividBiomeData, Resource)
 
 private:
+    // The map belongs to one set of parameters. A change of any of them (every setter goes through
+    // emit_changed) starts a new one; the old stay until the resource dies, a worker may be reading.
+    mutable std::atomic<const vivid_hydrology::Map *> water_map{ nullptr };
+    mutable std::vector<std::unique_ptr<vivid_hydrology::Map>> water_maps;
+    mutable std::mutex water_mutex;
+    void emit_changed() { water_map.store(nullptr); Resource::emit_changed(); }
+    float _land_height(float x, float z) const; // without water
+    vivid_landform::Cover _cover_at(float x, float z, float *r_sand = nullptr) const;
+
     int seed = 0;
     // Relief + region shares and sizes, with the thresholds derived from them. The setters
     // below re-derive; workers only read.
@@ -55,8 +68,6 @@ private:
     // PROFESSIONAL NOTE: 3D cave noise for voxel density field
     Ref<FastNoiseLite> cave_noise;
 
-    float water_level = 0.0f;
-
     Ref<FastNoiseLite> attribute_noise;
     RefractionMode refraction_mode = REFRACTION_ORIGIN;
 
@@ -72,7 +83,16 @@ public:
     // the body only does const reads of pre-configured FastNoiseLite. It is `virtual` for
     // C++ subclasses only — a GDScript override would be dispatched into the script VM from
     // a worker thread, which is not safe. Do not attach a script that overrides it.
+    // The ground with its rivers and lakes cut in; the water itself is water_at().
     virtual float calculate_height(float x, float z) const;
+    // The same for a grid of p_step metres that would step over a narrow river: channels are wider.
+    float calculate_height_coarse(float x, float z, float p_step) const;
+    // HYDROLOGY: worker-safe like the height. The first question about a 1280 m domain works it out
+    // (~40 ms); VividWater asks ahead of the player from a worker.
+    const vivid_hydrology::Map &hydrology() const;
+    vivid_hydrology::Water water_at(float x, float z) const { return hydrology().domain_of(x, z).water_at(x, z); }
+    vivid_landform::Climate climate_at(float x, float z, float y) const { return vivid_landform::climate_at(landform, x, z, y); }
+    float climate_base(float x, float z) const { return vivid_landform::climate_base(landform, x, z); }
     virtual Vector3 calculate_vertex_offset(float x, float y, float z) const;
 
     // Debug: classify terrain at a world XZ. Returns { biome:int, biome_name:String,
@@ -88,7 +108,7 @@ public:
     float soil_depth_at(float p_x, float p_z) const;
     PackedColorArray cover_colors(const PackedVector3Array &p_local, float p_origin_x, float p_origin_z) const;
 
-    void set_base_noise(const Ref<FastNoiseLite> p_noise) { base_noise = p_noise; }
+    void set_base_noise(const Ref<FastNoiseLite> p_noise) { base_noise = p_noise; emit_changed(); }
     Ref<FastNoiseLite> get_base_noise() const { return base_noise; }
 
     // EXPOSURE FIX (2026-09-08): these six had setters but no bind_method/ADD_PROPERTY, so they
@@ -130,8 +150,9 @@ public:
     void set_mountains_ratio(float v) { landform.mountains = v; _update_thresholds(); }
     float get_mountains_ratio() const { return landform.mountains; }
 
-    void set_water_level(float level);
-    float get_water_level() const { return water_level; }
+    // Rain of the whole world: 0 leaves it dry, 2 floods it.
+    void set_water_amount(float p_amount) { landform.water = std::clamp(p_amount, 0.0f, 3.0f); emit_changed(); }
+    float get_water_amount() const { return landform.water; }
 
     // Region shares (0..1 of the world, the meadow takes the rest) and sizes.
     void set_terrace_ratio(float v) { _set_share(vivid_landform::TERRACE, v); }

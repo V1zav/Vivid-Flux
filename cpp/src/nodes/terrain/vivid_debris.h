@@ -236,6 +236,7 @@ private:
         std::vector<VividBlow> blows; // to be felt when it is let go
         Ref<PhysicsMaterial> surface;
         bool slick = false;
+        bool wet = false, afloat = false; // in water; lighter than it
         Vector3 slick_from;    // where it was let go
         float slick_time = 0.0f;
         float speed = 0.0f, dent_pause = 0.0f, wake_pause = 0.0f;
@@ -333,6 +334,7 @@ private:
     Vector3 _pull_on(const Piece &p_piece, const RigidBody3D *p_body) const;
     bool _take_blocks(); // true: the blocks are somewhere new
     void _step_blocks(int p_ticks);
+    Vector3 _in_water(Piece &p_piece, const Vector3 &p_at, const Vector3 &p_pull, const Vector3 &p_velocity, float &r_damp);
     bool _in_block(const Vector3 &p_at) const;
     bool _lies_still(const RigidBody3D *p_body) const;
     static Vector3 _velocity(const Piece &p_piece, const RigidBody3D *p_body) { return p_piece.shape ? p_piece.block.v : p_body->get_linear_velocity(); }

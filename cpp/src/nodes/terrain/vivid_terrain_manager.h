@@ -25,6 +25,7 @@
 #include "vivid_debris.h"
 #include "vivid_fissures.h"
 #include "vivid_far_terrain.h"
+#include "../world/vivid_water.h"
 #include <functional>
 #include "vivid_terrain_persistence.h"
 #include "vivid_chunk_streamer.h"
@@ -167,6 +168,7 @@ public:
     VividDebris debris;          // pieces a cut left hanging: they fall (ISLANDS)
     VividFissures fissures;     // cracks blades leave (FISSURE)
     VividFarTerrain far_terrain; // the horizon beyond the streamed chunks (FAR-SHELL)
+    VividWater *water = nullptr; // child: rivers and lakes on screen, what a body is in (WATER); null in the editor
     // Seed changes, reconfiguration, wholesale clears and the editor's static grid. Everything
     // that discards and rebuilds the WHOLE world, as opposed to the per-frame streaming cycle.
     VividWorldLifecycle lifecycle;

@@ -162,7 +162,7 @@ String VividWorldSaveSystem::compute_biome_hash(const Ref<VividBiomeData> &biome
     hash_str += String("pr=") + _fmt_float(biome->get_plains_ratio()) + "|";
     hash_str += String("hr=") + _fmt_float(biome->get_hills_ratio()) + "|";
     hash_str += String("mr=") + _fmt_float(biome->get_mountains_ratio()) + "|";
-    hash_str += String("wl=") + _fmt_float(biome->get_water_level()) + "|";
+    hash_str += String("wa=") + _fmt_float(biome->get_water_amount()) + "|";
     hash_str += String("oi=") + _fmt_float(biome->get_overhang_intensity()) + "|";
     hash_str += String("dw=") + _fmt_float(biome->get_detail_weight()) + "|";
     hash_str += String("ew=") + _fmt_float(biome->get_erosion_weight()) + "|";
@@ -217,7 +217,7 @@ Dictionary VividWorldSaveSystem::_biome_to_dict(const Ref<VividBiomeData> &biome
     dict["plains_ratio"] = biome->get_plains_ratio();
     dict["hills_ratio"] = biome->get_hills_ratio();
     dict["mountains_ratio"] = biome->get_mountains_ratio();
-    dict["water_level"] = biome->get_water_level();
+    dict["water_amount"] = biome->get_water_amount();
     dict["detail_weight"] = biome->get_detail_weight();
     dict["erosion_weight"] = biome->get_erosion_weight();
     dict["refraction_mode"] = (int)biome->get_refraction_mode();

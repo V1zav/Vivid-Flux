@@ -103,7 +103,13 @@ void VividTerrainManager::_ready() {
     VIVID_LOG("[TERRAIN] _ready() called");
 
     is_editor_mode = Engine::get_singleton()->is_editor_hint();
-    if (!is_editor_mode) _load_world_clock();
+    if (!is_editor_mode) {
+        _load_world_clock();
+        water = memnew(VividWater);
+        water->set_name("Water");
+        water->init(this);
+        add_child(water);
+    }
     if (ground_materials.is_empty() && !is_editor_mode) {
         for (const char *path : { "res://resources/ground/0_soil.tres", "res://resources/ground/1_rock.tres",
                                   "res://resources/ground/2_basalt.tres", "res://resources/ground/3_ice.tres",
@@ -1017,6 +1023,7 @@ bool VividTerrainManager::_edit_chunk(const Vector2i &coords, float p_floor, con
     if (edits->revision() == before) return false;
     persistence.mark_edited(seed, coords);
     if (p_seen) far_terrain.edited(coords);
+    if (water) water->edited(coords);
     if (!sv || !p_seen) return true; // the far shell shows it
     sv->mark_dirty_bricks(wrote);
     sv->asked_edit_revision = edits->revision();

@@ -51,6 +51,7 @@ enum Section : uint8_t {
     TRACES,         // VividGroundTraces::_process
     WEATHER,        // VividWeather::_process
     ENEMIES,        // enemy ticks and their director
+    WATER,          // VividWater::_process: mesh uploads, rings, mist
     SECTION_COUNT
 };
 

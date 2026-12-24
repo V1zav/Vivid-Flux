@@ -113,7 +113,9 @@ void VividEnemyDirector::_add_generated_points(const Vector3 &p_player) {
             const bool canyon = String(land["region"]) == "Canyon";
             const int danger = canyon ? 2 : relief;
             static constexpr float CHANCE[] = { 0.35f, 0.6f, 0.85f };
-            if (unit(dice) < CHANCE[danger]) {
+            const vivid_hydrology::Water water = terrain->get_biome_data()->water_at(p.at.x, p.at.z);
+            const bool drowned = water.here && water.level > (float)land["height"] + 0.4f; // nobody waits on the bottom of a lake
+            if (unit(dice) < CHANCE[danger] && !drowned) {
                 p.kind = kinds[(int)(unit(dice) * kinds.size())];
                 p.left = 1 + (int)(unit(dice) * (danger + 1)) + (danger == 2 ? 1 : 0); // 1 / 1-2 / 2-4
                 p.role = canyon ? VividEnemy::ROLE_AMBUSH : VividEnemy::ROLE_PATROL;

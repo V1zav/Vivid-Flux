@@ -22,8 +22,8 @@ struct VividFarTerrain::Task {
     int chunk_size = 32;
     std::map<std::pair<int, int>, std::shared_ptr<const VividVoxelEdits>> edits;
 
-    float height(float p_x, float p_z) const {
-        const float h = biome->calculate_height(p_x, p_z);
+    float height(float p_x, float p_z, float p_step) const {
+        const float h = biome->calculate_height_coarse(p_x, p_z, p_step); // a river must not fall between the samples
         if (edits.empty()) return h;
         const auto it = edits.find({ (int)std::floor(p_x / (float)chunk_size), (int)std::floor(p_z / (float)chunk_size) });
         return it == edits.end() ? h : it->second->carve_height(p_x, p_z, h);
@@ -47,7 +47,7 @@ void add_tile(Shell &r, const Heights &p_land, float p_x, float p_z, float p_siz
     p_h.resize((size_t)m * m);
     for (int j = 0; j < m; j++)
         for (int i = 0; i < m; i++)
-            p_h[(size_t)j * m + i] = p_land.height(p_x + (float)(i - 1) * step, p_z + (float)(j - 1) * step);
+            p_h[(size_t)j * m + i] = p_land.height(p_x + (float)(i - 1) * step, p_z + (float)(j - 1) * step, step);
 
     const int base = (int)r.v.size(), w = p_seg + 1;
     for (int j = 0; j < w; j++) {
@@ -236,6 +236,7 @@ void VividFarTerrain::process(const Vector3 &p_player_pos) {
         const uint64_t t0 = vivid_prof::now_usec();
         while (!to_load.empty() && vivid_prof::now_usec() - t0 < 1000) {
             manager->edits_of(to_load.back());
+            if (manager->water) manager->water->edited(to_load.back());
             to_load.pop_back();
         }
         if (to_load.empty()) stale = stale_in_sight = true;
