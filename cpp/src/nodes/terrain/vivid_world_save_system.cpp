@@ -1086,6 +1086,28 @@ bool VividWorldSaveSystem::load_world_clock(int64_t seed, double &r_world_time) 
     return true;
 }
 
+bool VividWorldSaveSystem::save_blows(int64_t seed, const std::vector<uint8_t> &p_records, bool p_append) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const String dir = get_world_dir(seed), path = dir + String("blows.log");
+    if (!_ensure_directory(dir)) return false;
+    const bool there = p_append && FileAccess::file_exists(path);
+    Ref<FileAccess> f = FileAccess::open(path, there ? FileAccess::READ_WRITE : FileAccess::WRITE);
+    if (f.is_null()) {
+        VIVID_ERR("[HISTORY] cannot write blows.log for seed ", seed);
+        return false;
+    }
+    if (there) f->seek_end();
+    f->store_buffer(p_records.data(), p_records.size());
+    f->close();
+    return true;
+}
+
+PackedByteArray VividWorldSaveSystem::load_blows(int64_t seed) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const String path = get_world_dir(seed) + String("blows.log");
+    return FileAccess::file_exists(path) ? FileAccess::get_file_as_bytes(path) : PackedByteArray();
+}
+
 std::vector<Vector2i> VividWorldSaveSystem::list_voxel_delta_chunks(int64_t seed) {
     std::lock_guard<std::mutex> lock(io_mutex);
     std::vector<Vector2i> out;

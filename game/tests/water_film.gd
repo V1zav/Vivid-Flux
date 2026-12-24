@@ -202,6 +202,54 @@ func _initialize() -> void:
 					for r in after.rivers.filter(func(r): return r.open): print("WATER open ", r.at, " ground ", _m.call("ground_height", r.at.x, r.at.z), " speed ", r.speed)
 					for r in range(0, int(best.r) + 20, 4): print("WATER trench ", r, " ", at + best.way * r, " ", _m.call("ground_height", at.x + best.way.x * r, at.z + best.way.z * r))
 				print("WATER breach settles in ", after.settles_in, " open ", after.rivers.filter(func(r): return r.open).size(), " pools ", after.pools.size())
+	if only.has("rewind"): # a hill by the water loses its top, then time goes back; and what a frame costs meanwhile
+		var best := {}
+		for z in range(-420, 421, 14):
+			for x in range(-420, 421, 14):
+				var h: float = _m.call("ground_height", x, z)
+				var over := 1e9
+				for d in [Vector2(40, 0), Vector2(-40, 0), Vector2(0, 40), Vector2(0, -40)]: over = minf(over, h - _m.call("ground_height", x + d.x, z + d.y))
+				if over > best.get("over", -1e9): best = {"over": over, "at": Vector3(x, h, z)}
+		var at: Vector3 = best.at
+		var from := at + Vector3(-62, 6, 78) * float(_arg("far", "1"))
+		print("WATER rewind hill ", best)
+		_cam.global_position = from
+		_cam.look_at(at - Vector3(8, 14, 0))
+		await _snap("rewind0", from, at - Vector3(8, 14, 0), 9.0)
+		var then: float = _m.call("get_world_time")
+		_m.call("deform_blade", at + Vector3(0, -float(_arg("deep", "17")), 0), Vector2(200, 200), Basis(Vector3(0, 0, 1), deg_to_rad(float(_arg("tilt", "16")))), Vector3(-3e8, 0, 0))
+		for k in 3: await _snap("rewind%d" % (k + 1), from, at - Vector3(8, 14, 0), [2.2, 2.0, 7.0][k])
+		print("WATER rewind past ", _m.call("past_stats"))
+		for m in water.find_children("*", "MeshInstance3D", true, false): # what one remembered state of the water weighs
+			var bytes := 0
+			for k in m.mesh.get_surface_count() if m.mesh else 0:
+				for part in m.mesh.surface_get_arrays(k): if part != null: bytes += var_to_bytes(part).size()
+			if bytes > 0 and Vector2(m.global_position.x, m.global_position.z).length() < 1.0: print("WATER rewind mesh of a state: ", bytes / 1024, " KB")
+		var frames := []
+		var last := Time.get_ticks_usec()
+		for f in 200:
+			await process_frame
+			frames.append((Time.get_ticks_usec() - last) / 1000.0)
+			last = Time.get_ticks_usec()
+		frames.sort()
+		print("WATER rewind frames before: median ", frames[100], " p99 ", frames[197], " max ", frames[-1])
+		_m.call("rewind_to", at, 30.0, then)
+		frames.clear()
+		var shot := 4
+		var began := Time.get_ticks_msec()
+		while _m.call("is_rewinding"):
+			_p.global_position = from
+			await process_frame
+			frames.append((Time.get_ticks_usec() - last) / 1000.0)
+			last = Time.get_ticks_usec()
+			if _arg("shots", "1") == "1" and shot < 8 and Time.get_ticks_msec() - began > [700, 1500, 2300, 3100][shot - 4]:
+				RenderingServer.force_draw(false)
+				root.get_texture().get_image().save_png("res://logs/water_rewind%d%s.png" % [shot, _arg("tag", "")])
+				shot += 1
+				last = Time.get_ticks_usec()
+		frames.sort()
+		print("WATER rewind took ", Time.get_ticks_msec() - began, " ms, frames ", frames.size(), ": median ", frames[frames.size() / 2], " p99 ", frames[frames.size() * 99 / 100], " max ", frames[-1])
+		await _snap("rewind9", from, at - Vector3(8, 14, 0), 4.0)
 	if only.has("loud"): # what reaches the ear at 2, 10 and 40 m: peaks of the Ambience bus, dB of full scale
 		var bus := AudioServer.get_bus_index("Ambience")
 		var rivers: Array = land.rivers.filter(func(r): return not r.frozen)

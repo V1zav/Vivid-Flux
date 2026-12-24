@@ -63,8 +63,13 @@ void VividFissures::open(const VividBlow &p_blow) {
         s.half_width = widest * taper;
         s.depth = std::max(2.0f, deepest * taper) + 0.5f * std::abs(span.dot(down));
         s.wait = 2.0f * length * (float)i / (float)count / SPEED;
+        s.cause = p_blow.cause;
         stretches.push_back(s);
     }
+}
+
+void VividFissures::forget(const std::vector<uint32_t> &p_causes) {
+    stretches.erase(std::remove_if(stretches.begin(), stretches.end(), [&](const Stretch &s) { return std::binary_search(p_causes.begin(), p_causes.end(), s.cause); }), stretches.end());
 }
 
 void VividFissures::process(double delta) {
@@ -77,7 +82,7 @@ void VividFissures::process(double delta) {
         const Stretch s = stretches[i];
         if (s.wait > 0.0f) { i++; continue; }
         stretches.erase(stretches.begin() + (ptrdiff_t)i);
-        manager->deform_wedge(s.at, Vector3(s.half_length, s.half_width, s.depth), Basis(s.along, s.normal, -s.down));
+        manager->deform_wedge(s.at, Vector3(s.half_length, s.half_width, s.depth), Basis(s.along, s.normal, -s.down), s.cause);
         manager->emit_signal("fissure_opened", s.at, s.along, s.normal, 2.0f * s.half_width, s.depth);
     }
 }

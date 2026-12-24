@@ -477,7 +477,7 @@ void VividDebris::_part_giant(Built &p_piece, std::vector<Built> &r_out) {
 }
 
 // Mesh, colliders and mass of a piece out of its grid.
-void VividDebris::_finish_piece(const VividBiomeData *p_biome, float p_sharpness, Built &r_piece) {
+void VividDebris::_finish_piece(const VividBiomeData *p_biome, float p_sharpness, Built &r_piece, bool p_look_only) {
     const Solid &g = *r_piece.solid;
     const int sx = g.sx, sy = g.sy;
     Vector3 sum;
@@ -515,14 +515,14 @@ void VividDebris::_finish_piece(const VividBiomeData *p_biome, float p_sharpness
     std::vector<Vector3> in_grid((size_t)count);
     for (int i = 0; i < count; i++) in_grid[(size_t)i] = verts[(size_t)i] + r_piece.centre - origin;
     const int most = r_piece.samples < 100 ? 2 : r_piece.samples < 1000 ? 5 : r_piece.samples < 8000 ? 16 : 32; // the engine builds them when the body enters the world: 40 took 3.3 ms
-    for (HullBlock &b : fit_hulls(g.d, sx, sy, std::move(in_grid), most)) {
+    if (!p_look_only) for (HullBlock &b : fit_hulls(g.d, sx, sy, std::move(in_grid), most)) {
         for (Vector3 &p : b.corners) p += origin - r_piece.centre;
         r_piece.hulls.push_back(pack<PackedVector3Array>(b.corners));
     }
     r_piece.vertices = pack<PackedVector3Array>(verts);
     float radius = 0.0f;
     for (const Vector3 &p : verts) radius = std::max(radius, p.length());
-    if (radius >= BIG_RADIUS && r_piece.samples >= BIG_SAMPLES) _shape_block(g, mesh.normals, r_piece);
+    if (!p_look_only && radius >= BIG_RADIUS && r_piece.samples >= BIG_SAMPLES) _shape_block(g, mesh.normals, r_piece);
     r_piece.cut = pack<PackedVector2Array>(cut);
     r_piece.rest = pack<PackedFloat32Array>(rest);
     // Packing the vertices is most of the price of a mesh, and the engine lets any thread do it; the
@@ -1362,6 +1362,24 @@ void VividDebris::_search(void *p_userdata) {
     if (!steps.empty())
         vivid_log::write_fmt(vivid_log::LEVEL_INFO, "[DEBRIS] soil runs down: %d column(s) in %d step(s), %.1f ms on a worker",
                              (int)steps.back().size(), (int)steps.size(), (double)(vivid_prof::now_usec() - t0) / 1000.0);
+    // CAUSE: of several blows the newest, it is the one that made the last side come free.
+    const auto cause_at = [&](const Vector2i &p_lo, const Vector2i &p_hi) {
+        uint32_t cause = 0, any = 0;
+        for (const Region &r : t->regions) {
+            any = std::max(any, r.blow.cause);
+            if (p_lo.x <= r.hi.x && p_hi.x >= r.lo.x && p_lo.y <= r.hi.y && p_hi.y >= r.lo.y) cause = std::max(cause, r.blow.cause);
+        }
+        return cause ? cause : any;
+    };
+    uint32_t newest = 0;
+    for (Built &part : parts) {
+        Vector2i lo(INT_MAX, INT_MAX), hi(INT_MIN, INT_MIN);
+        for (const VividVoxelEdits::Run &r : part.runs) { lo = lo.min(Vector2i(r.x, r.z)); hi = hi.max(Vector2i(r.x, r.z)); }
+        newest = std::max(newest, part.cause = cause_at(lo, hi));
+        for (VividVoxelEdits::Run &r : part.runs) r.cause = part.cause;
+    }
+    if (rubble) for (VividVoxelEdits::Layer &l : rubble->rubble) l.cause = newest;
+    for (auto &step : steps) for (VividVoxelEdits::Layer &l : step) l.cause = cause_at(Vector2i(l.x, l.z), Vector2i(l.x, l.z));
     // What each chunk loses, sorted here: the main thread only hands it over.
     std::map<std::pair<int, int>, std::vector<VividVoxelEdits::Run>> gone_from;
     {
@@ -1418,11 +1436,16 @@ void VividDebris::_let_go(Piece &p_piece, RigidBody3D *p_body) {
     p_piece.released = true;
     if (p_piece.shape) p_body->set_freeze_mode(RigidBody3D::FREEZE_MODE_KINEMATIC);
     else p_body->set_freeze_enabled(false);
+    p_body->set_sleeping(false); // one that REWIND stopped in the air is asleep for the engine
     Vector3 v, spin;
     _thrown(p_piece.blows, p_body->get_global_position(), p_body->get_mass(), p_piece.radius, p_piece.spec.softness, v, spin);
     p_piece.blows.clear();
+    v += p_piece.drive;
+    p_piece.drive = Vector3();
     _set_motion(p_piece, p_body, v, p_piece.spin + spin);
     p_piece.speed = v.length();
+    if (const auto life = lives.find(p_piece.life); life != lives.end()) life->second.let_go = manager->world_time;
+    _stands(p_piece, p_body);
     p_piece.slick_from = p_body->get_global_position();
     p_piece.stir = MIN(p_piece.stir, 0.3f); // the ground it stands on is as it will be
     p_piece.before = p_piece.now = p_body->get_global_transform();
@@ -1507,6 +1530,7 @@ void VividDebris::strike(int p_shape, const Vector3 &p_centre, const Vector3 &p_
 }
 
 void VividDebris::_dispatch_strike(Piece &p_piece) {
+    if (held) return; // REWIND: the hits wait
     StrikeTask *t = memnew(StrikeTask);
     t->manager_id = manager->get_instance_id();
     t->body_id = p_piece.body_id;
@@ -1525,6 +1549,7 @@ void VividDebris::_dispatch_strike(Piece &p_piece) {
 }
 
 void VividDebris::_dispatch_stamp(Piece &p_piece, const Transform3D &p_at, bool p_merge, float p_depth, bool p_crush) {
+    if (held) return; // REWIND
     StampTask *t = memnew(StampTask);
     t->land.manager_id = manager->get_instance_id();
     t->land.biome = manager->biome_data;
@@ -1593,8 +1618,14 @@ void VividDebris::_apply_struck() {
         }
         old->striking = false;
         old->marks = r.marks;
+        if (const auto life = lives.find(old->life); life != lives.end()) life->second.marks = r.marks;
         std::vector<VividBlow> blows;
-        for (const Hit &h : r.hits) blows.push_back(h.blow);
+        uint32_t cause = old->cause; // of the shards: whoever struck last; one that broke by itself keeps its own
+        for (const Hit &h : r.hits) {
+            blows.push_back(h.blow);
+            if (h.blow.cause) manager->blows.link(h.blow.cause, old->cause);
+            cause = MAX(cause, h.blow.cause);
+        }
         if (!r.changed) {
             Vector3 v, spin;
             if (!old->released) old->blows.insert(old->blows.end(), blows.begin(), blows.end());
@@ -1609,6 +1640,7 @@ void VividDebris::_apply_struck() {
         const Piece was = *old;
         const Transform3D xf = was.shape ? was.block.at : body->get_global_transform();
         const Vector3 v = _velocity(was, body), spin = _turning(was, body);
+        _over(was, body);
         pieces.erase(old);
         body->queue_free();
         body->set_collision_layer(vivid_layers::NONE); // gone for physics at once
@@ -1616,7 +1648,9 @@ void VividDebris::_apply_struck() {
         body->hide();
         for (Piece &shard : made) {
             const Vector3 arm = xf.basis.xform(shard.centre - was.centre);
+            shard.cause = cause;
             Piece *p = _place(std::move(shard), Transform3D(xf.basis, xf.origin + arm));
+            lives[p->life].parent = was.life;
             p->cut = was.cut;
             p->grounded = was.grounded;
             p->waiting = was.waiting;
@@ -1651,7 +1685,7 @@ void VividDebris::_apply_stamped() {
         done.push_back(std::move(stamped.front())); // one a frame: each cuts into every chunk around it
         stamped.erase(stamped.begin());
     }
-    for (const Stamped &r : done) {
+    for (Stamped &r : done) {
         for (Piece &p : pieces) {
             if (p.body_id != r.body_id) continue;
             p.stamping = false;
@@ -1661,6 +1695,7 @@ void VividDebris::_apply_stamped() {
                 p.merge_wait = 0.5f;
                 break;
             }
+            for (VividVoxelEdits::Layer &l : r.layers) l.cause = p.cause;
             manager->add_terrain_layers(r.layers);
             if (r.merge) {
                 std::vector<Vector2i> columns;
@@ -1672,8 +1707,9 @@ void VividDebris::_apply_stamped() {
                 }
                 _wait_for_chunks(p, columns);
                 // HEAP-CHECK: the ground may have gone from under the heap while it was worked out.
-                pending.push_back({ lo, hi, VividBlow() });
+                pending.push_back({ lo, hi, VividBlow::of(p.cause) });
                 p.merging = true;
+                if (const RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p.body_id))) _over(p, body);
                 VIVID_LOG("[DEBRIS] ", p.samples, " m3 merge with the land");
             } else {
                 // Awake until the ground it presses in has really given way.
@@ -1831,6 +1867,7 @@ void VividDebris::_settle(Piece &p_piece, RigidBody3D *p_body, bool p_on) {
     const uint64_t t0 = vivid_prof::now_usec();
     p_piece.settled = p_on;
     p_piece.buried = p_piece.buried && p_on;
+    _stands(p_piece, p_body);
     if (p_piece.shape) {
         p_piece.handled = true;
         p_piece.block.v = p_piece.block.w = Vector3();
@@ -1899,7 +1936,7 @@ void VividDebris::_break_up(const VividBlow &p_blow) {
         if (tall < 2.0f) continue; // this side came out into the open
         const Vector3 rise = (up - e * e.y).normalized();
         const float high = 1.1f * tall / MAX(0.3f, rise.y) + 4.0f;
-        manager->part_ground(middle + rise * (0.5f * high - 2.0f), Vector2(len + high * std::abs(e.y) + 1.0f, 0.5f * high), Basis(e, rise.cross(e), rise));
+        manager->part_ground(middle + rise * (0.5f * high - 2.0f), Vector2(len + high * std::abs(e.y) + 1.0f, 0.5f * high), Basis(e, rise.cross(e), rise), p_blow.cause);
         torn = true;
     }
     if (!torn) return;
@@ -1964,17 +2001,23 @@ void VividDebris::_finish_apply() {
         for (const auto &r : spawning[k].runs) columns.push_back(Vector2i(r.x, r.z));
         _wait_for_chunks(*piece, columns);
         piece->cut = true;
+        if (const auto life = lives.find(piece->life); life != lives.end()) { // from here on the land is without it
+            life->second.born = life->second.let_go = manager->world_time;
+            life->second.track = vivid_history::Track();
+            life->second.track.stop(manager->world_time, piece->now);
+        }
         ground_timer = 0.0f;
     }
     // What is left may be too steep, or have lost what held it: looked at once more, piece by piece.
     for (const Built &p : spawning) {
-        Region r{ Vector2i(INT_MAX, INT_MAX), Vector2i(INT_MIN, INT_MIN), VividBlow() };
+        Region r{ Vector2i(INT_MAX, INT_MAX), Vector2i(INT_MIN, INT_MIN), VividBlow::of(p.cause) };
         for (const VividVoxelEdits::Run &c : p.runs) { r.lo = r.lo.min(Vector2i(c.x - 1, c.z - 1)); r.hi = r.hi.max(Vector2i(c.x + 1, c.z + 1)); }
         if (p.runs.empty()) continue;
         bool within = false;
         for (Region &q : pending) { // neighbours are looked at together
             if (q.blow.half.x > 0.0f || r.lo.x > q.hi.x || r.hi.x < q.lo.x || r.lo.y > q.hi.y || r.hi.y < q.lo.y) continue;
             q.lo = q.lo.min(r.lo); q.hi = q.hi.max(r.hi);
+            q.blow.cause = MAX(q.blow.cause, r.blow.cause);
             within = true;
             break;
         }
@@ -2055,6 +2098,7 @@ VividDebris::Piece VividDebris::_make(Built &p_piece) {
     const uint64_t t1 = vivid_prof::now_usec();
     Piece piece;
     piece.body_id = body->get_instance_id();
+    piece.cause = p_piece.cause;
     piece.samples = p_piece.samples;
     piece.radius = radius;
     piece.gravity_scale = p_piece.spec.gravity_scale;
@@ -2103,14 +2147,17 @@ VividDebris::Piece VividDebris::_make(Built &p_piece) {
     return piece;
 }
 
-VividDebris::Piece *VividDebris::_place(Piece &&p_piece, const Transform3D &p_at) {
+VividDebris::Piece *VividDebris::_place(Piece &&p_piece, const Transform3D &p_at, uint32_t p_life) {
     // Over the limit: the smallest piece at rest makes room, one nobody looks at if there is any.
-    while ((int)pieces.size() >= MAX_PIECES) {
+    while (!held && (int)pieces.size() >= MAX_PIECES) { // there were no more of them then either
         size_t victim = 0;
         const auto worth = [&](const Piece &p) { return std::make_tuple(p.samples > 400, !p.settled, _seen(p), p.samples); };
         for (size_t i = 1; i < pieces.size(); i++) if (worth(pieces[i]) < worth(pieces[victim])) victim = i;
         VIVID_LOG("[DEBRIS] more than ", MAX_PIECES, " pieces: one of ", pieces[victim].samples, " m3 makes room, seen: ", _seen(pieces[victim]));
-        if (Node *n = Object::cast_to<Node>(ObjectDB::get_instance(pieces[victim].body_id))) n->queue_free();
+        if (RigidBody3D *n = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(pieces[victim].body_id))) {
+            if (!pieces[victim].merging) _over(pieces[victim], n);
+            n->queue_free();
+        }
         pieces.erase(pieces.begin() + (ptrdiff_t)victim);
     }
     p_piece.before = p_piece.now = p_at;
@@ -2122,6 +2169,8 @@ VividDebris::Piece *VividDebris::_place(Piece &&p_piece, const Transform3D &p_at
     body->set_collision_layer(vivid_layers::DEBRIS);
     body->set_collision_mask(p_piece.mask);
     body->show();
+    p_piece.life = p_life;
+    if (p_life == 0) _born(p_piece, p_at);
     pieces.push_back(std::move(p_piece));
     return &pieces.back();
 }
@@ -2290,7 +2339,7 @@ void VividDebris::_update_ground() {
     std::unordered_map<int64_t, uint32_t> known;
     for (Piece &piece : pieces) {
         RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(piece.body_id));
-        if (!body || piece.shape || !piece.cut || (piece.settled && !piece.unsure)) continue;
+        if (!body || piece.shape || !piece.cut || piece.returning || (piece.settled && !piece.unsure)) continue;
         bool complete = true;
         const Vector3 at = body->get_global_position();
         // Wide enough to have the ground ready before the piece gets there; only what is right under it is waited for.
@@ -2418,7 +2467,7 @@ void VividDebris::_update_land() {
     for (auto &t : land) t.second.idle += GROUND_EVERY;
     std::unordered_map<int64_t, uint32_t> known;
     for (Piece &piece : pieces) {
-        if (!piece.shape || !piece.cut || (piece.settled && !piece.unsure)) continue;
+        if (!piece.shape || !piece.cut || piece.returning || (piece.settled && !piece.unsure)) continue;
         const Node3D *body = Object::cast_to<Node3D>(ObjectDB::get_instance(piece.body_id));
         if (!body) continue;
         const Vector3 at = body->get_global_position();
@@ -2768,7 +2817,7 @@ void VividDebris::process(double delta) {
     if (vivid_prof::now_usec() - ts > 3000) VIVID_LOG("[SLOW-DEBRIS] struck/stamped ", (double)(vivid_prof::now_usec() - ts) / 1000.0, " ms");
     const uint64_t t1 = vivid_prof::now_usec();
     slide_wait -= (float)delta;
-    if (!slides.empty() && slide_wait <= 0.0f) {
+    if (!held && !slides.empty() && slide_wait <= 0.0f) {
         slide_wait = SLIDE_STEP;
         Vector2i lo(INT_MAX, INT_MAX), hi(INT_MIN, INT_MIN);
         for (const VividVoxelEdits::Layer &l : slides.front()) { lo = lo.min(Vector2i(l.x, l.z)); hi = hi.max(Vector2i(l.x, l.z)); }
@@ -2776,9 +2825,10 @@ void VividDebris::process(double delta) {
         slides.erase(slides.begin());
         _stir(lo, hi);
     }
-    if (!in_flight && slides.empty() && !pending.empty()) _dispatch(); // a search sees the ground come to rest
+    if (!held && !in_flight && slides.empty() && !pending.empty()) _dispatch(); // a search sees the ground come to rest
     const uint64_t t2 = vivid_prof::now_usec();
     if (t2 - t0 > 4000) VIVID_LOG("[SLOW-DEBRIS] apply ", (double)(t1 - t0) / 1000.0, " (terrain ", remove_ms, ") dispatch ", (double)(t2 - t1) / 1000.0, " ms");
+    if ((forget_timer -= (float)delta) <= 0.0f) { forget_timer = 2.0f; _forget_oldest(); }
     if (pieces.empty() && grounds.empty() && land.empty()) return;
 
     const uint64_t tick = Engine::get_singleton()->get_physics_frames();
@@ -2814,11 +2864,14 @@ void VividDebris::process(double delta) {
         Piece &p = pieces[i];
         RigidBody3D *body = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(p.body_id));
         if (!body || body->is_queued_for_deletion()) { pieces.erase(pieces.begin() + (ptrdiff_t)i); continue; }
-        if (!p.released) {
+        if (p.returning) { i++; continue; } // REWIND
+        if (!p.released && !p.merging) {
             p.wait += delta;
             if (_ready_to_fall(p)) {
                 let_go = true;
                 timed("let go", [&] { _let_go(p, body); });
+                if (p.lay) _settle(p, body, true);
+                p.lay = false;
                 VIVID_LOG("[DEBRIS] let go of ", p.samples, " m3 after ", p.wait * 1000.0, " ms");
             }
         }
@@ -2867,6 +2920,8 @@ void VividDebris::process(double delta) {
             const float lag = p.slack.length();
             if (lag > 0.0f) p.slack *= MAX(0.0f, lag - (EASE_OUT + 3.0f * lag) * (float)delta) / lag;
             const bool stepped = p.shape ? blocks_new : new_tick;
+            if (stepped)
+                if (const auto life = lives.find(p.life); life != lives.end()) life->second.track.add(manager->world_time, _place_of(p, body), _velocity(p, body), p.radius);
             if (p.shape) _smooth(p, body, stepped, blocks_fraction, blocks_passed);
             else _smooth(p, body, stepped, fraction, passed);
             p.dent_pause -= (float)delta;
@@ -2981,6 +3036,7 @@ void VividDebris::process(double delta) {
             timed("merge", [&] { _dispatch_stamp(p, body->get_global_transform(), true, 0.0f); });
         const bool lost = p.lost;
         if (lost || (p.samples < SMALL_SAMPLES && !p.stamping && p.age > SMALL_LIFETIME && p.settled && !_seen(p))) {
+            _over(p, body);
             body->queue_free();
             pieces.erase(pieces.begin() + (ptrdiff_t)i);
             continue;
@@ -3015,4 +3071,7 @@ void VividDebris::clear() {
     land_view.reset();
     pending.clear();
     slides.clear();
+    lives.clear();
+    rebuilt.clear();
+    held = false;
 }

@@ -1,6 +1,7 @@
 #include "vivid_profiler.h"
 #include "../nodes/terrain/vivid_blocks.h"
 #include "../nodes/terrain/vivid_ground_statics.h"
+#include "../nodes/terrain/vivid_history.h"
 #include "vivid_self_test.h"
 #include "../core/vivid_input.h"
 #include "../core/vivid_settings.h"
@@ -178,6 +179,128 @@ void test_edit_saving() {
     wipe(A);
     wipe(B);
     memdelete(disk);
+}
+
+// HISTORY: a few remembered moments give the whole flight back (vivid_history.h).
+void test_history() {
+    using namespace vivid_history;
+    char buf[160];
+    constexpr double DT = 1.0 / 60.0;
+    const Vector3 pull(0, -14.7f, 0);
+    { // free fall is a parabola and a parabola is two keys, however long it takes
+        Track t;
+        const Vector3 from(3, 200, 1), v(4, 6, -2);
+        const auto place = [&](double s) { return from + v * (float)s + pull * (float)(0.5 * s * s); };
+        t.stop(10.0, Transform3D(Basis(), from));
+        for (int i = 1; i <= 300; i++) t.add(10.0 + i * DT, Transform3D(Basis(), place(i * DT)), v + pull * (float)(i * DT), 2.0f);
+        t.stop(15.0, Transform3D(Basis(), place(5.0)));
+        float worst = 0.0f, later = 0.0f; // it stood still and was thrown: the jerk may be off by what the eye misses
+        for (int i = 1; i < 300; i++) {
+            const float off = t.at(10.0 + (i + 0.5) * DT).origin.distance_to(place((i + 0.5) * DT));
+            worst = std::max(worst, off);
+            if (i > 20) later = std::max(later, off);
+        }
+        std::snprintf(buf, sizeof(buf), "%d keys, off by %.3f m, after the start by %.3f", t.key_count(), worst, later);
+        check(t.key_count() <= 4 && worst < 0.07f && later < 0.02f, "history.free_fall_is_two_keys", buf);
+        check(t.speed(12.0).distance_to(v + pull * 2.0f) < 0.2f, "history.gives_the_speed_too");
+    }
+    { // a stone that bounces, turns and comes to rest
+        Track t;
+        std::vector<std::pair<Transform3D, double>> truth;
+        Vector3 at(0, 12, 0), v(3, 0, 1);
+        double time = 0.0, turned = 0.0, spin = 1.0; // nothing changes the spin in the air
+        t.stop(0.0, Transform3D(Basis(), at));
+        const Vector3 axis = Vector3(1, 0, 2).normalized();
+        for (int i = 1; i <= 600; i++) {
+            v += pull * (float)DT;
+            at += v * (float)DT;
+            if (at.y < 1.0f && v.y < 0.0f) { at.y = 1.0f; v.y *= -0.5f; v.x *= 0.7f; v.z *= 0.7f; if (std::abs(v.y) < 0.4f) v = Vector3(v.x * 0.9f, 0, v.z * 0.9f); spin = Vector2(v.x, v.z).length(); }
+            turned += spin * DT;
+            time = i * DT;
+            const Transform3D xf(Basis(axis, (float)turned), at);
+            t.add(time, xf, v, 1.0f);
+            truth.push_back({ xf, time });
+        }
+        t.stop(time, truth.back().first);
+        float off = 0.0f, askew = 0.0f;
+        for (const auto &e : truth) {
+            const Transform3D xf = t.at(e.second);
+            off = std::max(off, xf.origin.distance_to(e.first.origin));
+            askew = std::max(askew, (float)(xf.basis.get_column(0).distance_to(e.first.basis.get_column(0))));
+        }
+        std::snprintf(buf, sizeof(buf), "%d keys, %d bytes for 10 s (every step: %d), off by %.2f m and %.2f rad", t.key_count(), (int)(t.key_count() * sizeof(Track::Key)), (int)(600 * sizeof(Track::Key)), off, askew);
+        check(t.key_count() < 60 && off < 0.15f && askew < 0.25f, "history.a_bouncing_stone", buf);
+        const int count = t.key_count();
+        t.stop(time + 3600.0, truth.back().first);
+        t.stop(time + 7200.0, truth.back().first);
+        std::vector<std::pair<double, double>> spans;
+        t.moving(time + 1.0, spans);
+        check(t.key_count() <= count + 2 && spans.empty() && !t.moved_after(time + 0.01) && t.moved_after(5.0 * DT) && t.at(time + 1000.0).origin.distance_to(truth.back().first.origin) < 1e-3f,
+              "history.lying_costs_nothing");
+        // Back to the middle of the fall, and on from there an hour later.
+        const Vector3 then = t.at(1.0).origin;
+        t.cut(1.0, 5000.0);
+        check(t.at(5000.0).origin.distance_to(then) < 1e-3f && t.at(3000.0).origin.distance_to(then) < 1e-3f && t.at(0.0).origin.distance_to(Vector3(0, 12, 0)) < 1e-3f && !t.moved_after(1.0), "history.goes_on_from_a_moment");
+    }
+    { // something that never rests: the memory stays, the far past gets coarser
+        Track t;
+        Vector3 at;
+        uint32_t dice = 1;
+        const auto roll = [&] { dice = dice * 1664525u + 1013904223u; return (float)(dice >> 16) / 65536.0f - 0.5f; };
+        for (int i = 0; i < 20000; i++) { const Vector3 v(20.0f * roll(), 20.0f * roll(), 20.0f * roll()); at += v * 0.05f; t.add(i * 0.05, Transform3D(Basis(), at), v, 1.0f); }
+        std::snprintf(buf, sizeof(buf), "%d keys", t.key_count());
+        check(t.key_count() <= Track::MAX_KEYS + Track::WINDOW && t.first() == 0.0 && t.at(1e9).origin.distance_to(at) < 1e-3f, "history.memory_is_bounded", buf);
+    }
+    { // a beam is one blow, not one a tick; two at once in different places are two
+        Journal j;
+        std::vector<uint32_t> ids;
+        for (int i = 0; i < 300; i++) {
+            ids.push_back(j.begin(i / 60.0, Vector2i(i / 10, 0), Vector2i(i / 10 + 3, 3)));
+            ids.push_back(j.begin(i / 60.0, Vector2i(500, 0), Vector2i(503, 3)));
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        check(ids.size() == 2 && j.begin(5.5, Vector2i(500, 0), Vector2i(503, 3)) > ids[1], "history.one_action_is_one_blow");
+        for (int i = 0; i < 60 * 25; i++) j.begin(10.0 + i / 60.0, Vector2i(0, 0), Vector2i(3, 3));
+        check(j.size() == 6, "history.held_for_long_is_several");
+    }
+    { // the journal: who cannot stay without whom, and a file that breaks off
+        Journal j;
+        const uint32_t a = j.begin(1.0), b = j.begin(2.0), c = j.begin(3.0), d = j.begin(4.0);
+        j.touch(a, 9.0, Vector2i(0, 0), Vector2i(4, 4));
+        j.touch(a, 5.0, Vector2i(-3, 1), Vector2i(1, 9));
+        for (const uint32_t i : { b, d }) j.touch(i, 2.5, Vector2i(0, 0), Vector2i(1, 1)); // one that reached nothing is not written
+        j.link(b, a);
+        j.link(d, b);
+        j.link(c, c);
+        check(j.with_followers({ a }, 0.0) == std::vector<uint32_t>({ a, b, d }) && j.with_followers({ b }, 0.0) == std::vector<uint32_t>({ b, d }) &&
+              j.with_followers({ c }, 0.0) == std::vector<uint32_t>({ c }) && j.with_followers({ a }, 3.5) == std::vector<uint32_t>({ a }), "history.followers");
+        std::vector<uint8_t> file = j.take_changes();
+        check(j.take_changes().empty(), "history.writes_only_what_changed");
+        j.touch(c, 6.0, Vector2i(7, 7), Vector2i(8, 8));
+        j.forget(d);
+        const std::vector<uint8_t> more = j.take_changes();
+        file.insert(file.end(), more.begin(), more.end());
+        file.resize(file.size() + 7, 0xab); // the power went off
+        Journal r;
+        r.read(file.data(), file.size());
+        check(r.size() == 3 && r.find(a) && r.find(a)->last == 9.0 && r.find(a)->lo == Vector2i(-3, 0) && r.find(a)->hi == Vector2i(4, 9) && r.find(c)->last == 6.0 && !r.find(d) &&
+              r.with_followers({ a }, 0.0) == std::vector<uint32_t>({ a, b }) && r.begin(7.0) == d + 1, "history.file_roundtrip");
+        r.meet(40, 2.5, Vector2i(1, 1), Vector2i(2, 2));
+        check(r.find(40) && r.begin(8.0) == 41, "history.numbers_never_repeat");
+    }
+    { // an hour of nothing between two falls takes no time to watch
+        const Pace p(4000.0, 100.0, { { 3990.0, 3992.0 }, { 110.0, 111.0 }, { 3991.0, 3993.0 } });
+        bool back = true;
+        double was = 4000.0;
+        for (int i = 0; i <= 200; i++) { const double now = p.at(p.lasts() * i / 200.0); back = back && now <= was; was = now; }
+        std::snprintf(buf, sizeof(buf), "%.2f s for %.0f s", p.lasts(), 3900.0);
+        check(back && was == 100.0 && std::abs(p.lasts() - 4.0 / Pace::QUICKER) < 1e-6 && p.at(p.lasts() * 0.5) < 3993.0 && p.at(0.0) == 4000.0, "history.idle_hours_are_skipped", buf);
+        const Pace day(90000.0, 0.0, { { 0.0, 40000.0 }, { 50000.0, 90000.0 } });
+        std::snprintf(buf, sizeof(buf), "%.1f s", day.lasts());
+        check(day.lasts() < 25.0 && day.lasts() > Pace::LONG, "history.a_day_is_not_a_long_show", buf);
+        check(Pace(5.0, 1.0, {}).lasts() == 0.0 && Pace(5.0, 1.0, {}).at(0.0) == 1.0, "history.nothing_happened");
+    }
 }
 
 void test_edits_basic() {
@@ -568,9 +691,61 @@ void test_edits_primitives() {
     check(past.rewind(3.0).valid && column_at(past, 1, 1) == then && past.latest_time() == 3.0, "edits.rewind_restores");
     uint32_t blob_version = 0;
     VividVoxelEdits past_loaded;
-    check(past_loaded.deserialize(past_blob.data(), past_blob.size(), &blob_version) && blob_version == 6 && past_loaded.rewind(1.5).valid &&
+    check(past_loaded.deserialize(past_blob.data(), past_blob.size(), &blob_version) && blob_version == 7 && past_loaded.rewind(1.5).valid &&
           column_at(past_loaded, 1, 1).size() == 2, "edits.rewind_after_load");
     check(!past.rewind(3.0).valid, "edits.rewind_nothing");
+    // CAUSE: one blow of several goes back, wherever in the store it is, and the others stay as they are.
+    {
+        const auto same = [](const VividVoxelEdits &p_a, const VividVoxelEdits &p_b) {
+            VividVoxelEdits a, b; // a baked brush is known at the samples only: both as samples
+            a.copy_from(p_a);
+            b.copy_from(p_b);
+            if (a.baked_count() + b.baked_count() > 0) { a.bake_primitives(); b.bake_primitives(); }
+            Grid ga(16, 20, 1.0f), gb(16, 20, 1.0f);
+            a.apply_to_grid(ga.d.data(), 16, 20, Vector3(-8, 0, -8), 1.0f);
+            b.apply_to_grid(gb.d.data(), 16, 20, Vector3(-8, 0, -8), 1.0f);
+            for (size_t i = 0; i < ga.d.size(); i++) if (std::abs(ga.d[i] - gb.d[i]) > 1e-5f) return false;
+            for (int x = -7; x < 8; x++) if (a.carve_height((float)x, 1.0f, 14.2f) != b.carve_height((float)x, 1.0f, 14.2f)) return false;
+            return true;
+        };
+        // 40 overlapping brushes, a third of them of blow 2, with a hole and a heap of each blow.
+        const auto fill = [](VividVoxelEdits &e, bool p_second) {
+            for (int i = 0; i < 40; i++)
+                if (i % 3 != 1 || p_second) e.carve_sphere(Vector3((float)(i % 7) - 3.0f, 10.0f + (float)(i % 4), (float)(i % 5) - 2.0f), 1.5f + 0.1f * (float)(i % 6), VividEditBounds(), 1.0 + i, i % 3 == 1 ? 2 : 1);
+            if (p_second) e.remove_runs({ { 6, 1, 9, 13, 2 }, { 7, 1, 9, 13, 2 } }, 50.0);
+            e.remove_runs({ { 6, 2, 9, 13, 1 } }, 51.0);
+            e.add_layers({ { -6, 1, 13.0f, 15.0f, true, 1 } }, 52.0);
+            if (p_second) e.add_layers({ { -6, 1, 13.0f, 17.0f, true, 2 }, { -5, 1, 13.0f, 16.0f, true, 2 } }, 53.0);
+        };
+        bool all = true;
+        for (const int keep : { 1000, 10, 0 }) { // brushes as they are, some baked, all of them
+            VividVoxelEdits with, without;
+            fill(with, true);
+            fill(without, false);
+            if (keep < 1000) { with.bake_primitives(keep); without.bake_primitives(keep); }
+            all = all && !same(with, without);
+            const std::vector<uint8_t> blob = with.serialize();
+            VividVoxelEdits loaded;
+            all = all && loaded.deserialize(blob.data(), blob.size()) && loaded.newest_cause() == 2 && same(loaded, with);
+            all = all && with.undo({ 2 }, 0.0).valid && loaded.undo({ 2 }, 0.0).valid && same(with, without) && same(loaded, without) && !with.undo({ 2 }, 0.0).valid;
+        }
+        check(all, "edits.undo_one_blow");
+        VividVoxelEdits half;
+        fill(half, true);
+        const std::vector<VividVoxelEdits::Deed> late = half.done_after(49.5), here = half.done_after(0.0, Vector3(7.4f, 11, 1), 0.5f);
+        check(late.size() == 4 && late.front().cause == 1 && late.front().time == 51.0f && late.back().cause == 2 && late.back().time == 53.0f, "edits.done_after_time");
+        check(here.size() == 1 && here[0].cause == 2 && here[0].time == 50.0f, "edits.done_after_place");
+        VividVoxelEdits dug; // many more than are read brush by brush: still every one can go back
+        for (int i = 0; i < 1500; i++) dug.carve_sphere(Vector3((float)(i % 11) - 5.0f, 5.0f + (float)(i % 9), (float)(i % 7) - 3.0f + 0.0001f * (float)i), 1.2f, VividEditBounds(), 1.0 + i, 1 + (uint32_t)i);
+        std::vector<uint32_t> most;
+        for (uint32_t i = 101; i <= 1500; i++) most.push_back(i);
+        VividVoxelEdits few;
+        for (int i = 0; i < 100; i++) few.carve_sphere(Vector3((float)(i % 11) - 5.0f, 5.0f + (float)(i % 9), (float)(i % 7) - 3.0f + 0.0001f * (float)i), 1.2f, VividEditBounds(), 1.0 + i, 1 + (uint32_t)i);
+        const uint64_t undo0 = vivid_prof::now_usec();
+        const bool undone = dug.baked_count() > 1000 && dug.undo(most, 0.0).valid;
+        std::snprintf(buf, sizeof(buf), "%.1f ms", (double)(vivid_prof::now_usec() - undo0) / 1000.0);
+        check(undone && dug.baked_count() + dug.primitive_count() == 100 && same(dug, few), "edits.undo_past_the_bake", buf);
+    }
     // BLADE: takes nothing; once one side is gone the face is the plane, at any step of the grid and
     // for the far ground alike.
     {
@@ -1513,6 +1688,7 @@ void test_sound_mix() {
 int VividSelfTest::run() {
     g_failures = 0;
     g_checks = 0;
+    test_history();
     test_edits_basic();
     test_edits_floor_revision();
     test_blocks();

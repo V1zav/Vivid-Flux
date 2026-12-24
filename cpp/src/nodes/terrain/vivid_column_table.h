@@ -64,6 +64,11 @@ public:
         else std::atomic_thread_fence(std::memory_order_acquire); // the last reader is done with it
         return (*tile)[p_key];
     }
+    void erase(int64_t p_key) {
+        if (find(p_key) == end()) return;
+        for_write(p_key); // the tile is ours from here
+        tiles[(size_t)tile_of(p_key)]->erase(p_key);
+    }
 };
 
 } // namespace godot

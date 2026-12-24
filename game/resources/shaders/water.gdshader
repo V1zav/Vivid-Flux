@@ -16,6 +16,7 @@ uniform int ring_count = 0;
 uniform vec3 absorb = vec3(0.42, 0.13, 0.095); // 1/м для чистой воды; завышено, чтобы цвет был виден на 1–3 м
 uniform float reflections : hint_range(0.0, 1.0) = 1.0;
 
+instance uniform float phase = 0.0; // на сколько эта вода отстаёт от часов мира: после отмотки времени (VividWater::_tell_time)
 instance uniform float changed_at = 0.0; // часы, когда земля изменилась (vivid_hydrology::Move)
 
 varying vec3 world;
@@ -31,7 +32,7 @@ void vertex() {
     // Вода идёт от прежнего уровня к новому: h = h0 (1 - t / T)^2, как в баке с дырой (Торричелли).
     float moved = 0.0;
     if (CUSTOM1.z > 0.0) {
-        float since = mod(clock - changed_at + 3600.0, 3600.0);
+        float since = mod(clock + phase - changed_at + 7200.0, 3600.0);
         float left = 1.0 - clamp((since - CUSTOM1.y) / CUSTOM1.z, 0.0, 1.0);
         moved = CUSTOM1.x * left * left;
     }
@@ -52,7 +53,7 @@ vec3 to_view(vec2 p_uv, float p_depth, mat4 p_inv) {
 // Две фазы карты течения: узор сносит, и пока один слой гаснет, другой начинает заново
 // (Vlachos, Valve 2010; Flick, Catlike Coding).
 vec4 drift(vec2 p_at, vec2 p_flow, float p_scale, float p_period) {
-    float beat = clock / p_period + texture(ripples, p_at * 0.021).b;
+    float beat = (clock + phase) / p_period + texture(ripples, p_at * 0.021).b;
     float a = fract(beat), b = fract(beat + 0.5);
     vec4 first = texture(ripples, (p_at - p_flow * a * p_period) * p_scale);
     vec4 second = texture(ripples, (p_at - p_flow * b * p_period) * p_scale + 0.37);
@@ -83,7 +84,7 @@ void fragment() {
     // На реке узор едет в её собственных координатах: поперёк — метры, вдоль — секунды пути воды. Он движется
     // точно со скоростью потока и сам вытягивается на быстрине. Доли на 3600 с целые: часы шейдера идут по кругу.
     float river = (1.0 - still) * (1.0 - fall);
-    float gone_by = info.y - clock;
+    float gone_by = info.y - clock - phase;
     vec2 downstream = speed > 0.01 ? UV / speed : vec2(1.0, 0.0);
     vec2 across = vec2(-downstream.y, downstream.x);
     vec2 flow = UV + wind * mix(0.05, 0.35, still);
@@ -157,7 +158,7 @@ void fragment() {
     float foam = smoothstep(1.02 - want, 1.32 - want * 0.75, foam_map + 0.12) * step(0.02, want);
     if (fall > 0.0) {
         // Струи: узор тянется вдоль падения и летит вместе с водой.
-        vec2 p = vec2(info.x * 0.33, (info.y - clock) * 0.60);
+        vec2 p = vec2(info.x * 0.33, (info.y - clock - phase) * 0.60);
         float jets = texture(ripples, p).b * 0.6 + texture(ripples, p * vec2(2.3, 1.5) + 0.4).b * 0.4;
         foam = mix(foam, smoothstep(0.34, 0.80, jets + 0.08 * fall), fall);
         // Края рвутся на отдельные струи.

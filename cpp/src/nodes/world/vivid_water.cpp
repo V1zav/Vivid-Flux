@@ -284,7 +284,9 @@ void VividWater::_dispatch(Basin &p_basin) {
     for (const auto &[c, e] : t->edits) latest = MAX(latest, e->latest_time());
     t->was = p_basin.now;
     t->since = _since(p_basin);
-    t->moves = p_basin.ready && terrain->get_world_time() - latest < JUST_CUT;
+    // Since a rewind the clock has not run for this land: what was just cut at that moment is just cut now.
+    const double now = terrain->get_world_time();
+    t->moves = p_basin.ready && now - latest - (latest <= p_basin.was_to ? MAX(0.0, p_basin.was_from - p_basin.was_to) : 0.0) < JUST_CUT;
     in_flight++;
     terrain->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
     WorkerThreadPool::get_singleton()->add_native_task(&VividWater::_work, t);
@@ -296,7 +298,58 @@ void VividWater::edited(const Vector2i &p_chunk) {
     for (Basin &b : basins) if (b.ix == ix && b.iz == iz) b.stale = 0.0f;
 }
 
-float VividWater::_since(const Basin &p_basin) const { return (float)MAX(0.0, terrain->get_world_time() - p_basin.born); }
+float VividWater::_since(const Basin &p_basin) const { return (float)MAX(0.0, (p_basin.back ? p_basin.head : terrain->get_world_time()) - p_basin.born); }
+
+void VividWater::_tell_time(const Basin &p_basin) const {
+    if (!p_basin.mesh) return;
+    const double behind = p_basin.phase + (p_basin.back ? p_basin.head - terrain->get_world_time() : 0.0);
+    p_basin.mesh->set_instance_shader_parameter("changed_at", (float)std::fmod(p_basin.born + p_basin.phase, (double)CLOCK_WRAP));
+    p_basin.mesh->set_instance_shader_parameter("phase", (float)std::fmod(behind, (double)CLOCK_WRAP));
+}
+
+// ===== Back in time (REWIND) =====
+
+void VividWater::begin_back(const std::vector<Vector2i> &p_chunks) {
+    const float cs = (float)terrain->chunk_size;
+    for (Basin &b : basins) {
+        b.back = b.ready && std::any_of(p_chunks.begin(), p_chunks.end(), [&](const Vector2i &c) {
+            return vivid_hydrology::Map::index((c.x + 0.5f) * cs) == b.ix && vivid_hydrology::Map::index((c.y + 0.5f) * cs) == b.iz;
+        });
+        b.head = terrain->get_world_time();
+    }
+}
+
+void VividWater::show_back(double p_head) {
+    for (Basin &b : basins) {
+        if (!b.back) continue;
+        b.head = p_head;
+        bool other = false;
+        while (b.born > p_head && !b.past.empty()) { // the state before this one
+            const Basin::Past was = b.past.back();
+            b.past.pop_back();
+            b.now = was.now;
+            b.born = was.born;
+            if (b.mesh) b.mesh->set_mesh(was.look);
+            other = true;
+        }
+        if (other || b.mesh) _tell_time(b);
+    }
+}
+
+void VividWater::end_back(double p_time) {
+    const double now = terrain->get_world_time();
+    for (Basin &b : basins) {
+        if (!b.back) continue;
+        b.back = false;
+        // It goes on from that moment by today's clock.
+        b.phase += p_time - now;
+        b.born = now - MAX(0.0, p_time - b.born);
+        b.was_from = now;
+        b.was_to = p_time;
+        b.stale = 0.0f; // the land has the last word: a state it was still working out then, or one long forgotten
+        _tell_time(b);
+    }
+}
 
 const VividWater::Basin *VividWater::_basin_at(float p_x, float p_z) const {
     const int ix = vivid_hydrology::Map::index(p_x), iz = vivid_hydrology::Map::index(p_z);
@@ -347,11 +400,21 @@ void VividWater::_apply_one() {
     if (letter.map != map) return; // of another world
     for (Basin &b : basins) {
         if (b.ix != letter.ix || b.iz != letter.iz || !b.busy) continue;
-        b.ready = true;
         b.busy = false;
+        if (b.back) return; // of land that is no more; end_back asks again
+        if (b.ready) {
+            b.past.push_back({ b.born, b.now, b.mesh ? Ref<ArrayMesh>(b.mesh->get_mesh()) : Ref<ArrayMesh>() });
+            if (b.past.size() > PAST_STATES) { // a landslide makes a state every half a second: the shortest one goes, not the one before it all
+                size_t least = 0;
+                const auto stood = [&](size_t i) { return (i + 1 < b.past.size() ? b.past[i + 1].born : terrain->get_world_time()) - b.past[i].born; };
+                for (size_t i = 1; i < b.past.size(); i++) if (stood(i) < stood(least)) least = i;
+                b.past.erase(b.past.begin() + (ptrdiff_t)least);
+            }
+        }
+        b.ready = true;
         b.now = letter.now;
         b.born = terrain->get_world_time();
-        if (b.mesh) b.mesh->set_instance_shader_parameter("changed_at", (float)std::fmod(b.born, (double)CLOCK_WRAP));
+        _tell_time(b);
         if (b.mesh) { b.mesh->set_mesh(letter.mesh); return; }
         if (letter.mesh.is_null()) return;
         b.mesh = memnew(MeshInstance3D);
@@ -359,8 +422,8 @@ void VividWater::_apply_one() {
         b.mesh->set_material_override(material);
         b.mesh->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
         b.mesh->set_position(Vector3((b.ix - 0.5f) * vivid_hydrology::SIZE, 0.0f, (b.iz - 0.5f) * vivid_hydrology::SIZE));
-        b.mesh->set_instance_shader_parameter("changed_at", (float)std::fmod(b.born, (double)CLOCK_WRAP));
         add_child(b.mesh);
+        _tell_time(b);
         return;
     }
 }
@@ -384,6 +447,7 @@ void VividWater::_process(double delta) {
     _apply_one();
     _apply_sound();
     for (Basin &b : basins) { // the edits of one blow come over a few frames, a digger's one after another
+        if (b.back) continue;
         if (b.stale < 0.0f) {
             // All of it has arrived: a mesh without movement, or it would start again when the clock comes round.
             if (b.now && !b.busy && b.now->settles_in > 0.0f && _since(b) > b.now->settles_in + 1.0f && in_flight < AT_ONCE) _dispatch(b);

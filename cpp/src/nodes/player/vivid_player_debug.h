@@ -47,6 +47,7 @@ private:
     void _teleport_to_nearest_biome(int p_biome); // 0=Plains 1=Hills 2=Mountains
 
     // Aims a CSG brush at whatever the camera is looking at and fires it.
+    void _rewind(bool p_all); // the last blow at the place aimed at, or all there were
     enum Cut { CUT_SPHERE, CUT_BLADE, CUT_FLAT, CUT_SLANT };
     void _deform(Cut p_cut);
     // Camera ray against terrain collision; falls back to the analytic surface under the feet

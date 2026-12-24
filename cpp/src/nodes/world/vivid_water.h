@@ -49,6 +49,13 @@ private:
         bool busy = false;              // a worker has it
         float stale = -1.0f;            // seconds since the land in it was cut; < 0: nothing new
         double born = 0.0;              // world time when `now` came on screen; its water moves until born + settles_in
+        // REWIND: a state and its water are functions of time, so an earlier one only has to be shown.
+        struct Past { double born; std::shared_ptr<const vivid_hydrology::Domain> now; Ref<ArrayMesh> look; };
+        std::vector<Past> past;         // states before this one, oldest first
+        bool back = false;              // a rewind shows it
+        double head = 0.0;              // the moment shown then
+        double phase = 0.0;             // seconds its ripples are behind the clock, after rewinds
+        double was_from = -1e300, was_to = 0.0; // the last rewind: from then on it is as at was_to
     };
 
     VividTerrainManager *terrain = nullptr; // the parent
@@ -81,6 +88,8 @@ private:
     float _since(const Basin &p_basin) const;
     const Basin *_basin_at(float p_x, float p_z) const;
     void _apply_one();
+    void _tell_time(const Basin &p_basin) const;
+    static constexpr size_t PAST_STATES = 8; // of one basin; an older moment is worked out from the land
     void _apply_sound();
     void _update_mist(const Vector3 &p_eye);
     void _listen(const Vector3 &p_ear);
@@ -103,6 +112,10 @@ public:
     bool nearest_fall(const Vector3 &p_position, float p_reach, Vector3 &r_at, float &r_drop) const;
     void splash(const Vector3 &p_position, float p_power); // 0.1 a step .. 1 a body .. 5 a rock
     void edited(const Vector2i &p_chunk); // the land there was cut
+    // VividRewind: the basins of these chunks show their past until end_back.
+    void begin_back(const std::vector<Vector2i> &p_chunks);
+    void show_back(double p_head);
+    void end_back(double p_time);
     void set_flood(float p_flood, float p_raining);        // VividWeather
     float get_stage() const;
 

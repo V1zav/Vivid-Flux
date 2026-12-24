@@ -20,11 +20,13 @@ public:
     void open(const VividBlow &p_blow); // main thread
     void process(double delta);
     void clear() { stretches.clear(); }
+    void forget(const std::vector<uint32_t> &p_causes); // sorted
 
 private:
     struct Stretch {
         Vector3 at, along, normal, down; // at: on the surface
         float half_length = 6.0f, half_width = 1.0f, depth = 10.0f, wait = 0.0f;
+        uint32_t cause = 0;
     };
     static constexpr float STEP = 9.0f, SPEED = 90.0f; // metres of a stretch, m/s of the front
     static constexpr float BEAT = 0.1f;                // seconds: a chunk is not meshed anew for every stretch
