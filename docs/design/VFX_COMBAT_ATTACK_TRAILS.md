@@ -280,7 +280,7 @@ func begin() -> void:
 `magic_beam` уже доказал схему: C++ эмитит сигнал с данными (`from,to,element`), GDScript-нода auto-find-ит игрока, `connect`-ится, гоняет GPU-презентацию. `WeaponTrail` — тот же паттерн через `melee_swing` (§4.2). Никакого нового фреймворка, никакой новой зависимости в C++.
 
 ### 9.2. `VividPlayer` (C++)
-- Уже есть: `start_attack()` + окна `ATK_*`, `get_cast_element()`, `get_spectrum()`/`current_spectrum`, `Area3D` hitbox.
+- Уже есть: `start_move()` + окна `ATK_*`, `get_cast_element()`, `get_spectrum()`/`current_spectrum`, `Area3D` hitbox.
 - Нужно добавить (минимум): путь удара в данных и сигнал `melee_swing` с путём, стихией и чистотой (§10, шаг 1). Плюс (позже, с моделью) — сокеты `Tip/Base` на оружии.
 - Мили-стихия ≠ `cast_element` (тот для магии). Источник стихии мили — **ковка оружия руной** (лор §4: «стихийная ковка»). Пока поля нет — временно берём `cast_element` как заглушку, флаг в доке §11.
 
