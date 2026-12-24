@@ -93,6 +93,7 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_max_hp"), &VividPlayer::get_max_hp);
     ADD_SIGNAL(MethodInfo("player_damaged", PropertyInfo(Variant::FLOAT, "amount"), PropertyInfo(Variant::FLOAT, "hp")));
     ADD_SIGNAL(MethodInfo("player_died"));
+    ADD_SIGNAL(MethodInfo("strike_started", PropertyInfo(Variant::OBJECT, "move", PROPERTY_HINT_RESOURCE_TYPE, "VividMove")));
 
     ClassDB::bind_method(D_METHOD("cast_magic"), &VividPlayer::cast_magic);
     ClassDB::bind_method(D_METHOD("cast_wall"), &VividPlayer::cast_wall);
@@ -637,6 +638,12 @@ void VividPlayer::_update_buffer(double delta) {
     if (buffered_command == CMD_NONE) return;
     buffer_timer -= (float)delta;
     if (_try_command(buffered_command) || buffer_timer <= 0.0f) buffered_command = CMD_NONE;
+}
+
+bool VividPlayer::start_attack() {
+    if (!melee.start()) return false;
+    emit_signal("strike_started", melee.get_move());
+    return true;
 }
 
 // ========================================================================

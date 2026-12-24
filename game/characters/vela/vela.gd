@@ -27,6 +27,7 @@ const SWIMS_FROM := 0.62           # of the body under water (vivid_fluid.h)
 const GLIDE_FROM := 13.0          # m/s: no legs run faster, here she lets the wind carry her ..
 const GLIDE_TO := 11.5            # .. and here she runs again. A stand-in until fast travel is a skill
 const BRAKES_FROM := 3.0          # m/s: slower she just stops
+const STANDS_BELOW := 1.0         # m/s: a blow begun slower than this is one of the whole body
 const LONG_IDLE: Array[StringName] = [&"idle_look", &"idle_weight", &"idle_stretch_arms", &"idle_stretch_legs"]
 const OWN_LOOK: Array[StringName] = [&"idle_look", &"idle_stretch_arms", &"idle_stretch_legs"]
 const MET_AT := 72.0              # degrees aside of her chest: a camera nearer to the middle meets her eyes ..
@@ -41,6 +42,8 @@ const HEAD_KEY := KEY_9           # the head follows the look, or the eyes alone
 @export var zoom_step: float = 1.15        # one notch of the wheel
 @export var shift_speed: float = 0.6       # arrows, halves of the picture a second
 @export var turn_speed: float = 12.0       # how fast she turns to where she goes
+@export var strike_turn_speed: float = 30.0 # and to where she strikes
+@export var fists_up_for: float = 4.0      # seconds in the fighting stance after the last blow
 @export var long_idle_after: float = 12.0  # seconds of standing before she looks round or stretches
 @export var eyes_follow := true            # she looks where the crosshair is, and at the camera when it is before her face
 ## Metres a second for clear sky, rain and snow, until the world has a wind of its own; and where it blows to.
@@ -66,6 +69,11 @@ var _weather: Node
 var _top: ShaderMaterial
 var _pull := Vector2.ZERO         # how far the arms draw the top, right and left
 var _trial := &""                  # the clip a key asked for
+var _strike := &""                 # the clip of the blow that runs
+var _strike_time := 0.0            # since it began
+var _strike_length := 0.0
+var _struck := false               # it began since the last frame
+var _fists_up := 0.0               # seconds she still keeps the fighting stance; 0 she stands at ease
 var _facing := Vector3.FORWARD
 var _before := Vector3.ZERO
 var _now := Vector3.ZERO
@@ -103,6 +111,7 @@ func _ready() -> void:
 	_before = _now
 	_facing = -_player.global_basis.z
 	_player.connect(&"magic_beam", func(_a, _b, _c, _d, _e): _aim_time = 0.6)
+	_player.connect(&"strike_started", _on_strike_started)
 	var data: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(DATA_PATH))
 	_moves = Moves.new(_model.find_children("*", "AnimationPlayer", true, false)[0] as AnimationPlayer, data)
 	_moves.play(&"idle", 0.0)
@@ -179,6 +188,16 @@ func _stretch_top() -> void:
 
 
 # ---- the body
+func _on_strike_started(move: VividMove) -> void:
+	if not _moves.has(move.clip):
+		return
+	_strike = move.clip
+	_strike_time = 0.0
+	_strike_length = move.windup_time + move.strike_time + move.recovery_time
+	_struck = true
+	_aim_time = maxf(_aim_time, _strike_length + 0.2)
+
+
 func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
 	var v := _velocity
 	_fall = -v.dot(up)
@@ -188,14 +207,14 @@ func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
 	if Input.is_action_pressed(&"attack") or Input.is_action_pressed(&"cast_wall"):
 		_aim_time = 0.6
 	var way := _facing
-	if _aim_time > 0.0:
+	if _aim_time > 0.0 or _fists_up > 0.0 and pace < STANDS_BELOW:
 		way = -_player.global_basis.z
 	elif pace > 0.4:
 		way = v
 	# Gravity may turn: both are kept across `up`.
 	way = _across(way, up, -_player.global_basis.z)
 	_facing = _across(_facing, up, way)
-	_facing = _facing.rotated(up, _facing.signed_angle_to(way, up) * (1.0 - exp(-turn_speed * delta))).normalized()
+	_facing = _facing.rotated(up, _facing.signed_angle_to(way, up) * (1.0 - exp(-(strike_turn_speed if _strike != &"" else turn_speed) * delta))).normalized()
 	global_transform = Transform3D(Basis.looking_at(_facing, up), sole)
 
 	_moves.tick(delta)
@@ -209,12 +228,16 @@ func _choose_move(pace: float, delta: float) -> void:
 	_air_time = 0.0 if swims or _player.is_on_floor() else _air_time + delta
 	var in_air := _air_time > 0.2 or (_air_time > 0.04 and _fall < -3.0) # a jump at once, a bump of the ground not at all
 	var walks := pace > 0.3 and Input.get_vector(&"move_left", &"move_right", &"move_forward", &"move_back") != Vector2.ZERO
-	_top_pace = maxf(pace, _top_pace * exp(-5.0 * delta))
+	_top_pace = pace if _strike != &"" else maxf(pace, _top_pace * exp(-5.0 * delta)) # what she lost during a blow is not braked for afterwards
 	_gliding = pace > (0.5 if swims else GLIDE_TO if _gliding else GLIDE_FROM)
 	if pace > 0.3 or in_air or _aim_time > 0.0:
 		_trial = &""
 	if pace > 0.3 or in_air or _trial != &"":
 		_still_time = 0.0
+	if _strike != &"" and _strikes_standing(walks or in_air or swims or pace > STANDS_BELOW, delta):
+		return
+	if walks or in_air or swims:
+		_fists_up = 0.0
 	if _trial != &"":
 		if _moves.clip == _trial and _moves.has_ended(): # it ends in the pose the standing loop begins with
 			_trial = &""
@@ -228,18 +251,34 @@ func _choose_move(pace: float, delta: float) -> void:
 	elif flew > 0.2 and not walks and not swims:
 		_moves.play(&"land", 0.06)
 	elif walks:
-		_moves.go(pace, 0.1 if flew > 0.2 else 0.2, 0.0 if flew > 0.2 else 0.2) # the leap ends over her right foot
+		_moves.go(pace, 0.1 if flew > 0.2 else Moves.SETS_OFF, 0.0 if flew > 0.2 else 0.2) # the leap ends over her right foot
 	elif _moves.clip == &"stop" or _moves.clip == &"land":
 		if _moves.has_ended():
 			_moves.play(&"idle", 0.3)
 		elif pace > 1.0 and _moves.time > 0.5: # something carries her on
 			_moves.go(pace, 0.3, 0.2)
-	elif _top_pace > BRAKES_FROM:
+	elif _top_pace > BRAKES_FROM and _strike == &"": # she brakes leaning back, a blow would go to the sky: she runs out first
 		_moves.play(&"stop", 0.12)
 	elif pace > 0.3:
 		_moves.go(pace, 0.2, 0.2)
 	else:
 		_stand(delta)
+
+
+## A blow on the spot has the whole body. In motion the legs go on and the rest strikes; that may begin in the middle of it.
+func _strikes_standing(in_motion: bool, delta: float) -> bool:
+	var first := _struck
+	_struck = false
+	if first and not in_motion:
+		var step := StringName(_strike + "_step") # out of the relaxed pose her front foot steps into the stance
+		_moves.play(_strike if _fists_up > 0.0 else step, 0.06, true)
+		_fists_up = fists_up_for
+	elif in_motion and (first or _moves.clip.begins_with(_strike)):
+		_moves.strike_over(_strike + "_run", _strike_time, &"" if first else _moves.clip)
+	_strike_time += delta
+	if _strike_time >= _strike_length:
+		_strike = &""
+	return not in_motion and _fists_up > 0.0
 
 
 ## Nothing in the air tells the time but the fall itself: rising she is at the beginning of the clip, at the top in its middle.
@@ -259,7 +298,7 @@ func _live(v: Vector3, up: Vector3, pace: float) -> void:
 		gravity = -up * 0.05 # none: nothing to lean against
 	var steps := _air_time <= 0.2 and _trial == &"" and pace > 0.3
 	_life.move(v if _air_time <= 0.2 else Vector3.ZERO, gravity, 0.25 if _gliding else clampf(pace / 6.0, 0.0, 1.0), _moves.get_stride() if steps else -1.0, _moves.get_stride_seconds())
-	var busy := _aim_time > 0.0
+	var busy := _aim_time > 0.0 or _fists_up > 0.0
 	var own := _trial != &"" or LONG_IDLE.has(_moves.clip) # these clips have a face of their own
 	_life.set_blinking(0.0 if own else 0.35 if busy else 1.0)
 	var effort := _life.get_effort()
@@ -272,6 +311,13 @@ func _live(v: Vector3, up: Vector3, pace: float) -> void:
 func _stand(delta: float) -> void:
 	if _aim_time > 0.0:
 		_still_time = 0.0
+	if _fists_up > 0.0:
+		_fists_up -= delta
+		_still_time = 0.0
+		_moves.play(&"fight" if _fists_up > 0.0 else &"guard_down", 0.1)
+		return
+	if _moves.clip == &"guard_down" and not _moves.has_ended():
+		return
 	_still_time += delta
 	if _still_time < long_idle_after:
 		_moves.play(&"idle", 0.3)

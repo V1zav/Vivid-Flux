@@ -148,7 +148,7 @@ public:
     bool is_invulnerable() const { return is_dashing || observer; }
 
     // Combat
-    bool start_attack() { return melee.start(); }
+    bool start_attack();
     VividMelee::Phase get_attack_phase() const { return melee.get_phase(); }
     void take_damage(float amount, Object *source);
     float get_hp() const { return hp; }

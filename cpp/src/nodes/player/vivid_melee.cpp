@@ -4,6 +4,7 @@
 #include <godot_cpp/classes/area3d.hpp>
 #include <godot_cpp/classes/box_shape3d.hpp>
 #include <godot_cpp/classes/collision_shape3d.hpp>
+#include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 
 using namespace godot;
@@ -11,6 +12,7 @@ using namespace godot;
 // A sensor Area3D in front of the body (chest height). It only DEALS damage during the active
 // window; it monitors the enemy layer.
 void VividMelee::setup() {
+    move = ResourceLoader::get_singleton()->load("res://resources/moves/01_jab.tres");
     hitbox = memnew(Area3D);
     hitbox->set_name("MeleeHitbox");
     hitbox->set_collision_layer(vivid_layers::NONE); // не является телом-целью
@@ -27,9 +29,9 @@ void VividMelee::setup() {
 }
 
 bool VividMelee::start() {
-    if (phase != IDLE) return false; // no cancels for now; the input buffer queues it
+    if (phase != IDLE || move.is_null()) return false; // no cancels for now; the input buffer queues it
     phase = STARTUP;
-    timer = startup_time;
+    timer = move->get_windup_time();
     return true;
 }
 
@@ -38,11 +40,11 @@ void VividMelee::update(double delta) {
     timer -= (float)delta;
     switch (phase) {
         case STARTUP:
-            if (timer <= 0.0f) { phase = ACTIVE; timer = active_time; hits.clear(); }
+            if (timer <= 0.0f) { phase = ACTIVE; timer += move->get_strike_time(); hits.clear(); }
             break;
         case ACTIVE:
             _hit_overlapping();
-            if (timer <= 0.0f) { phase = RECOVERY; timer = recovery_time; }
+            if (timer <= 0.0f) { phase = RECOVERY; timer += move->get_recovery_time(); }
             break;
         case RECOVERY:
             if (timer <= 0.0f) phase = IDLE;

@@ -9,3 +9,7 @@ likes = 5
 mass = 2.0
 speed = 7.0
 contact_time = 0.012
+clip = &"jab"
+windup_time = 0.11
+strike_time = 0.055
+recovery_time = 0.305

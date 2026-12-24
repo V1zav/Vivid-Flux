@@ -301,6 +301,45 @@ func _run() -> void:
 				Engine.time_scale = 0.0; vela.set_process(false); look(Vector3(3.0, 1.0, .1), Vector3(0, .88, .1), 40); await shot("ends_%s_%02d" % [what[0], k]); let_go(); await process_frame; await process_frame; Engine.time_scale = 1.0
 			print("[FILM] ", what[0], " ", clips); await wait(1.2)
 		Input.action_release(&"move_forward")
+	if "strike" in ask: # the straight punch out of ease, stance, walk, run, and a stop in the middle: pictures, speed of the fist, way of the feet on the ground
+		let_go(); var sk: Skeleton3D = vela.get("_skeleton"); player.rotation = Vector3.ZERO; vela.set("wind_by_weather", PackedFloat32Array([0, 0, 0]))
+		var cases := ["ease", "stance", "walk", "run", "halt", "set_off"]
+		if cases.any(func(one): return one in ask): cases = cases.filter(func(one): return one in ask) # strike halt run: only these
+		for what: String in cases:
+			var pace: float = {"walk": 1.6, "run": 6.0, "halt": 5.0, "set_off": 4.0}.get(what, 0.0); player.set("speed", maxf(pace, 1.0))
+			if what != "stance": vela.set("_fists_up", 0.0); moves.play(&"idle", 0.0); await wait(.8)
+			if pace > 0.0 and what != "set_off": Input.action_press(&"move_forward"); await wait(1.3)
+			for turn in 2: # first in one go, measured; then again, stopped for the pictures
+				if turn == 1: await wait(.35 if pace > 0.0 or what == "stance" else 0.0)
+				if turn == 1 and what == "ease": vela.set("_fists_up", 0.0); moves.play(&"idle", 0.0); await wait(.8)
+				if turn == 1 and what in ["halt", "set_off"]:
+					if what == "halt": Input.action_press(&"move_forward")
+					else: Input.action_release(&"move_forward")
+					await wait(1.3)
+				player.call("start_attack"); var from := Time.get_ticks_usec(); var t := 0.0; var was := {}; var fastest := 0.0; var fast_at := 0.0; var farthest := 0.0; var far_at := 0.0; var slid := {"Right": 0.0, "Left": 0.0}; var n := 0; var turned := 0.0; var hand := Vector3.ZERO; var jerk := 0.0
+				while t < .8:
+					await process_frame; var dt := root.get_process_delta_time(); t += dt
+					if t > .1 and what == "halt": Input.action_release(&"move_forward")
+					if t > .1 and what == "set_off": Input.action_press(&"move_forward")
+					if turn == 0:
+						var inv := vela.global_transform.affine_inverse(); var fist := inv * (sk.global_transform * sk.get_bone_global_pose(sk.find_bone("LeftMiddleProximal")).origin)
+						was.get_or_add("way", []).append([fist, dt])
+						if was["way"].size() > 3: # over three frames: the pose is a frame behind the clock, one long frame would look like a jump
+							var w: Array = was["way"]; var v: float = (fist - w[-4][0]).length() / (w[-3][1] + w[-2][1] + w[-1][1]); if v > fastest: fastest = v; fast_at = t
+							if -fist.z > farthest: farthest = -fist.z; far_at = t; hand = fist
+						for side: String in slid:
+							var at := sk.global_transform * sk.get_bone_global_pose(sk.find_bone(side + "Toes")).origin
+							if (inv * at).y < .030 and was.has(side): slid[side] += Vector2(at.x - was[side].x, at.z - was[side].z).length()
+							if (inv * at).y < .030: was[side] = at
+							else: was.erase(side)
+							var turn_of := sk.get_bone_pose_rotation(sk.find_bone(side + "UpperArm")); if was.has(side + "a"): jerk = maxf(jerk, rad_to_deg(turn_of.angle_to(was[side + "a"])) / dt / 1000.0)
+							was[side + "a"] = turn_of
+					elif t >= .045 * n and n < 14:
+						Engine.time_scale = 0.0; vela.set_process(false); look(Vector3(2.6, 1.15, -.1), Vector3(0, .92, .15), 40); await shot("strike_%s_%02d" % [what, n]); look(Vector3(-.9, 1.35, 2.5), Vector3(0, .95, 0), 40); await shot("strike_%s_f%02d" % [what, n]); let_go(); await process_frame; await process_frame; Engine.time_scale = 1.0; n += 1
+				if turn == 0: print("[FILM] strike ", what, ": fist m/s ", snappedf(fastest, .1), " at s ", snappedf(fast_at, .01), ", farthest m ", snappedf(farthest, .01), " at s ", snappedf(far_at, .01), " (right, up, back) ", hand.snappedf(.01), ", feet slid on the ground mm right ", roundi(slid["Right"] * 1000), " left ", roundi(slid["Left"] * 1000), ", quickest arm 1000 deg/s ", snappedf(jerk, .1), ", clip ", moves.clip)
+			Input.action_release(&"move_forward")
+			if what == "stance": await wait(4.6); print("[FILM] after the stance ", moves.clip); await wait(.8); print("[FILM] .. ", moves.clip)
+			await wait(.6)
 	if "cost" in ask: # what she and the smoothing of edges cost: GPU ms, frames a second
 		let_go(); vela.set("_zoom", 1.6); vela.set("shift", Vector2(.18, .1)); RenderingServer.viewport_set_measure_render_time(root.get_viewport_rid(), true)
 		for m in ["without", "her", "her_smaa", "her_msaa2", "her_msaa4"]:

@@ -13,6 +13,13 @@
   "sprint-loop": 4.08,
   "dash-loop": 5.4
  },
+ "strike_s": {
+  "jab": [
+   0.11,
+   0.165,
+   0.47
+  ]
+ },
  "long_idle": [
   "idle_look",
   "idle_stretch_arms",

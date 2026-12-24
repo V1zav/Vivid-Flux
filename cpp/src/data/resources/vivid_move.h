@@ -34,8 +34,11 @@ private:
     float speed = 7.0f;           // of the limb at the contact
     float contact_time = 0.012f;
     float push_force = 0.0f;      // above 0 it is a shove held for contact_time, not a blow
+    // Its three moments, marked in the clip: the limb sets off, touches, is back.
     float windup_time = 0.12f;
+    float strike_time = 0.08f;
     float recovery_time = 0.22f;
+    StringName clip;              // of the body that shows it; empty = none yet
     Ref<Curve3D> limb_path;       // during the strike, in the space of the body, right side
 
 protected:
@@ -70,6 +73,10 @@ public:
     float get_push_force() const { return push_force; }
     void set_windup_time(float p_v) { windup_time = p_v < 0.0f ? 0.0f : p_v; }
     float get_windup_time() const { return windup_time; }
+    void set_strike_time(float p_v) { strike_time = p_v < 0.0f ? 0.0f : p_v; }
+    float get_strike_time() const { return strike_time; }
+    void set_clip(const StringName &p_v) { clip = p_v; }
+    StringName get_clip() const { return clip; }
     void set_recovery_time(float p_v) { recovery_time = p_v < 0.0f ? 0.0f : p_v; }
     float get_recovery_time() const { return recovery_time; }
     void set_limb_path(const Ref<Curve3D> &p_v) { limb_path = p_v; }

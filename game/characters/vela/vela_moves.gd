@@ -3,9 +3,16 @@ extends RefCounted
 ##
 ## Walk, jog, run, sprint and dash are equally long and begin with her right foot touching down. So neighbours can be mixed
 ## at any speed, and how fast the mixture plays follows from the length of its stride: a foot on the ground stays where it is.
+##
+## A blow is a clip of the whole body when she stands. When she moves, the legs go on and only the part above the pelvis strikes (`strike_over`).
 
 const GAIT := &"gait"
 const GAITS: Array[StringName] = [&"walk", &"jog", &"run", &"sprint", &"dash"]
+const LEGS: Array[String] = ["Root", "Hips", "UpperLeg", "LowerLeg", "Foot", "Toes", "Glute", "Thigh", "Knee"] # what a blow in motion leaves to the gait
+const OVER_IN := 0.15            # seconds in which the upper body leaves the gait for a blow ..
+const OVER_OUT := 0.3            # .. and comes back ..
+const OVER_ENDS := 0.15          # .. from so many seconds before the clip ends: the arm is home by then
+const SETS_OFF := 0.2            # seconds in which her legs go over from a standing clip to the gait
 
 var clip := &""                  # the one that plays; GAIT for any walk or run
 var time := 0.0                  # since it began
@@ -16,6 +23,11 @@ var _strides := PackedFloat32Array() # metres of two steps
 var _cycle := 1.0                # seconds of a gait clip
 var _rate := 1.0
 var _length := {}
+var _blow := AnimationNodeAnimation.new()
+var _over := 0.0                 # how much of the upper body the blow has
+var _over_left := 0.0            # seconds of it
+var _begun := AnimationNodeAnimation.new() # the clip of the standing blow she sets off out of
+var _turned := 1.0               # how far she came from it to the one for the gait
 
 
 func _init(player: AnimationPlayer, data: Dictionary) -> void:
@@ -46,7 +58,31 @@ func _init(player: AnimationPlayer, data: Dictionary) -> void:
 		plan.add_node(one + "_at", AnimationNodeTimeSeek.new())
 		plan.connect_node(one + "_at", 0, one)
 		_add_input(plan, one, one + "_at")
-	plan.connect_node(&"output", 0, &"switch")
+	var over := AnimationNodeBlend2.new()
+	over.filter_enabled = true
+	for one in player.get_animation_list():
+		var clip_of := player.get_animation(one)
+		for i in clip_of.get_track_count():
+			var path := clip_of.track_get_path(i)
+			if not LEGS.any(func(part): return path.get_concatenated_subnames().contains(part)):
+				over.set_filter_path(path, true)
+	plan.add_node(&"over", over)
+	_blow.animation = GAITS[0]
+	plan.add_node(&"blow", _blow)
+	plan.add_node(&"blow_at", AnimationNodeTimeSeek.new())
+	plan.connect_node(&"blow_at", 0, &"blow")
+	_begun.animation = GAITS[0]
+	plan.add_node(&"begun", _begun)
+	plan.add_node(&"begun_at", AnimationNodeTimeSeek.new())
+	plan.connect_node(&"begun_at", 0, &"begun")
+	var turned := AnimationNodeBlend2.new()
+	turned.sync = true # both keep the time while only one is seen
+	plan.add_node(&"turned", turned)
+	plan.connect_node(&"turned", 0, &"begun_at")
+	plan.connect_node(&"turned", 1, &"blow_at")
+	plan.connect_node(&"over", 0, &"switch")
+	plan.connect_node(&"over", 1, &"turned")
+	plan.connect_node(&"output", 0, &"over")
 	_tree = AnimationTree.new()
 	_tree.tree_root = plan
 	player.add_sibling(_tree)
@@ -70,8 +106,8 @@ func go(pace: float, blend: float, phase: float) -> void:
 
 
 ## Any other clip, from its beginning. `blend`: seconds in which the one before it fades.
-func play(p_clip: StringName, blend: float) -> void:
-	if clip == p_clip:
+func play(p_clip: StringName, blend: float, again := false) -> void:
+	if clip == p_clip and not again:
 		return
 	clip = p_clip
 	time = 0.0
@@ -84,8 +120,32 @@ func hold(share: float) -> void:
 	_tree.set("parameters/%s_at/seek_request" % clip, share * _length[clip])
 
 
+## The part above the pelvis plays this clip from its second `from` on, whatever the legs do. `begun`: the standing clip that has
+## already brought the arm to this moment. The chest leaves it as fast as the pelvis turns into the gait, so the fist keeps its line.
+func strike_over(p_clip: StringName, from: float, begun := &"") -> void:
+	_turned = 1.0
+	if begun != &"":
+		_turned = 0.0
+		_over = 1.0
+		_begun.animation = begun
+		_tree.set(&"parameters/begun_at/seek_request", from)
+	_blow.animation = p_clip
+	_over_left = _length[p_clip] - from
+	_tree.set(&"parameters/blow_at/seek_request", from)
+
+
+func has(p_clip: StringName) -> bool:
+	return _length.has(p_clip)
+
+
 func tick(delta: float) -> void:
 	time += delta
+	_over_left -= delta
+	var strikes := _over_left > OVER_ENDS
+	_over = move_toward(_over, 1.0 if strikes else 0.0, delta / (OVER_IN if strikes else OVER_OUT))
+	_turned = minf(1.0, _turned + delta / SETS_OFF)
+	_tree.set(&"parameters/turned/blend_amount", _turned)
+	_tree.set(&"parameters/over/blend_amount", smoothstep(0.0, 1.0, _over))
 
 
 func has_ended() -> bool:

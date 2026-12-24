@@ -54,9 +54,15 @@ void VividMove::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_windup_time", "p_v"), &VividMove::set_windup_time);
     ClassDB::bind_method(D_METHOD("get_windup_time"), &VividMove::get_windup_time);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "windup_time", PROPERTY_HINT_RANGE, "0,2,0.01,suffix:s"), "set_windup_time", "get_windup_time");
+    ClassDB::bind_method(D_METHOD("set_strike_time", "p_v"), &VividMove::set_strike_time);
+    ClassDB::bind_method(D_METHOD("get_strike_time"), &VividMove::get_strike_time);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "strike_time", PROPERTY_HINT_RANGE, "0,2,0.01,suffix:s"), "set_strike_time", "get_strike_time");
     ClassDB::bind_method(D_METHOD("set_recovery_time", "p_v"), &VividMove::set_recovery_time);
     ClassDB::bind_method(D_METHOD("get_recovery_time"), &VividMove::get_recovery_time);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "recovery_time", PROPERTY_HINT_RANGE, "0,2,0.01,suffix:s"), "set_recovery_time", "get_recovery_time");
+    ClassDB::bind_method(D_METHOD("set_clip", "p_v"), &VividMove::set_clip);
+    ClassDB::bind_method(D_METHOD("get_clip"), &VividMove::get_clip);
+    ADD_PROPERTY(PropertyInfo(Variant::STRING_NAME, "clip"), "set_clip", "get_clip");
     ClassDB::bind_method(D_METHOD("set_limb_path", "p_v"), &VividMove::set_limb_path);
     ClassDB::bind_method(D_METHOD("get_limb_path"), &VividMove::get_limb_path);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "limb_path", PROPERTY_HINT_RESOURCE_TYPE, "Curve3D"), "set_limb_path", "get_limb_path");
