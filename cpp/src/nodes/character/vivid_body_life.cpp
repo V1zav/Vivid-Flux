@@ -133,6 +133,7 @@ void VividBodyLife::_process_modification() {
         frame = now;
         breath.advance(work, stride, stride_seconds, delta);
         blinks.advance(often, delta);
+        if (steady) lean.known = velocity; // as if nothing sped her up: she comes upright
         lean.advance(velocity, up, gravity, delta);
         for (Face &face : faces) face.shown += (face.wanted - face.shown) * (1.0f - std::exp(-delta / FACE_SECONDS));
     }
@@ -166,6 +167,7 @@ Dictionary VividBodyLife::probe() const {
 
 void VividBodyLife::_bind_methods() {
     ClassDB::bind_method(D_METHOD("setup", "numbers"), &VividBodyLife::setup);
+    ClassDB::bind_method(D_METHOD("set_steady", "steady"), &VividBodyLife::set_steady);
     ClassDB::bind_method(D_METHOD("set_bow", "angle"), &VividBodyLife::set_bow);
     ClassDB::bind_method(D_METHOD("move", "velocity", "gravity", "work", "stride", "stride_seconds"), &VividBodyLife::move);
     ClassDB::bind_method(D_METHOD("set_face", "name", "much"), &VividBodyLife::set_face);

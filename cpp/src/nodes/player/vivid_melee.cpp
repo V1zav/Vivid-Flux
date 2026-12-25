@@ -26,10 +26,10 @@ namespace {
 // Every move; the ones without a clip of their own borrow the picture, the way and the pace of another (LENT):
 // what is seen still is what hits, only the numbers are theirs. A clip in the .tres makes the loan void.
 const struct { const char *name, *lent; } MOVES[] = {
-    { "01_jab", nullptr }, { "02_power_straight", "01_jab" }, { "03_lunge", "01_jab" }, { "04_uppercut", "05_hook" },
-    { "05_hook", nullptr }, { "06_elbow", "05_hook" }, { "07_push_kick", "11_roundhouse" }, { "08_axe_kick", "11_roundhouse" },
-    { "09_knee", "11_roundhouse" }, { "10_sweep", "11_roundhouse" }, { "11_roundhouse", nullptr }, { "12_spinning_kick", "11_roundhouse" },
-    { "13_shove", nullptr }, { "19_backfist", "05_hook" }, { "20_back_kick", "11_roundhouse" } };
+    { "01_jab", nullptr }, { "02_power_straight", nullptr }, { "03_lunge", "02_power_straight" }, { "04_uppercut", nullptr },
+    { "05_hook", nullptr }, { "06_elbow", nullptr }, { "07_push_kick", nullptr }, { "08_axe_kick", "11_roundhouse" },
+    { "09_knee", nullptr }, { "10_sweep", "11_roundhouse" }, { "11_roundhouse", nullptr }, { "12_spinning_kick", nullptr },
+    { "13_shove", nullptr }, { "19_backfist", nullptr }, { "20_back_kick", nullptr } };
 constexpr float HOLD_AFTER = 0.18f;      // s: a tap is over by then, a guess
 constexpr float HEAVY_LOAD = 0.20f;      // s the heavy one gathers beyond its wind-up, a guess
 constexpr float CHAINS_FROM = 0.5f;      // of the recovery: from here the next blow may begin, a guess
@@ -42,6 +42,8 @@ constexpr float SKIN = 800.0f;           // N a hide holds (COMBAT 7)
 constexpr float AIDED_COS = 0.7f;        // 45 degrees
 constexpr float AIDED_BEYOND = 0.8f;
 constexpr float AIDED_ABOVE = 0.5f;      // of the radius: she aims at the upper half of what she hits
+constexpr float STANDS_BELOW = 3.0f;     // m/s: a key of direction pressed a tenth of a second before the blow is not a run yet
+constexpr float TOUCH_DEPTH = 0.08f;     // a step ends where the limb goes this deep into the target
 // Until scars replace hp (COMBAT_PLAN, stage 4): a jab takes the 12 it always took, the rest grow slower than their crack.
 constexpr float JAB_HP = 12.0f, JAB_CRACK = 18.3f, CRACK_POWER = 0.4f;
 
@@ -146,6 +148,8 @@ bool VividMelee::start(const Press &p_press, bool p_held, const Vector3 &p_sole,
     since = 0.0f;
     hits.clear();
     stopped = false;
+    const Vector3 v = body.get_velocity();
+    rooted = burst <= 0.0f && body.is_on_floor() && (v - p_up * v.dot(p_up)).length() < STANDS_BELOW;
     phase = STARTUP;
     _take(best);
     _aim(p_sole, p_up);
@@ -187,9 +191,9 @@ void VividMelee::_aim(const Vector3 &p_sole, const Vector3 &p_up) {
     const float far = reach + move->get_step_distance() + AIDED_BEYOND;
     const int touch = MIN((int)path.size() - 1, (int)std::lround(move->get_strike_time() * PATH_RATE));
     // On the run she is nearer by the time of the touch.
-    const Vector3 sole = p_sole + (move->get_plants() && burst <= 0.0f ? Vector3() : _goes_in(MAX(0.0f, move->get_windup_time() - time) + move->get_strike_time(), p_up));
+    const Vector3 sole = p_sole + ((move->get_plants() || rooted) && burst <= 0.0f ? Vector3() : _goes_in(MAX(0.0f, move->get_windup_time() - time) + move->get_strike_time(), p_up));
     const Vector3 from = sole + p_up * path[touch].y;
-    float best = 0.0f, high = 0.0f;
+    float best = 0.0f, high = 0.0f, gap = far;
     const TypedArray<Node> enemies = body.get_tree()->get_nodes_in_group("enemy");
     for (int i = 0; i < enemies.size(); i++) {
         const VividEnemy *e = Object::cast_to<VividEnemy>(enemies[i]);
@@ -203,9 +207,12 @@ void VividMelee::_aim(const Vector3 &p_sole, const Vector3 &p_up) {
         const float score = aligned / (1.0f + MAX(0.0f, away));
         if (score <= best) continue;
         best = score;
+        gap = away;
         high = to.dot(p_up) + radius * AIDED_ABOVE;
         if (level.length() > 0.3f) way = level.normalized();
     }
+    // She steps no farther than to the touch: a full step takes her into whoever stands close, and the blow passes over. A shove walks on.
+    if (time == 0.0f) step = move->is_shove() ? move->get_step_distance() : CLAMP(gap + path[touch].z + TOUCH_DEPTH, 0.0f, move->get_step_distance());
     if (best > 0.0f && path[touch].y > vivid_strike::WAIST) // a leg goes where its clip goes
         bend = vivid_strike::bend_to(-path[touch].z, path[touch].y - vivid_strike::WAIST, high - vivid_strike::WAIST);
 }
@@ -218,8 +225,14 @@ Vector3 VividMelee::_limb_at(float p_time, const Vector3 &p_sole, const Vector3 
     return p_sole + way.cross(p_up) * p.x + p_up * p.y - way * p.z;
 }
 
+bool VividMelee::holds_feet() const {
+    if (phase == IDLE) return false;
+    // The feet are free again when the next blow may come.
+    return move->get_plants() || (rooted && time < move->get_windup_time() + move->get_strike_time() + CHAINS_FROM * move->get_recovery_time());
+}
+
 float VividMelee::step_speed() const {
-    return phase == IDLE || waits ? 0.0f : vivid_strike::step_speed(move->get_step_distance(), move->get_step_time(), time);
+    return phase == IDLE || waits ? 0.0f : vivid_strike::step_speed(step, move->get_step_time(), time);
 }
 
 Vector3 VividMelee::take_recoil() {

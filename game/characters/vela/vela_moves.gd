@@ -4,6 +4,9 @@ extends RefCounted
 ## Walk, jog, run, sprint and dash are equally long and begin with her right foot touching down. So neighbours can be mixed
 ## at any speed, and how fast the mixture plays follows from the length of its stride: a foot on the ground stays where it is.
 ##
+## In a fight nothing is mixed: `cut` goes over to the next clip at once and VividBodyInertia lets the speed she had die away,
+## so one blow flows out of the one before it.
+##
 ## A blow is a clip of the whole body when she stands. When she moves, the legs go on and only the part above the pelvis strikes (`strike_over`).
 
 const GAIT := &"gait"
@@ -12,10 +15,12 @@ const LEGS: Array[String] = ["Root", "Hips", "UpperLeg", "LowerLeg", "Foot", "To
 const OVER_IN := 0.15            # seconds in which the upper body leaves the gait for a blow ..
 const OVER_OUT := 0.3            # .. and comes back ..
 const OVER_ENDS := 0.15          # .. from so many seconds before the clip ends: the arm is home by then
+const OVER_NEXT := 0.16         # .. and in which one blow in motion goes over into the next
 const SETS_OFF := 0.2            # seconds in which her legs go over from a standing clip to the gait
 
 var clip := &""                  # the one that plays; GAIT for any walk or run
 var time := 0.0                  # since it began
+var inertia: VividBodyInertia    # of her skeleton
 var _tree: AnimationTree
 var _switch := AnimationNodeTransition.new()
 var _speeds := PackedFloat32Array()  # m/s, of the clips in GAITS
@@ -115,6 +120,14 @@ func play(p_clip: StringName, blend: float, again := false) -> void:
 	_tree.set(&"parameters/switch/transition_request", String(p_clip))
 
 
+## The same without a mixture: she goes on with the speed she has, and after `seconds` nothing is left of it.
+func cut(p_clip: StringName, seconds: float, again := false) -> void:
+	if clip == p_clip and not again:
+		return
+	inertia.begin(seconds)
+	play(p_clip, 0.0, again)
+
+
 ## Holds the clip at a moment of its own, in shares of its length (0 .. 1).
 func hold(share: float) -> void:
 	_tree.set("parameters/%s_at/seek_request" % clip, share * _length[clip])
@@ -124,6 +137,8 @@ func hold(share: float) -> void:
 ## already brought the arm to this moment. The chest leaves it as fast as the pelvis turns into the gait, so the fist keeps its line.
 func strike_over(p_clip: StringName, from: float, begun := &"") -> void:
 	_turned = 1.0
+	if begun == &"" and _over > 0.0:
+		inertia.begin(OVER_NEXT)
 	if begun != &"":
 		_turned = 0.0
 		_over = 1.0

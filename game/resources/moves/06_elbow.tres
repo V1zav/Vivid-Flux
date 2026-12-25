@@ -1,5 +1,12 @@
 [gd_resource type="VividMove" format=3]
 
+[sub_resource type="Curve3D" id="limb"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 0, 0, 0, -0.3524, 1.1197, 0.041, 0, 0, 0, 0, 0, 0, -0.3203, 1.1744, -0.0397, 0, 0, 0, 0, 0, 0, -0.2381, 1.2078, -0.149, 0, 0, 0, 0, 0, 0, -0.1286, 1.2155, -0.2389, 0, 0, 0, 0, 0, 0, -0.0385, 1.2055, -0.2873, 0, 0, 0, 0, 0, 0, 0.0174, 1.1841, -0.3122, 0, 0, 0, 0, 0, 0, 0.061, 1.1571, -0.3272, 0, 0, 0, 0, 0, 0, 0.0956, 1.1434, -0.3348),
+"tilts": PackedFloat32Array(0, 0, 0, 0, 0, 0, 0, 0)
+}
+point_count = 8
+
 [resource]
 display_name = "Elbow"
 nature = 1
@@ -11,3 +18,11 @@ likes = 5
 mass = 5.0
 speed = 10.0
 contact_time = 0.015
+clip = &"elbow"
+windup_time = 0.15
+strike_time = 0.07
+recovery_time = 0.4
+limb_path = SubResource("limb")
+limb_radius = 0.09
+step_distance = 0.4
+step_time = 0.19

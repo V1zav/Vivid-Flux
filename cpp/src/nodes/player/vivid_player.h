@@ -177,6 +177,7 @@ public:
     int get_body_position() const { return melee.get_position(); } // VividMove::Position bits
     float get_strike_time() const { return melee.get_clip_time(); }
     bool is_strike_heavy() const { return melee.is_heavy(); }
+    bool holds_feet() const { return melee.holds_feet(); }
     void take_damage(float amount, Object *source);
     // A body of so many kg runs into her at p_velocity: dodged, turned aside, caught on the arms or felt.
     enum BlowEnd { BLOW_HIT, BLOW_DODGED, BLOW_BLOCKED, BLOW_PARRIED };

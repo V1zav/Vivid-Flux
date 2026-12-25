@@ -1,5 +1,12 @@
 [gd_resource type="VividMove" format=3]
 
+[sub_resource type="Curve3D" id="limb"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 0, 0, 0, 0.2179, 1.1512, -0.1719, 0, 0, 0, 0, 0, 0, 0.2214, 1.1628, -0.233, 0, 0, 0, 0, 0, 0, 0.218, 1.1874, -0.3347, 0, 0, 0, 0, 0, 0, 0.1996, 1.2091, -0.4635, 0, 0, 0, 0, 0, 0, 0.1763, 1.212, -0.575, 0, 0, 0, 0, 0, 0, 0.1552, 1.2063, -0.6395, 0, 0, 0, 0, 0, 0, 0.1279, 1.1983, -0.6729, 0, 0, 0, 0, 0, 0, 0.0986, 1.1889, -0.6954),
+"tilts": PackedFloat32Array(0, 0, 0, 0, 0, 0, 0, 0)
+}
+point_count = 8
+
 [resource]
 display_name = "Power straight"
 nature = 0
@@ -10,3 +17,9 @@ likes = 6
 mass = 5.0
 speed = 9.5
 contact_time = 0.014
+clip = &"cross"
+windup_time = 0.15
+strike_time = 0.075
+recovery_time = 0.395
+limb_path = SubResource("limb")
+limb_radius = 0.09

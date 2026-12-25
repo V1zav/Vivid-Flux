@@ -1,5 +1,12 @@
 [gd_resource type="VividMove" format=3]
 
+[sub_resource type="Curve3D" id="limb"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 0, 0, 0, 0.1763, 0.8564, -0.1228, 0, 0, 0, 0, 0, 0, 0.1651, 0.883, -0.1838, 0, 0, 0, 0, 0, 0, 0.1503, 0.9805, -0.2691, 0, 0, 0, 0, 0, 0, 0.1419, 1.1346, -0.3413, 0, 0, 0, 0, 0, 0, 0.1307, 1.2796, -0.3935, 0, 0, 0, 0, 0, 0, 0.1045, 1.3759, -0.4326, 0, 0, 0, 0, 0, 0, 0.0694, 1.4123, -0.4545, 0, 0, 0, 0, 0, 0, 0.0293, 1.3944, -0.4687, 0, 0, 0, 0, 0, 0, 0.0046, 1.3504, -0.4827),
+"tilts": PackedFloat32Array(0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+point_count = 9
+
 [resource]
 display_name = "Uppercut"
 nature = 3
@@ -11,3 +18,11 @@ likes = 24
 mass = 3.0
 speed = 10.0
 contact_time = 0.015
+clip = &"uppercut"
+windup_time = 0.17
+strike_time = 0.08
+recovery_time = 0.37
+limb_path = SubResource("limb")
+limb_radius = 0.09
+step_distance = 0.25
+step_time = 0.2

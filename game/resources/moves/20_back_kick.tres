@@ -1,5 +1,12 @@
 [gd_resource type="VividMove" format=3]
 
+[sub_resource type="Curve3D" id="limb"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 0, 0, 0, 0.0922, 0.5199, 0.1371, 0, 0, 0, 0, 0, 0, 0.1234, 0.5424, 0.0623, 0, 0, 0, 0, 0, 0, 0.179, 0.585, -0.102, 0, 0, 0, 0, 0, 0, 0.2255, 0.6533, -0.342, 0, 0, 0, 0, 0, 0, 0.2092, 0.7492, -0.6117, 0, 0, 0, 0, 0, 0, 0.1149, 0.8573, -0.8136, 0, 0, 0, 0, 0, 0, 0.034, 0.9204, -0.8941, 0, 0, 0, 0, 0, 0, -0.0063, 0.9413, -0.9079, 0, 0, 0, 0, 0, 0, -0.0221, 0.943, -0.9156, 0, 0, 0, 0, 0, 0, -0.0234, 0.9323, -0.9186),
+"tilts": PackedFloat32Array(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+point_count = 10
+
 [resource]
 display_name = "Back kick"
 nature = 3
@@ -10,3 +17,10 @@ likes = 4
 mass = 12.0
 speed = 8.0
 contact_time = 0.04
+clip = &"back_kick"
+windup_time = 0.14
+strike_time = 0.095
+recovery_time = 0.605
+limb_path = SubResource("limb")
+limb_radius = 0.16
+plants = true

@@ -29,6 +29,7 @@ const GLIDE_FROM := 13.0          # m/s: no legs run faster, here she lets the w
 const GLIDE_TO := 11.5            # .. and here she runs again. A stand-in until fast travel is a skill
 const BRAKES_FROM := 3.0          # m/s: slower she just stops
 const PARRY_LASTS := 0.4          # s, the clip
+const CAUGHT_LASTS := 0.5         # s a blow on her guard throws her back, the clip
 const DUCK_LASTS := 0.4            # s she bends down when she dodges on the spot
 const STANDS_BELOW := 1.0         # m/s: a blow begun slower than this is one of the whole body
 const LONG_IDLE: Array[StringName] = [&"idle_look", &"idle_weight", &"idle_stretch_arms", &"idle_stretch_legs"]
@@ -36,7 +37,9 @@ const OWN_LOOK: Array[StringName] = [&"idle_look", &"idle_stretch_arms", &"idle_
 const MET_AT := 72.0              # degrees aside of her chest: a camera nearer to the middle meets her eyes ..
 const LEFT_AT := 79.0             # .. and loses them here, the end of her reach (vivid_gaze.h)
 ## The ends of what strikes, near and far: between them the trail is drawn.
-const LIMB := {&"jab": ["LeftMiddleProximal"], &"hook": ["LeftMiddleProximal"], &"kick": ["RightLowerLeg", "RightToes"], &"shove": []}
+const LIMB := {&"jab": ["LeftMiddleProximal"], &"hook": ["LeftMiddleProximal"], &"kick": ["RightLowerLeg", "RightToes"], &"shove": [], &"cross": ["RightMiddleProximal"],
+	&"uppercut": ["RightMiddleProximal"], &"elbow": ["LeftLowerArm"], &"backfist": ["RightMiddleProximal"], &"knee": ["RightLowerLeg"],
+	&"push_kick": ["RightToes"], &"spin_kick": ["RightLowerLeg", "RightToes"], &"back_kick": ["RightToes"]}
 const NEAR := 1.6                 # metres: a camera that looks into her face, not at her
 ## To judge joints and springs by eye: a key plays its clip, the same key or a step ends it. 0 .. 3 are the teleports.
 const TRIALS := {&"test_arms": KEY_4, &"test_legs": KEY_5, &"test_trunk": KEY_6, &"test_jiggle": KEY_7, &"test_head": KEY_8}
@@ -84,6 +87,7 @@ var _struck := false               # it began since the last frame
 var _chained := false              # .. out of another blow
 var _parry := 0.0                  # seconds the parry still shows
 var _duck := 0.0
+var _caught := 0.0                 # .. and the blow that met her guard
 var _covers := false               # the arms are up before the face
 var _fists_up := 0.0               # seconds she still keeps the fighting stance; 0 she stands at ease
 var _facing := Vector3.FORWARD
@@ -133,6 +137,8 @@ func _ready() -> void:
 	var made := Look.dress(_model, data, world.environment if world.environment else world.fallback_environment)
 	_top = made["VL_Top"]
 	_skeleton = _model.find_children("*", "Skeleton3D", true, false)[0] as Skeleton3D
+	_moves.inertia = VividBodyInertia.new() # before all of them: it works on the clips alone
+	_skeleton.add_child(_moves.inertia)
 	_life = VividBodyLife.new() # first the body, then the look, last the hair: it hangs on the head that is already turned
 	_skeleton.add_child(_life)
 	_life.setup(data["life"])
@@ -226,7 +232,10 @@ func _on_blow_met(end: int, at: Vector3, push: Vector3) -> void:
 	if parried:
 		_parry = PARRY_LASTS
 		if _moves.clip == &"parry": # another one at once
-			_moves.play(&"parry", 0.05, true)
+			_moves.cut(&"parry", 0.08, true)
+	elif _moves.clip == &"block" or _moves.clip == &"block_hit":
+		_caught = CAUGHT_LASTS
+		_moves.cut(&"block_hit", 0.08, true)
 
 
 func _on_dodged(direction: int) -> void:
@@ -235,7 +244,7 @@ func _on_dodged(direction: int) -> void:
 	if direction == 0:
 		_duck = DUCK_LASTS
 		if _player.is_on_floor():
-			_moves.play(&"duck", 0.05, true)
+			_moves.cut(&"duck", _calmed(0.1), true)
 
 
 func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
@@ -281,13 +290,14 @@ func _choose_move(pace: float, delta: float) -> void:
 		_strike = &""
 		_moves.uncover()
 	_parry -= delta
+	_caught -= delta
 	_duck -= delta
 	if _strike == &"" and _covers_up(walks or in_air or swims):
 		return
 	if _duck > 0.0 and _strike == &"" and _moves.clip == &"duck" and not (walks or in_air or swims):
 		_fists_up = fists_up_for
 		return
-	if _strike != &"" and _strikes_standing(not _blow.plants and (walks or in_air or swims or pace > STANDS_BELOW), delta):
+	if _strike != &"" and _strikes_standing(not _blow.plants and not _player.call(&"holds_feet") and (walks or in_air or swims or pace > STANDS_BELOW), delta):
 		return
 	if walks or in_air or swims:
 		_fists_up = 0.0
@@ -318,6 +328,11 @@ func _choose_move(pace: float, delta: float) -> void:
 		_stand(delta)
 
 
+## Seconds to go over into a guard or a dodge: a leg in the air is a metre from home and cannot be there at once.
+func _calmed(seconds: float) -> float:
+	return maxf(seconds, 0.4) if _blow and _moves.clip.begins_with(_blow.clip) and not _moves.has_ended() else seconds
+
+
 ## The guard: on the spot with the whole body, else with the arms over whatever the legs do.
 func _covers_up(in_motion: bool) -> bool:
 	var covers: bool = _player.call(&"is_guarding") or _parry > 0.0
@@ -331,7 +346,7 @@ func _covers_up(in_motion: bool) -> bool:
 	if in_motion:
 		_moves.cover_over(&"parry_run" if _parry > 0.0 else &"block_run")
 	else:
-		_moves.play(&"parry" if _parry > 0.0 else &"block", 0.05 if _parry > 0.0 else 0.1)
+		_moves.cut(&"parry" if _parry > 0.0 else &"block_hit" if _caught > 0.0 else &"block", _calmed(0.08 if _parry > 0.0 else 0.15))
 	return not in_motion
 
 
@@ -341,7 +356,7 @@ func _strikes_standing(in_motion: bool, delta: float) -> bool:
 	_struck = false
 	if first and not in_motion:
 		var step := StringName(_strike + "_step") # out of the relaxed pose her front foot steps into the stance
-		_moves.play(_strike if _fists_up > 0.0 else step, 0.12 if _chained else 0.06, true)
+		_moves.cut(_strike if _fists_up > 0.0 else step, 0.16 if _chained else 0.1, true) # by the touch it is over
 		_fists_up = fists_up_for
 	elif in_motion and (first or _moves.clip.begins_with(_strike)):
 		_moves.strike_over(_strike + "_run", _strike_time, &"" if first else _moves.clip)
@@ -388,6 +403,7 @@ func _live(v: Vector3, up: Vector3, pace: float) -> void:
 		gravity = -up * 0.05 # none: nothing to lean against
 	var steps := _air_time <= 0.2 and _trial == &"" and pace > 0.3
 	v -= _player.call(&"get_strike_step") # the clip of a shove leans by itself
+	_life.set_steady(_strike != &"" and _player.call(&"holds_feet"))
 	_life.move(v if _air_time <= 0.2 else Vector3.ZERO, gravity, 0.25 if _gliding else clampf(pace / 6.0, 0.0, 1.0), _moves.get_stride() if steps else -1.0, _moves.get_stride_seconds())
 	var busy := _aim_time > 0.0 or _fists_up > 0.0
 	var own := _trial != &"" or LONG_IDLE.has(_moves.clip) # these clips have a face of their own
@@ -402,10 +418,12 @@ func _live(v: Vector3, up: Vector3, pace: float) -> void:
 func _stand(delta: float) -> void:
 	if _aim_time > 0.0:
 		_still_time = 0.0
+	if _strike != &"": # begun on the way, and now she stands: the legs go into the stance under it
+		_fists_up = fists_up_for
 	if _fists_up > 0.0:
 		_fists_up -= delta
 		_still_time = 0.0
-		_moves.play(&"fight" if _fists_up > 0.0 else &"guard_down", 0.1)
+		_moves.cut(&"fight" if _fists_up > 0.0 else &"guard_down", 0.2)
 		return
 	if _moves.clip == &"guard_down" and not _moves.has_ended():
 		return

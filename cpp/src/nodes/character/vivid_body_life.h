@@ -39,6 +39,7 @@ private:
     Vector3 velocity, up = Vector3(0, 1, 0);
     float gravity = 9.81f;
     float bow = 0.0f;
+    bool steady = false;
     void _bow(Skeleton3D *p_skeleton);
     uint64_t frame = 0;
 
@@ -53,6 +54,7 @@ public:
     void setup(const Dictionary &p_numbers);
     // Every frame. p_work: 0 rest .. 1 a run. p_stride: how far the stride is, 0 .. 1, below 0 when she does not step.
     void move(const Vector3 &p_velocity, const Vector3 &p_gravity, float p_work, float p_stride, float p_stride_seconds);
+    void set_steady(bool p_steady) { steady = p_steady; } // the clip has its own lean: a blow of the whole body
     void set_bow(float p_angle) { bow = p_angle; } // radians ahead and down from the waist, at once: a blow at something low
     void set_face(const StringName &p_name, float p_much); // goes there softly
     void set_blinking(float p_often) { often = p_often; }  // 1 at rest, less when the eyes are busy, 0 never

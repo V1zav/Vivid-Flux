@@ -5,7 +5,13 @@ extends SceneTree
 
 const MOVES := {"jab": [&"attack", false], "hook": [&"attack", true], "kick": [&"kick", true], "shove": [&"shove", false]} # action, A held
 const NAMES := ["stands", "steps", "falls"]
-const LIMB := {"jab": ["LeftMiddleProximal"], "hook": ["LeftMiddleProximal"], "kick": ["RightFoot", "RightToes"], "shove": ["LeftMiddleProximal", "RightMiddleProximal"]}
+const LIMB := {&"jab": ["LeftMiddleProximal"], &"hook": ["LeftMiddleProximal"], &"kick": ["RightFoot", "RightToes"], &"shove": ["LeftMiddleProximal", "RightMiddleProximal"],
+	&"cross": ["RightMiddleProximal"], &"uppercut": ["RightMiddleProximal"], &"backfist": ["RightMiddleProximal"], &"elbow": ["LeftLowerArm"], &"knee": ["RightLowerLeg"],
+	&"push_kick": ["RightFoot", "RightToes"], &"spin_kick": ["RightFoot", "RightToes"], &"back_kick": ["RightFoot", "RightToes"]} # clip: what strikes, as in vela_export.py
+## What she does for a clip: key, direction, held down. The last two come only out of the turn of the spinning kick.
+const KEYS := {&"jab": [&"attack", &"", false], &"hook": [&"attack", &"move_left", false], &"kick": [&"kick", &"move_right", false], &"shove": [&"shove", &"", false],
+	&"cross": [&"attack", &"", true], &"uppercut": [&"attack", &"move_back", false], &"elbow": [&"attack", &"move_left", true], &"knee": [&"kick", &"move_forward", false],
+	&"push_kick": [&"kick", &"", false], &"spin_kick": [&"kick", &"move_right", true], &"backfist": [&"attack", &"", false], &"back_kick": [&"kick", &"", false]}
 const AWAY := {"jab": 1.0, "hook": 0.75, "kick": 1.35, "shove": 0.9} # metres from her to the skin of the beast it is good at
 
 var _failed := 0
@@ -138,31 +144,50 @@ func _aim() -> void:
 
 ## LIMB-PATH: the place that hits is the place of the drawn fist or foot.
 func _seen() -> void:
+	for clip: StringName in KEYS:
+		for low: bool in [false, true] if clip in [&"jab", &"hook"] else [false]:
+			await _ticks(110) # the last blow and the time its position lasts
+			var e := await _beast("side" if low else "front", 0.7 if low else 3.0)
+			if clip in [&"backfist", &"back_kick"]:
+				await _press(KEYS[&"spin_kick"])
+				await _ticks(28)
+			await _press(KEYS[clip])
+			var worst := await _off(clip)
+			_check(worst < 0.09, "%s%s: the limb is drawn %.0f mm from where it hits" % [clip, " low" if low else "", worst * 1000.0])
+			e.queue_free()
+
+func _press(keys: Array) -> void:
+	for down: bool in [true, false]:
+		for action: StringName in [keys[1], keys[0]]:
+			if action == &"": continue
+			var key := InputEventAction.new()
+			key.action = action
+			key.pressed = down
+			Input.parse_input_event(key)
+			if down: await _ticks(1)
+		if down: await _ticks(16 if keys[2] else 1)
+
+## Metres between the drawn limb and its path while the clip strikes; far off if it never does.
+func _off(clip: StringName) -> float:
 	var bones: Skeleton3D = _vela.get("_skeleton")
-	for one: String in ["jab", "hook", "kick", "shove", "jab low", "hook low"]:
-		var what := one.get_slice(" ", 0)
-		var e := await _beast("side" if one.ends_with("low") else "front", 0.7 if one.ends_with("low") else 3.0)
-		_strike(what)
-		var move: VividMove = null
-		var worst := 0.0
-		for t in 40:
-			await bones.skeleton_updated # only here the bones stand as they are drawn
-			move = _vela.get("_blow")
-			var at: float = _vela.get("_strike_time") - move.windup_time
-			if at < 0.0 or at > move.strike_time + 0.02: continue
-			var place := Vector3.ZERO
-			for bone: String in LIMB[what]: place += bones.global_transform * bones.get_bone_global_pose(bones.find_bone(bone)).origin / LIMB[what].size()
-			var path := move.limb_path
-			var nearest := 9.0
-			for k in 40: # nearest place of the path: a frame of delay is not an error of place
-				var f := k / 39.0 * (path.point_count - 1)
-				var p := path.get_point_position(int(f)).lerp(path.get_point_position(mini(int(f) + 1, path.point_count - 1)), fmod(f, 1.0))
-				p = Vector3.UP + (p - Vector3.UP).rotated(Vector3.RIGHT, -_player.get_strike_bend())
-				nearest = minf(nearest, (_vela.global_transform * p).distance_to(place))
-			worst = maxf(worst, nearest)
-		_check(worst < 0.09, "%s: the limb is drawn %.0f mm from where it hits" % [one, worst * 1000.0])
-		await _ticks(40)
-		e.queue_free()
+	var worst := -1.0
+	for t in 70:
+		await bones.skeleton_updated # only here the bones stand as they are drawn
+		var move: VividMove = _vela.get("_blow")
+		if move == null or move.clip != clip or _vela.get("_strike") == &"": continue
+		var at: float = _vela.get("_strike_time") - move.windup_time
+		if at < 0.0 or at > move.strike_time + 0.02: continue
+		var place := Vector3.ZERO
+		for bone: String in LIMB[clip]: place += bones.global_transform * bones.get_bone_global_pose(bones.find_bone(bone)).origin / LIMB[clip].size()
+		var path := move.limb_path
+		var nearest := 9.0
+		for k in 40: # nearest place of the path: a frame of delay is not an error of place
+			var f := k / 39.0 * (path.point_count - 1)
+			var p := path.get_point_position(int(f)).lerp(path.get_point_position(mini(int(f) + 1, path.point_count - 1)), fmod(f, 1.0))
+			p = Vector3.UP + (p - Vector3.UP).rotated(Vector3.RIGHT, -_player.get_strike_bend())
+			nearest = minf(nearest, (_vela.global_transform * p).distance_to(place))
+		worst = maxf(worst, nearest)
+	return worst if worst >= 0.0 else 9.0
 
 func _others() -> void:
 	# on the run

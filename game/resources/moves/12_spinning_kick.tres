@@ -1,5 +1,12 @@
 [gd_resource type="VividMove" format=3]
 
+[sub_resource type="Curve3D" id="limb"]
+_data = {
+"points": PackedVector3Array(0, 0, 0, 0, 0, 0, -0.6474, 0.2173, -0.0432, 0, 0, 0, 0, 0, 0, -0.591, 0.3126, -0.1899, 0, 0, 0, 0, 0, 0, -0.5025, 0.4465, -0.34, 0, 0, 0, 0, 0, 0, -0.3931, 0.6095, -0.4836, 0, 0, 0, 0, 0, 0, -0.2974, 0.7551, -0.6158, 0, 0, 0, 0, 0, 0, -0.2386, 0.8616, -0.768, 0, 0, 0, 0, 0, 0, -0.2126, 0.9501, -0.9253, 0, 0, 0, 0, 0, 0, -0.2168, 1.0218, -1.039, 0, 0, 0, 0, 0, 0, -0.2305, 1.0663, -1.1038, 0, 0, 0, 0, 0, 0, -0.239, 1.0787, -1.1307, 0, 0, 0, 0, 0, 0, -0.2368, 1.0649, -1.1428),
+"tilts": PackedFloat32Array(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+point_count = 11
+
 [resource]
 display_name = "Spinning kick"
 nature = 1
@@ -11,3 +18,10 @@ likes = 4
 mass = 5.0
 speed = 12.0
 contact_time = 0.015
+clip = &"spin_kick"
+windup_time = 0.3
+strike_time = 0.11
+recovery_time = 0.59
+limb_path = SubResource("limb")
+limb_radius = 0.16
+plants = true

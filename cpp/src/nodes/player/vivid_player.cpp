@@ -102,6 +102,7 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_strike_time"), &VividPlayer::get_strike_time);
     ClassDB::bind_method(D_METHOD("get_attack_phase"), &VividPlayer::attack_phase);
     ClassDB::bind_method(D_METHOD("is_strike_heavy"), &VividPlayer::is_strike_heavy);
+    ClassDB::bind_method(D_METHOD("holds_feet"), &VividPlayer::holds_feet);
     ClassDB::bind_method(D_METHOD("get_body_position"), &VividPlayer::get_body_position);
     ClassDB::bind_method(D_METHOD("is_guarding"), &VividPlayer::is_guarding);
     ClassDB::bind_method(D_METHOD("take_blow", "amount", "mass", "velocity", "source"), &VividPlayer::take_blow);
@@ -640,7 +641,7 @@ bool VividPlayer::start_dash() {
     if (observer || dash_cd_timer > 0.0f || dash_timer > 0.0f) return false; // on cooldown / already dashing
     // CANCELS: out of a recovery at once. A blow of the hand that is only beginning goes along with the dodge.
     const VividMelee::Phase phase = melee.get_phase();
-    if (phase == VividMelee::ACTIVE || (phase == VividMelee::STARTUP && melee.holds_feet())) return false;
+    if (phase == VividMelee::ACTIVE || (phase == VividMelee::STARTUP && melee.get_move()->get_plants())) return false;
     if (phase == VividMelee::RECOVERY) melee.cancel();
     const Vector2 held = Input::get_singleton()->get_vector(vivid_input::MOVE_LEFT, vivid_input::MOVE_RIGHT,
                                                             vivid_input::MOVE_FORWARD, vivid_input::MOVE_BACK);

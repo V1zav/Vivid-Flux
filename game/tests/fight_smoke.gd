@@ -1,7 +1,7 @@
 extends SceneTree
 ## Controls of the fists through real presses: button + direction + hold + position, guard, parry, cancels. Exit code = failed checks:
 ##   Godot_console.exe --headless --fixed-fps 60 --path . -s res://tests/fight_smoke.gd
-##   bash tools/play.sh -s res://tests/fight_smoke.gd -- film [block parry heavy duck dodge chain feint]   -> logs/fight/*.png
+##   bash tools/play.sh -s res://tests/fight_smoke.gd -- film [block parry heavy duck dodge chain feint uppercut elbow knee push spin backfist string]   -> logs/fight/*.png
 
 const TICK := 1.0 / 60.0
 
@@ -37,6 +37,9 @@ func _initialize() -> void:
 		await _moves()
 		await _positions()
 		await _cancels()
+		await _reach(1.7)
+		await _reach(1.4)
+		await _flow()
 		await _guard()
 	print("FIGHT: %d failed" % _failed)
 	quit(_failed)
@@ -205,6 +208,51 @@ func _cancels() -> void:
 	_key(&"dash", true); await _ticks(10)
 	_check(_player.global_position.distance_to(from) > 2.0 and _player.get_attack_phase() == 0, "a dodge out of the recovery of a kick: %.1f m" % _player.global_position.distance_to(from))
 
+## A beast that stands before her is within reach of every blow, the short ones step up to it. The direction is let go at once, as in a tap.
+func _reach(away: float) -> void:
+	for row: Array in [[&"attack", &"", false, "Jab"], [&"attack", &"", true, "Power straight"], [&"attack", &"move_back", false, "Uppercut"], [&"attack", &"move_left", false, "Hook"], [&"attack", &"move_left", true, "Elbow"],
+			[&"kick", &"", false, "Push kick"], [&"kick", &"move_forward", false, "Knee"], [&"kick", &"move_right", false, "Roundhouse"], [&"kick", &"move_right", true, "Spinning kick"]]:
+		await _rest()
+		var e := _beast(away)
+		await _ticks(12)
+		if row[1]: _key(row[1], true); await _ticks(1)
+		_key(row[0], true); await _ticks(3)
+		if row[1]: _key(row[1], false)
+		if row[2]: await _ticks(14)
+		_key(row[0], false)
+		await _ticks(40)
+		_check(_landed.size() == 1 and _landed[0][0] == row[3], "%s reaches a beast %.1f m away: %s" % [row[3], away, _landed])
+		e.queue_free()
+
+## One blow goes over into the next: no hand and no foot may be thrown from one place to another. Against where its speed would have
+## brought it, a limb is off by 12 cm in a frame at most, when a kick is drawn back; a leg that must come down for a dodge by 20.
+## A cut without VividBodyInertia is off by half a metre.
+func _flow() -> void:
+	var skeleton := _vela.find_children("*", "Skeleton3D", true, false)[0] as Skeleton3D
+	var watched: Array = ["RightHand", "LeftHand", "RightFoot", "LeftFoot", "Head"].map(func(n): return skeleton.find_bone(n))
+	var seen: Array = []
+	var look := func(): seen.append(watched.map(func(b): return skeleton.get_bone_global_pose(b).origin))
+	for chain: Array in [[&"attack", &"", &"kick", &""], [&"attack", &"move_left", &"attack", &"move_back"], [&"kick", &"move_forward", &"attack", &"move_left"], [&"kick", &"", &"attack", &""], [&"attack", &"", &"block", &""], [&"kick", &"move_left", &"dash", &""]]:
+		await _rest()
+		_vela.set("_fists_up", 4.0)
+		await _ticks(30)
+		seen.clear()
+		skeleton.skeleton_updated.connect(look)
+		for i in [0, 2]:
+			if chain[i + 1]: _key(chain[i + 1], true); await _ticks(1)
+			_key(chain[i], true); await _ticks(2); _key(chain[i], false)
+			if chain[i + 1]: _key(chain[i + 1], false)
+			await _ticks(22)
+		skeleton.skeleton_updated.disconnect(look)
+		var worst := 0.0
+		var where := ""
+		for k in range(2, seen.size()):
+			for j in watched.size():
+				var off: float = (seen[k][j] - 2.0 * seen[k - 1][j] + seen[k - 2][j]).length()
+				if off > worst: worst = off; where = "%s, frame %d" % [skeleton.get_bone_name(watched[j]), k]
+		if OS.get_cmdline_user_args().has("track"): print(range(2, seen.size()).map(func(k): return "%d:%s" % [k, range(5).map(func(j): return "%.3f" % (seen[k][j] - 2.0 * seen[k - 1][j] + seen[k - 2][j]).length())]))
+		_check(seen.size() > 40 and worst < (0.2 if chain[2] == &"dash" else 0.13), "%s flows: worst %.3f m (%s) of %d frames" % [chain, worst, where, seen.size()])
+
 ## The inugami jumps; the key goes down so many ticks before it touches her.
 func _guard() -> void:
 	var hurt := {}
@@ -250,7 +298,7 @@ func _film() -> void:
 	var ask := OS.get_cmdline_user_args()
 	for n in root.find_children("*", "CanvasLayer", true, false): (n as CanvasLayer).visible = false
 	var cam := Camera3D.new(); cam.fov = 45; root.add_child(cam)
-	var all := ["block", "parry", "heavy", "duck", "dodge", "chain", "feint", "walk"]
+	var all := ["block", "parry", "heavy", "duck", "dodge", "chain", "feint", "walk", "uppercut", "elbow", "knee", "push", "spin", "backfist", "string"]
 	for what: String in all:
 		if all.any(func(m): return m in ask) and not what in ask: continue
 		await _rest()
@@ -267,9 +315,9 @@ func _film() -> void:
 		elif what == "walk":
 			_key(&"block", true); _key(&"move_forward", true); await _ticks(30)
 		else:
-			e = _beast(1.9)
+			e = _beast(1.5 if what in ["uppercut", "elbow", "knee"] else 1.9)
 			await _ticks(12)
-		for n in 24:
+		for n in 40 if what in ["backfist", "string"] else 24:
 			match [what, n]:
 				["heavy", 0]: _key(&"attack", true)
 				["duck", 0]: _key(&"dash", true)
@@ -279,8 +327,27 @@ func _film() -> void:
 				["chain", 1], ["chain", 9], ["chain", 17]: _key(&"attack", false)
 				["feint", 0]: _key(&"move_left", true); _key(&"kick", true)
 				["feint", 3]: _key(&"kick", false); _key(&"attack", true)
+				["uppercut", 0]: _key(&"move_back", true); _key(&"attack", true)
+				["uppercut", 1]: _key(&"attack", false); _key(&"move_back", false)
+				["elbow", 0]: _key(&"move_left", true); _key(&"attack", true)
+				["knee", 0]: _key(&"move_forward", true); _key(&"kick", true)
+				["knee", 1]: _key(&"kick", false); _key(&"move_forward", false)
+				["push", 0]: _key(&"kick", true)
+				["push", 1]: _key(&"kick", false)
+				["spin", 0], ["backfist", 0]: _key(&"move_left", true); _key(&"kick", true)
+				["elbow", 5], ["spin", 5], ["backfist", 5]: _key(&"move_left", false)
+				["elbow", 7]: _key(&"attack", false)
+				["spin", 7], ["backfist", 7]: _key(&"kick", false)
+				["backfist", 17]: _key(&"attack", true)
+				["backfist", 18]: _key(&"attack", false)
+				["string", 0], ["string", 20]: _key(&"attack", true)
+				["string", 1], ["string", 21]: _key(&"attack", false); _key(&"move_left", false)
+				["string", 6]: _key(&"move_back", true); _key(&"attack", true)
+				["string", 7]: _key(&"attack", false); _key(&"move_back", false)
+				["string", 12]: _key(&"kick", true)
+				["string", 13]: _key(&"kick", false); _key(&"move_left", true)
 				["feint", 4]: _key(&"attack", false); _key(&"move_left", false)
 			await RenderingServer.frame_post_draw
 			root.get_texture().get_image().save_png("res://logs/fight/%s_%02d.png" % [what, n])
-			for i in 2 if n < 16 else 5: await process_frame
+			for i in 2 if n < 16 or what in ["backfist", "string"] else 5: await process_frame
 		if e: e.queue_free()

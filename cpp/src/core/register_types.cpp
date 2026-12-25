@@ -36,6 +36,7 @@
 #include "../nodes/world/vivid_water.h"
 #include "../nodes/world/vivid_weather.h"
 #include "../nodes/character/vivid_body_gaze.h"
+#include "../nodes/character/vivid_body_inertia.h"
 #include "../nodes/character/vivid_body_life.h"
 #include "../nodes/character/vivid_body_springs.h"
 #include "../tests/vivid_self_test.h"
@@ -106,6 +107,7 @@ void initialize_vivid_flux_module(ModuleInitializationLevel p_level) {
 
     // Characters
     ClassDB::register_class<VividBodySprings>();
+    ClassDB::register_class<VividBodyInertia>();
     ClassDB::register_class<VividBodyLife>();
     ClassDB::register_class<VividBodyGaze>();
 #ifdef VIVID_VERBOSE

@@ -30,6 +30,7 @@
 #include "../data/resources/vivid_enemy_data.h"
 #include "../nodes/world/vivid_weather.h"
 #include "../nodes/character/vivid_gaze.h"
+#include "../nodes/character/vivid_inertia.h"
 #include "../nodes/character/vivid_life.h"
 #include "../nodes/character/vivid_springs.h"
 #include "../nodes/world/vivid_water_mesh.h"
@@ -1936,7 +1937,7 @@ void test_combat_body() {
     // LIMB-PATH: the moves carry what the clips of today show. Else: python tools/moves_from_vela.py
     const Dictionary vela = JSON::parse_string(FileAccess::get_file_as_string("res://characters/vela/vela.json"));
     const Dictionary paths = vela["strike_path"], marks = vela["strike_s"], travels = vela["travel"];
-    for (const char *file : { "01_jab", "05_hook", "11_roundhouse", "13_shove" }) {
+    for (const char *file : { "01_jab", "02_power_straight", "04_uppercut", "05_hook", "06_elbow", "07_push_kick", "09_knee", "11_roundhouse", "12_spinning_kick", "13_shove", "19_backfist", "20_back_kick" }) {
         const Ref<VividMove> m = ResourceLoader::get_singleton()->load(String("res://resources/moves/") + file + ".tres");
         const Array path = paths.get(m->get_clip(), Array()), mark = marks.get(m->get_clip(), Array()), travel = travels.get(m->get_clip(), Array());
         bool same = m->get_limb_path().is_valid() && path.size() > 2 && path.size() == m->get_limb_path()->get_point_count() && mark.size() == 3;
@@ -2040,6 +2041,39 @@ void test_life() {
     fast.advance(Vector3(), up, 9.81f, 1.0f / 30.0f);
     for (int i = 0; i < 64; i++) fast.advance(Vector3(2, 0, 0), up, 9.81f, 1.0f / 240.0f);
     check((slow.at - fast.at).length() < 0.03f, "life.lean_same_at_any_frame_rate");
+}
+
+// ---- inertia: the difference between two motions, a critically damped spring with a known solution
+void test_inertia() {
+    using namespace vivid_inertia;
+    const float y = stiffness(0.2f);
+    Rest one;
+    one.x = Vector3(1, 0, 0);
+    one.advance(y, 0.2f);
+    check(std::abs(one.x.x - 0.02f) < 0.0005f, "inertia.two_percent_are_left_in_time");
+    // It goes on with the speed it had ..
+    Rest flies;
+    flies.v = Vector3(0, 7, 0);
+    flies.advance(y, 0.001f);
+    check(std::abs(flies.x.y / 0.001f - 7.0f) < 0.3f, "inertia.goes_on_at_its_speed");
+    // .. as far as v / (e y), at the time 1 / y, and never swings back through nothing.
+    Rest coasts;
+    coasts.v = Vector3(0, 7, 0);
+    float most = 0.0f, least = 0.0f, when = 0.0f;
+    for (int i = 1; i <= 2000; i++) {
+        coasts.advance(y, 0.0005f);
+        if (coasts.x.y > most) { most = coasts.x.y; when = i * 0.0005f; }
+        least = MIN(least, coasts.x.y);
+    }
+    check(std::abs(most - 7.0f / (2.71828f * y)) < 0.001f && std::abs(when - 1.0f / y) < 0.001f && least >= 0.0f, "inertia.coasts_and_stops");
+    Rest slow, fast;
+    slow.x = fast.x = Vector3(1, -2, 0.5f);
+    slow.v = fast.v = Vector3(-9, 4, 1);
+    for (int i = 0; i < 3; i++) slow.advance(y, 1.0f / 30.0f);
+    for (int i = 0; i < 24; i++) fast.advance(y, 1.0f / 240.0f);
+    check((slow.x - fast.x).length() < 1e-4f && (slow.v - fast.v).length() < 1e-3f, "inertia.same_at_any_frame_rate");
+    const Vector3 turn(0.3f, -1.1f, 0.7f);
+    check((to_vector(to_turn(turn)) - turn).length() < 1e-5f && (to_vector(-to_turn(turn)) - turn).length() < 1e-5f && to_vector(Quaternion()) == Vector3(), "inertia.turns_and_back");
 }
 
 // ---- gaze: the eyes must meet the point, wherever it is within reach
@@ -2807,6 +2841,7 @@ int VividSelfTest::run() {
     test_springs_soft();
     test_springs_hair();
     test_life();
+    test_inertia();
     test_gaze();
     test_combat_strike();
     test_combat_balance();

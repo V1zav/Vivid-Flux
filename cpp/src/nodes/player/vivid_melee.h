@@ -64,7 +64,7 @@ public:
 
     Vector3 get_way() const { return way; }   // where the blow goes, level
     float get_bend() const { return bend; }   // radians down from the waist, to a low target
-    bool holds_feet() const { return phase != IDLE && move->get_plants(); }
+    bool holds_feet() const;                  // a kick stands on one leg; any blow begun nearly from a stand is one of the whole body
     float step_speed() const;                 // m/s along the way: what the blow itself walks
     Vector3 take_recoil();                    // N*s given back by what was hit since the last call
 
@@ -82,6 +82,8 @@ private:
     float position_left = 0.0f;
     Vector3 way = Vector3(0, 0, -1);
     float bend = 0.0f;
+    bool rooted = false;                      // it was begun from a stand
+    float step = 0.0f;                        // metres of the move's own step that this blow needs
     Vector3 recoil;
 
     std::vector<Vector3> path;                // of the move that runs
