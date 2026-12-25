@@ -181,12 +181,13 @@ func _plan() -> void:
 		_add(func():
 				s.was = _land(s.hill, 60)
 				s.t = _now()
+				s.others = _bodies() # a stone of an earlier scene may lie far from here: it is not of this blow
 				_m.call("deform_blade", s.hill + Vector3(0, -9, 0), Vector2(90, 90), Basis(Vector3(0, 0, 1), deg_to_rad(24.0)), Vector3(-3e8, 0, 0)),
 			func(): return _since > 500,
 			func(): _check(_bodies().size() > 0 and _differs(s.was, _land(s.hill, 60)) > 100, "the hilltop is off: %d pieces, %d differ, %s" % [_bodies().size(), _differs(s.was, _land(s.hill, 60)), _m.call("past_stats")]))
-		_add(func(): _m.call("rewind_to", s.hill, 30.0, s.t), func(): return not _m.call("is_rewinding") and _bodies().is_empty(),
+		_add(func(): _m.call("rewind_to", s.hill, 30.0, s.t), func(): return not _m.call("is_rewinding") and _bodies().all(func(b): return b in s.others),
 			func(): _check(_differs(s.was, _land(s.hill, 60)) == 0 and _m.call("count_seam_faults") == 0, "the hill stands again: %d of %d differ, %d seam faults" % [_differs(s.was, _land(s.hill, 60)), s.was.size(), _m.call("count_seam_faults")]))
-		_add(func(): pass, func(): return _since > 120, func(): _check(_bodies().is_empty(), "and stays"); _slow = 0)
+		_add(func(): pass, func(): return _since > 120, func(): _check(_bodies().all(func(b): return b in s.others), "and stays"); _slow = 0)
 	if _wanted("water"): # a river is dammed up: the pond goes, the water below comes back
 		var water: Node = _m.get_node("Water")
 		var land: Dictionary = water.call("landmarks", Vector3.ZERO)
