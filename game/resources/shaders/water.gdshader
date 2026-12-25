@@ -190,7 +190,7 @@ void fragment() {
     if (river > 0.0 || running > 0.0)
         shown *= mix(1.0, smoothstep(0.0, 0.14, depth + (foam_map - 0.6) * 0.12), max(river * smoothstep(0.2, 0.7, white), running));
     // Снизу река видна только из неё самой, а она не глубже 3.4 м: выше над глазом висит край ленты у водопада.
-    if (!FRONT_FACING && still < 0.5 && info.z < 0.6 && world.y - CAMERA_POSITION_WORLD.y > 4.0) discard;
+    if ((!FRONT_FACING || (info.z > 0.01 && abs(UV2.x) > 0.6)) && still < 0.5 && info.z < 0.6 && world.y - CAMERA_POSITION_WORLD.y > 4.0) discard;
     if (shown < 0.03) discard;
     foam *= 1.0 / (1.0 + far * 0.0012);
 

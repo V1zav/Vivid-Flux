@@ -84,6 +84,8 @@ func _flat_shore(lakes: Array, water: Node) -> Dictionary:
 					high = maxf(high, over)
 					low = minf(low, over + (0.0 if q > 4 else 1.0))
 				if low < 0.3: break
+				var pit := p + way * 10.0 # not on a spit: the pit must not reach the water some other way
+				if range(16).any(func(q): return water.call("state_at", pit + Vector3(8, 0, 0).rotated(Vector3.UP, q * TAU / 16.0)).near): break
 				if high < best.get("high", 1e9): best = {"high": high, "at": p, "out": way, "level": l.at.y}
 				break
 	return best
