@@ -83,13 +83,18 @@ func _shot(name: String) -> void:
 ## Then a moment more, for whatever should not have followed it.
 func _until(happened: Callable, seconds := 15.0, after := 10) -> void:
 	var end := Time.get_ticks_msec() + int(seconds * 1000.0)
-	while not happened.call() and Time.get_ticks_msec() < end: await physics_frame
+	while Time.get_ticks_msec() < end:
+		for b in _new(): if not _still(b): b.set_meta("let_go", true)
+		if happened.call(): break
+		await physics_frame
 	await _ticks(after)
 
 func _ticks(n: int) -> void:
 	for i in n: await physics_frame
 
-func _rests(b) -> bool: return is_instance_valid(b) and b.freeze and b.freeze_mode == RigidBody3D.FREEZE_MODE_STATIC
+func _still(b) -> bool: return b.freeze and b.freeze_mode == RigidBody3D.FREEZE_MODE_STATIC
+## A piece is born still and is let go only when the ground around it has its new mesh: that is not rest yet.
+func _rests(b) -> bool: return is_instance_valid(b) and _still(b) and b.has_meta("let_go")
 func _all_rest() -> bool: return not _new().is_empty() and _new().all(_rests)
 func _aside() -> float:
 	if _new().is_empty(): return -1.0
