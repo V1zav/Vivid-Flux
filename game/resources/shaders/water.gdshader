@@ -172,6 +172,9 @@ void fragment() {
     if (UV2.y > -0.5 && UV2.y < 0.5 && abs(UV2.x) > 0.05) {
         float past = abs(info.x) - (abs(info.x / UV2.x) - 1.5 * (1.0 - info.z));
         shown = 1.0 - smoothstep(0.1, 0.9, past + (foam_map - 0.5) * 0.5) * (1.0 - fall);
+        // Глубже, чем бывает русло в этом месте (Leopold: до 3.4 м в середине), под водой пусто: край над обрывом.
+        float k = abs(info.x) / max(0.5, abs(info.x) - past);
+        shown *= 1.0 - smoothstep(0.0, 0.7, depth - 3.4 * max(0.0, 1.0 - k * k) - 0.5 + (foam_map - 0.5) * 0.4) * (1.0 - fall);
     }
     if (fall > 0.0) {
         // Струи: узор тянется вдоль падения и летит вместе с водой.
@@ -191,11 +194,15 @@ void fragment() {
     if (still > 0.5 && running < 0.5) {
         float turn = texture(ripples, world.xz * 0.006).b * 12.6 + texture(ripples, world.xz * 0.031).b * 6.3;
         float swash = 0.5 + 0.5 * sin((clock + phase) * 1.2566371 + turn);
-        float line = 0.03 + 0.07 * swash;
-        float ragged = (foam_map - 0.45) * 0.10;
-        float edge = smoothstep(0.0, 0.015, depth) * (1.0 - smoothstep(line, line + 0.05, depth + ragged));
-        float wake = smoothstep(line + 0.03, line + 0.09, depth) * (1.0 - smoothstep(line + 0.10, line + 0.24, depth + ragged * 2.0)) * smoothstep(0.42, 0.7, foam_map) * (1.0 - swash);
-        foam = max(foam, (edge * 0.62 + wake * 0.5) * (1.0 - smoothstep(60.0, 220.0, far)));
+        // Кромка одной ширины в метрах, а не по глубине: на пологом дне она расползалась бы на пять метров.
+        float steep = length(vec2(dFdx(depth), dFdy(depth))) / max(0.001, length(vec2(length(dFdx(world)), length(dFdy(world)))));
+        float out_from = depth / clamp(steep, 0.02, 1.0);
+        float lace = smoothstep(0.30, 0.62, foam_map + 0.12 * swash);
+        float line = 0.18 + 0.45 * swash;
+        float edge = (1.0 - smoothstep(line * 0.5, line, out_from)) * mix(0.35, 1.0, lace);
+        float gone = 0.7 + 1.3 * (1.0 - swash); // пена прошлой волны уходит от берега и тает
+        float wake = smoothstep(gone - 0.3, gone, out_from) * (1.0 - smoothstep(gone, gone + 0.5, out_from)) * lace * swash;
+        foam = max(foam, max(edge * 0.55, wake * 0.35) * smoothstep(0.0, 0.01, depth) * (1.0 - smoothstep(40.0, 160.0, far)));
     }
     float lit = (1.0 - smoothstep(20.0, 60.0, far)) * smoothstep(0.03, 0.25, depth) * (1.0 - smoothstep(0.8, 2.6, depth)) * (1.0 - fall);
     if (lit > 0.01 && FRONT_FACING) {

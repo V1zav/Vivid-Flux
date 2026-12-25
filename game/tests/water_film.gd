@@ -1,7 +1,7 @@
 extends SceneTree
 ## Looks at the water: walks a free camera over the falls, lakes and rivers near the origin and saves a
 ## picture of each to logs/water_*.png. No checks, the pictures are for the eye.
-##   bash tools/play.sh -s res://tests/water_film.gd -- settings=user://water_film.cfg [only=fall,lake,river,wide,pit] [weather=1] [seed=N]
+##   bash tools/play.sh -s res://tests/water_film.gd -- settings=user://water_film.cfg [only=fall,lake,river,wide,pit] [weather=1] [seed=N] [pace=0.6: shorter waits]
 
 var _args := OS.get_cmdline_user_args()
 var _m: Node
@@ -15,7 +15,7 @@ func _arg(name: String, fallback: String) -> String:
 	return fallback
 
 func _hold(at: Vector3, seconds: float) -> void:
-	var end := Time.get_ticks_msec() + int(seconds * 1000.0)
+	var end := Time.get_ticks_msec() + int(seconds * 1000.0 * float(_arg("pace", "1")))
 	while Time.get_ticks_msec() < end:
 		_p.global_position = at
 		_p.velocity = Vector3.ZERO
