@@ -79,6 +79,7 @@ struct VividWater::Task {
     float since = 1e9f;
     double clock = 0.0, came_by = 1e300; // Held::at
     std::map<std::pair<int, int>, std::shared_ptr<const VividVoxelEdits>> edits; // own copies
+    std::map<std::pair<int, int>, PackedFloat32Array> heights; // of those chunks before any edit, where the terrain keeps them
     std::vector<vivid_hydrology::Held> held; // in closed pits, from the save
     std::shared_ptr<Mailbox> mail;
 };
@@ -224,10 +225,15 @@ void VividWater::_work(void *p_userdata) {
                     if (mask[(size_t)k * side + i]) return &*it->second;
                 return nullptr;
             };
-            const auto ask = [t, &last, &edits_at](float x, float z) {
+            const auto ask = [t, &last, &edits_at, side](float x, float z) {
                 if (last.x == x && last.z == z) return;
                 last.x = x; last.z = z;
-                last.natural = last.now = t->biome->calculate_height(x, z);
+                const std::pair<int, int> c((int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size));
+                const auto known = t->heights.find(c);
+                const bool whole = x == std::floor(x) && z == std::floor(z);
+                last.natural = known == t->heights.end() || !whole ? t->biome->calculate_height(x, z)
+                             : known->second.ptr()[((int)z - c.second * t->chunk_size) * side + (int)x - c.first * t->chunk_size];
+                last.now = last.natural;
                 if (const VividVoxelEdits *e = edits_at(x, z)) last.now = e->carve_height(x, z, last.natural);
             };
             const auto cut = [&last, &ask, &edits_at](float x, float z) {
@@ -315,6 +321,9 @@ void VividWater::_dispatch(Basin &p_basin) {
         auto copy = std::make_shared<VividVoxelEdits>();
         copy->copy_from(*e);
         t->edits[{ c.x, c.y }] = copy;
+        std::lock_guard<std::mutex> lock(terrain->heightmap_cache_mutex);
+        const auto known = terrain->heightmap_cache.find(c);
+        if (known != terrain->heightmap_cache.end() && known->value.size() == (t->chunk_size + 1) * (t->chunk_size + 1)) t->heights[{ c.x, c.y }] = known->value;
     }
     { // water of closed pits out of the save, as soon as all the land around them is read
         const HashSet<Vector2i> &on_disk = terrain->persistence.edited_chunks_of(terrain->get_seed());

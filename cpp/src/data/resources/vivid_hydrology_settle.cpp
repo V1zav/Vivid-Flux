@@ -824,8 +824,30 @@ struct Settler {
         return true;
     }
 
+    // The highest water in each tile and right beside it, now or before. Cut hills are tens of thousands of dug
+    // samples high above any water: this is how they are told apart without a search for the water of each.
+    std::vector<float> water_tops() const {
+        std::vector<float> top((size_t)Domain::TILES * Domain::TILES, -1e6f);
+        constexpr int CELLS = Domain::TILE / (int)CELL;
+        for (int tj = 0; tj < Domain::TILES; tj++) for (int ti = 0; ti < Domain::TILES; ti++) {
+            float &t = top[(size_t)tj * Domain::TILES + ti];
+            for (int j = std::max(0, tj * CELLS - 1); j <= std::min(NODES - 1, (tj + 1) * CELLS + 1); j++)
+                for (int i = std::max(0, ti * CELLS - 1); i <= std::min(NODES - 1, (ti + 1) * CELLS + 1); i++)
+                    if (const uint8_t id = old.lake[(size_t)j * NODES + i]) t = std::max(t, std::max(old.lakes[id - 1u].level, now.lakes[id - 1u].level));
+            for (int j = std::max(0, tj * 2 - 1); j <= std::min(BINS - 1, tj * 2 + 2); j++)
+                for (int i = std::max(0, ti * 2 - 1); i <= std::min(BINS - 1, ti * 2 + 2); i++)
+                    for (uint32_t q = old.bin_from[(size_t)j * BINS + i]; q < old.bin_from[(size_t)j * BINS + i + 1]; q++) {
+                        const Segment &s = old.segments[old.bin_items[q]];
+                        for (const int n : { s.a, s.b }) t = std::max(t, std::max(old.nodes[(size_t)n].level, now.nodes[(size_t)n].level));
+                    }
+        }
+        return top;
+    }
+    static size_t tile_of(int c) { return (size_t)(c / METRES / Domain::TILE) * Domain::TILES + (size_t)(c % METRES / Domain::TILE); }
+
     // Pits under a river that runs on, and beside it where they are open to it.
     void fill_from_rivers() {
+        const std::vector<float> top = water_tops();
         std::vector<std::pair<float, int>> seeds; // the lower water first: that is the one a pit across several gets
         const auto offer = [&](int p_water, int p_dug) {
             const Old w = old_water(p_water);
@@ -836,7 +858,7 @@ struct Settler {
             if (std::max(fine.height(p_water), fine.height(p_dug)) < level - 0.05f) seeds.push_back({ level, p_dug });
         };
         for (const int c : dug) {
-            if (fine.wet(c)) continue;
+            if (fine.wet(c) || fine.height(c) >= top[tile_of(c)]) continue;
             if (fine.cut(c) > NOTICED) offer(c, c);
             fine.beside(c, [&](int n) { if (fine.cut(n) <= 0.01f) offer(n, c); });
         }
@@ -909,7 +931,9 @@ struct Settler {
 
     // Where the sheets of lakes and rivers end: at what is dug and was no water before.
     void shut_off() {
+        const std::vector<float> top = water_tops();
         for (const int c : dug) {
+            if (fine.height(c) > top[tile_of(c)] + 1.0f) continue; // the sheet lies deep under this ground
             if (old_water(c).kind != -1) continue;
             const int i = c % METRES, j = c / METRES;
             if (now.dug_tile.empty()) now.dug_tile.assign((size_t)Domain::TILES * Domain::TILES, -1);
