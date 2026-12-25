@@ -292,6 +292,11 @@ bool VividTerrainPersistence::is_reading(const Vector2i &coords) const {
     return at != reads.end() && !WorkerThreadPool::get_singleton()->is_task_completed(at->second->task);
 }
 
+bool VividTerrainPersistence::is_reading() const {
+    for (const auto &[c, r] : reads) if (!WorkerThreadPool::get_singleton()->is_task_completed(r->task)) return true;
+    return false;
+}
+
 void VividTerrainPersistence::_finish_reads() {
     for (const auto &[c, r] : reads) WorkerThreadPool::get_singleton()->wait_for_task_completion(r->task);
     reads.clear();

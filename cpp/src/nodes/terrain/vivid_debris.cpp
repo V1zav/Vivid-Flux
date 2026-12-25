@@ -2825,7 +2825,9 @@ void VividDebris::process(double delta) {
         slides.erase(slides.begin());
         _stir(lo, hi);
     }
-    if (!held && !in_flight && slides.empty() && !pending.empty()) _dispatch(); // a search sees the ground come to rest
+    // A search sees the ground come to rest. Its first one, over a world just opened, needs hundreds of files:
+    // it begins when the workers have read them (EDITS-AHEAD) instead of holding up the frame.
+    if (!held && !in_flight && slides.empty() && !pending.empty() && !manager->persistence.is_reading()) _dispatch();
     const uint64_t t2 = vivid_prof::now_usec();
     if (t2 - t0 > 4000) VIVID_LOG("[SLOW-DEBRIS] apply ", (double)(t1 - t0) / 1000.0, " (terrain ", remove_ms, ") dispatch ", (double)(t2 - t1) / 1000.0, " ms");
     if ((forget_timer -= (float)delta) <= 0.0f) { forget_timer = 2.0f; _forget_oldest(); }

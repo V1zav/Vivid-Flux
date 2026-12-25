@@ -1315,7 +1315,7 @@ void random_edit(Rounds &r, const Vector3 &p_at, float p_far, double p_time, con
 // The three ways to ask what a cut left: runs of a column, the density grid, the height of the far mesh.
 void test_cut_models_agree() {
     char buf[200];
-    int differ = 0, asked = 0, off = 0, cut = 0, heaped = 0, first = -1;
+    int differ = 0, asked = 0, off = 0, cut = 0, heaped = 0, first = -1, missed = 0, untouched = 0;
     float worst = 0.0f;
     for (int round = 0; round < 60; round++) {
         Rounds r{ 7919u * (uint32_t)(round + 1) };
@@ -1327,6 +1327,7 @@ void test_cut_models_agree() {
         Grid g = plane_grid(SIDE, TALL, h);
         e.apply_to_grid(g.d.data(), SIDE, TALL, Vector3(-12, 0, -12), 1.0f);
         std::vector<std::pair<int, int>> runs;
+        const std::vector<uint8_t> touched = e.touched_columns(-12, -12, SIDE);
         for (int z = 0; z < SIDE; z++) for (int x = 0; x < SIDE; x++) {
             runs = { { INT_MIN, natural } };
             e.cut_column(x - 12, z - 12, runs);
@@ -1342,6 +1343,9 @@ void test_cut_models_agree() {
             }
             // The surface lies between the last solid sample and the next one.
             const float height = e.carve_height((float)(x - 12), (float)(z - 12), h);
+            const bool same = height == h && runs.size() == 1 && top == natural;
+            untouched += !touched[(size_t)(z * SIDE + x)];
+            missed += !touched[(size_t)(z * SIDE + x)] && !same;
             const float miss = std::max((float)top - height, height - (float)(top + 1));
             worst = std::max(worst, miss);
             off += miss > 0.011f;
@@ -1352,6 +1356,8 @@ void test_cut_models_agree() {
     check(differ == 0, "ground.column_is_the_grid", buf);
     std::snprintf(buf, sizeof(buf), "%d of %d columns off, by %.3f m at most; %d cut, %d heaped up", off, 60 * 25 * 25, worst, cut, heaped);
     check(off == 0 && cut > 2000 && heaped > 200, "ground.height_is_the_grid", buf);
+    std::snprintf(buf, sizeof(buf), "%d of %d untouched columns are changed", missed, untouched);
+    check(missed == 0 && untouched > 10000, "ground.touched_columns", buf);
 }
 
 // Pairs of neighbours whose lowest ground differs most: their grids begin at other depths.

@@ -209,15 +209,29 @@ void VividWater::_work(void *p_userdata) {
         if (!t->edits.empty()) {
             // Both questions come one after the other for the same point: the land is worked out once.
             struct { float x = 1e30f, z = 0.0f, natural = 0.0f, now = 0.0f; } last;
-            const auto ask = [t, &last](float x, float z) {
+            // An edited chunk is mostly untouched land, and the land is what costs: every metre of it was worked
+            // out to learn that nothing is cut there.
+            std::map<std::pair<int, int>, std::vector<uint8_t>> touched;
+            const int side = t->chunk_size + 1;
+            const auto edits_at = [t, &touched, side](float x, float z) -> const VividVoxelEdits * {
+                const std::pair<int, int> c((int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size));
+                const auto it = t->edits.find(c);
+                if (it == t->edits.end()) return nullptr;
+                const int x0 = c.first * t->chunk_size, z0 = c.second * t->chunk_size;
+                std::vector<uint8_t> &mask = touched[c];
+                if (mask.empty()) mask = it->second->touched_columns(x0, z0, side);
+                for (const int k : { (int)std::floor(z) - z0, (int)std::ceil(z) - z0 }) for (const int i : { (int)std::floor(x) - x0, (int)std::ceil(x) - x0 })
+                    if (mask[(size_t)k * side + i]) return &*it->second;
+                return nullptr;
+            };
+            const auto ask = [t, &last, &edits_at](float x, float z) {
                 if (last.x == x && last.z == z) return;
                 last.x = x; last.z = z;
                 last.natural = last.now = t->biome->calculate_height(x, z);
-                const auto it = t->edits.find({ (int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size) });
-                if (it != t->edits.end()) last.now = it->second->carve_height(x, z, last.natural);
+                if (const VividVoxelEdits *e = edits_at(x, z)) last.now = e->carve_height(x, z, last.natural);
             };
-            const auto cut = [t, &last, &ask](float x, float z) {
-                if (t->edits.find({ (int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size) }) == t->edits.end()) return 0.0f;
+            const auto cut = [&last, &ask, &edits_at](float x, float z) {
+                if (!edits_at(x, z)) return 0.0f;
                 ask(x, z);
                 return last.natural - last.now;
             };

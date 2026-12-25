@@ -286,6 +286,9 @@ public:
     // reach. A brush entirely below the surface is a cave and does not change the height. Used by
     // chunks that render a heightmap instead of voxels, so a spell landing far away is visible.
     float carve_height(float p_x, float p_z, float p_height) const;
+    // Which columns of a square any record may have changed (1), row by row along x: where it says 0,
+    // carve_height gives back what it got. For whoever asks a whole chunk, column by column.
+    std::vector<uint8_t> touched_columns(int p_x0, int p_z0, int p_side) const;
 
     // ===== REVISION (EDIT-REV) =====
     // Bumped by every change to the stored state: a carve that wrote anything, a floor that

@@ -1080,6 +1080,23 @@ float VividVoxelEdits::carve_height(float p_x, float p_z, float p_height) const 
     return cut < 1e8f ? (top == natural ? std::min(h, cut) : cut) : h;
 }
 
+std::vector<uint8_t> VividVoxelEdits::touched_columns(int p_x0, int p_z0, int p_side) const {
+    std::vector<uint8_t> out((size_t)p_side * p_side, 0);
+    const auto mark = [&](int x, int z) {
+        if (x >= p_x0 && z >= p_z0 && x < p_x0 + p_side && z < p_z0 + p_side) out[(size_t)(z - p_z0) * p_side + (x - p_x0)] = 1;
+    };
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const Primitive &q : prims) {
+        if (q.shape == PRIM_BLADE) continue; // takes nothing by itself
+        for (int z = std::max(p_z0, q.bounds.min_voxel.z); z <= std::min(p_z0 + p_side - 1, q.bounds.max_voxel.z); z++)
+            for (int x = std::max(p_x0, q.bounds.min_voxel.x); x <= std::min(p_x0 + p_side - 1, q.bounds.max_voxel.x); x++) mark(x, z);
+    }
+    for (const auto &column : removed_) mark((int)(column.first >> 32), (int)(int32_t)column.first);
+    for (const auto &column : layers_) mark((int)(column.first >> 32), (int)(int32_t)column.first);
+    for (const auto &sample : overrides()) mark((int)((sample.first >> 42) & 0x1FFFFF) - (1 << 20), (int)(sample.first & 0x1FFFFF) - (1 << 20)); // see pack()
+    return out;
+}
+
 float VividVoxelEdits::laid_at(int p_x, int p_y, int p_z) const {
     const auto put_down = layers_.find(column_key(p_x, p_z));
     if (put_down == layers_.end()) return -1.0f;

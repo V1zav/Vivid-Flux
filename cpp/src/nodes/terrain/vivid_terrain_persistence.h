@@ -77,6 +77,7 @@ public:
     // them. edits_of() takes what is ready, waits for the one it needs, reads itself what nobody began.
     void read_ahead(int seed, const Vector2i &p_center, int p_radius);
     bool is_reading(const Vector2i &coords) const; // asked now it would have to wait
+    bool is_reading() const; // any of them
     // SAVE-WORKER: one write at a time, on a worker, from a snapshot. One writer is what keeps the
     // order: an older state of a chunk cannot land on top of a newer one. The write carries its own
     // path, so it belongs to its world whatever happens to the seed meanwhile; and nothing below
