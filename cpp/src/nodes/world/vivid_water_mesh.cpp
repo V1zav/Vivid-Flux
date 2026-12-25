@@ -203,7 +203,7 @@ void add_pools(Surface &s, const hy::Domain &d) {
                     const float there = film(i - 1 + ox, j - 1 + oz);
                     if (there > -hy::Pool::NONE) flow += Vector2((float)ox, (float)oz) * CLAMP(here - there, -2.0f, 2.0f);
                 }
-                rough = std::min(0.6f, 0.1f + 0.35f * flow.length());
+                rough = std::min(0.45f, 0.05f + 0.3f * flow.length());
                 flow = flow.normalized() * (1.2f + 1.5f * std::min(1.0f, flow.length()));
             }
             return m = s.add(at, Vector3(0, 1, 0), flow, p.look, 0.0f, true, 0.0f, comes, 0.0f, rough, over, p.move);
@@ -221,10 +221,18 @@ void add_pools(Surface &s, const hy::Domain &d) {
 // halved along its longest side until its pieces are smaller than a wall is thick.
 void cut_out(Surface &s, const hy::Domain &d, size_t p_from) {
     if (d.dug_tile.empty()) return;
-    const auto closed = [&d](float x, float z) { // the square of four samples a point lies in: one is dug, none has the old water
+    const auto beyond = [&d](float x, float z) { // no lake was here before: the sheet only runs on under the bank
+        const int i = CLAMP((int)(x / hy::CELL), 0, hy::GRID - 1), j = CLAMP((int)(z / hy::CELL), 0, hy::GRID - 1);
+        const size_t c = (size_t)j * hy::NODES + i;
+        if (!d.lake[c] || !d.lake[c + 1] || !d.lake[c + hy::NODES] || !d.lake[c + hy::NODES + 1]) return true;
+        const float u = x / hy::CELL - i, v = z / hy::CELL - j;
+        return Math::lerp(Math::lerp(d.shore[c], d.shore[c + 1], u), Math::lerp(d.shore[c + hy::NODES], d.shore[c + hy::NODES + 1], u), v) < 0.0f;
+    };
+    const auto closed = [&](float x, float z, bool p_lake) { // the square of four samples a point lies in: one is dug
         const float i = std::floor(x), j = std::floor(z);
         bool any = false;
         for (const float oj : { 0.0f, 1.0f }) for (const float oi : { 0.0f, 1.0f }) any |= d.shut(d.x0 + i + oi, d.z0 + j + oj);
+        if (any && p_lake && beyond(x, z)) return true;
         return any && d.shut(d.x0 + std::floor(x + 0.5f), d.z0 + std::floor(z + 0.5f));
     };
     const auto near = [&d](const Vector3 &a, const Vector3 &b, const Vector3 &c) {
@@ -262,7 +270,7 @@ void cut_out(Surface &s, const hy::Domain &d, size_t p_from) {
         const float ab = side(a, b), bc = side(b, c), ca = side(c, a);
         if (MAX(ab, MAX(bc, ca)) < 0.6f) {
             const Vector3 m = (a + b + c) / 3.0f;
-            if (!closed(m.x, m.z)) keep();
+            if (!closed(m.x, m.z, s.kind[(size_t)t.a].y > 0.5f)) keep();
             continue;
         }
         const auto half = [&](int p, int q) {

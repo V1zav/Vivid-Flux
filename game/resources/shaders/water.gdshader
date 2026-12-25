@@ -186,6 +186,11 @@ void fragment() {
         tone = mix(tone, mix(vec3(0.42, 0.55, 0.62), vec3(0.90, 0.94, 0.96), smoothstep(0.30, 0.72, jets)), fall);
         tone *= mix(1.0, 0.70 + 0.55 * texture(ripples, p * vec2(0.55, 0.22) + 0.7).b, fall); // толще и тоньше: без этого стена белой бумаги
     }
+    // У берега реки и у струи, бегущей в яму, вода сходит на нет, а не обрывается ровной чертой.
+    if (river > 0.0 || running > 0.0)
+        shown *= mix(1.0, smoothstep(0.0, 0.14, depth + (foam_map - 0.6) * 0.12), max(river * smoothstep(0.2, 0.7, white), running));
+    // Снизу река видна только из неё самой, а она не глубже 3.4 м: выше над глазом висит край ленты у водопада.
+    if (!FRONT_FACING && still < 0.5 && info.z < 0.6 && world.y - CAMERA_POSITION_WORLD.y > 4.0) discard;
     if (shown < 0.03) discard;
     foam *= 1.0 / (1.0 + far * 0.0012);
 
