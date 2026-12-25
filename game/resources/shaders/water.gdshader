@@ -173,8 +173,12 @@ void fragment() {
         float past = abs(info.x) - (abs(info.x / UV2.x) - 1.5 * (1.0 - info.z));
         shown = 1.0 - smoothstep(0.1, 0.9, past + (foam_map - 0.5) * 0.5) * (1.0 - fall);
         // Глубже, чем бывает русло в этом месте (Leopold: до 3.4 м в середине), под водой пусто: край над обрывом.
-        float k = abs(info.x) / max(0.5, abs(info.x) - past);
-        shown *= 1.0 - smoothstep(0.0, 0.7, max(depth, under * 0.6 * smoothstep(0.0, 0.2, info.z)) - 3.4 * max(0.0, 1.0 - k * k) - 0.5 + (foam_map - 0.5) * 0.4) * (1.0 - fall);
+        // Висеть может только край: и он сам, и точка под ним лежат у кромки русла. Иначе взгляд вдоль быстрины
+        // проходит в воде десятки метров, и она пропадала бы посреди реки.
+        float half_bed = max(0.5, abs(info.x) - past);
+        float k = min(abs(info.x), abs(info.x + dot(ray.xz * under, across))) / half_bed;
+        float empty = smoothstep(0.0, 0.7, max(depth, under * 0.6 * smoothstep(0.0, 0.2, info.z)) - 3.4 * max(0.0, 1.0 - k * k) - 0.5 + (foam_map - 0.5) * 0.4);
+        shown *= 1.0 - empty * smoothstep(0.6, 0.85, k) * (1.0 - fall);
     }
     if (fall > 0.0) {
         // Струи: узор тянется вдоль падения и летит вместе с водой.
