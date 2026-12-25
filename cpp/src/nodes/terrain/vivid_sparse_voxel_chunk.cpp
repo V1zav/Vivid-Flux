@@ -74,7 +74,10 @@ void VividSparseVoxelChunk::_notification(int p_what) {
         // streamed out normally holds no claim (claims go to chunks near the player), so
         // eviction never blocks; only a chunk torn down mid-mesh waits, and only for that mesh.
         if (VividTerrainChunk *owner = Object::cast_to<VividTerrainChunk>(get_parent())) {
-            if (owner->worker_task_count.load() > 0 && terrain_manager) {
+            // OLD-LAYER: a layer its chunk has put aside is let go only without a claim (cleanup_resources,
+            // process_pending_sparse_free), so a claim seen here belongs to the layer that took its place in this
+            // very frame. Waiting for that one stopped the main thread for 6-11 ms at each row of new chunks.
+            if (owner->sparse_voxel_chunk == this && owner->worker_task_count.load() > 0 && terrain_manager) {
                 abort_generation.store(true);
                 terrain_manager->jobs.wait_for_workers();
             }
