@@ -109,6 +109,7 @@ struct Pool { // water that found a new place (settled): a pond on a 2 m grid, o
     // While a pit fills, water runs to its deepest place over the ground: its height there, and when it comes. Or empty.
     std::vector<float> film, arrives;
     bool dug = false;     // it lies in a pit somebody made: cut off from other water it stays
+    double at = -1.0;     // world time when water came here (VividWater writes it): a rewind to before that empties it
     Look look;
     Move move;
     static constexpr float NONE = 1e9f;
@@ -129,7 +130,7 @@ struct Pool { // water that found a new place (settled): a pond on a 2 m grid, o
         return sum * step * step;
     }
 };
-struct Held { float x = 0, z = 0, volume = 0; }; // water in a pit without a way in or out: the one thing the land alone does not tell
+struct Held { float x = 0, z = 0, volume = 0; double at = -1.0; }; // water in a pit without a way in or out: the one thing the land alone does not tell
 struct Changed { float x0, z0, x1, z1; };        // where the land may differ from the generated one
 constexpr float ACROSS[7] = { -1.0f, -0.62f, -0.28f, 0.0f, 0.28f, 0.62f, 1.0f }; // where a river's surface has vertices
 using Sheet = std::array<float, 7>; // height of the ground there

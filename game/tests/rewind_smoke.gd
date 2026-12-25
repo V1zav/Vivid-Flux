@@ -96,6 +96,29 @@ func _hill() -> Vector3:
 	print("REWIND hill %s stands %.1f m over its surroundings" % [best, most])
 	return best
 
+## A flat shore of a lake with room for a pit: nothing else wet near it.
+func _shore(p_water: Node) -> Dictionary:
+	var best := {}
+	for l in p_water.call("landmarks", _home).lakes:
+		if l.frozen or l.area < 4000.0 or l.at.distance_to(_home) > 600.0: continue
+		for k in 24:
+			var way := Vector3(1, 0, 0).rotated(Vector3.UP, k * TAU / 24.0)
+			for r in range(8, 200):
+				var p: Vector3 = l.at + way * r
+				if p_water.call("state_at", p).near: continue
+				var high := 0.0
+				var low := 9.0
+				for q in range(3, 16):
+					var over: float = _ground(p.x + way.x * q, p.z + way.z * q) - l.at.y
+					high = maxf(high, over)
+					low = minf(low, over)
+				var pit := p + way * 10.0
+				if low < 0.3 or range(16).any(func(q): return p_water.call("state_at", pit + Vector3(8, 0, 0).rotated(Vector3.UP, q * TAU / 16.0)).near): break
+				if high < best.get("high", 1e9): best = {"high": high, "at": p, "out": way, "level": l.at.y}
+				break
+	print("REWIND shore ", best)
+	return best
+
 ## Steps: name, do(), until() (null: at once), then().
 func _add(do_: Callable, until: Callable, then: Callable) -> void: _steps.push_back([do_, until, then])
 func _wanted(name: String) -> bool: return (_only.is_empty() and name not in ["keep", "reload"]) or _only.has(name)
@@ -187,6 +210,45 @@ func _plan() -> void:
 		_add(func(): _m.call("rewind_to", dam.at, 60.0, s.t), func(): return not _m.call("is_rewinding"),
 			func(): _check(_differs(s.was, _land(dam.at, 40)) == 0 and _differs(s.level, look.call()) == 0, "the dam is gone, the river at once as before: land %d, water %d differ" % [_differs(s.was, _land(dam.at, 40)), _differs(s.level, look.call())]))
 		_add(func(): pass, func(): return _since > 600, func(): _check(_differs(s.level, look.call()) == 0, "and still is when it was worked out anew: %d differ" % _differs(s.level, look.call())); _slow = 0)
+	if _wanted("pit") or _wanted("keep") or _wanted("reload"): # a pit by a lake (OPEN-WAY): dry, let in, shut again, taken back
+		var water: Node = _m.get_node("Water")
+		var spot := {}
+		if not _wanted("reload"): spot = _shore(water)
+		var state := func() -> Dictionary: return water.call("state_at", s.pit)
+		if _wanted("pit") or _wanted("keep"):
+			_add(func():
+					_slow = 4
+					_material({"strength": 50.0})
+					var out: Vector3 = spot.out
+					s.turn = Basis(Vector3.UP, atan2(-out.z, out.x))
+					var pit: Vector3 = spot.at + out * 10.0
+					s.pit = pit + Vector3(0, -2.5, 0)
+					_m.call("deform_box", pit + Vector3(0, 1, 0), Vector3(2.8, 4.0, 2.8), s.turn),
+				func(): return _since > 500,
+				func():
+					_check(_ground(s.pit.x, s.pit.z) < s.pit.y and not state.call().get("in", true), "a pit 3 m under the level of a lake 7 m off is dry")
+					s.t = _now()
+					s.was = _land(s.pit))
+			_add(func(): _m.call("deform_box", spot.at + spot.out * 3.5 + Vector3(0, 1, 0), Vector3(5.5, 2.2, 1.3), s.turn),
+				func(): return state.call().get("in", false) and absf(state.call().level - water.call("state_at", spot.at - spot.out * 4.0).get("level", -99.0)) < 0.02,
+				func(): _check(true, "through a channel it fills up to the level of the lake: %.2f" % state.call().level))
+			_add(func(): _m.call("heap_up", spot.at + spot.out * 2.5, Vector2(2.4, 2.4), spot.level + 0.8),
+				func(): return _since > 500,
+				func():
+					s.level = state.call().get("level", -99.0)
+					_check(absf(s.level - spot.level) < 0.4, "shut off again it keeps its water: %.2f by %.2f" % [s.level, spot.level])
+					if _wanted("keep"): FileAccess.open("user://rewind_pit.bin", FileAccess.WRITE).store_var([s.t, s.pit, s.was, s.level]))
+		if _wanted("reload"):
+			var file := FileAccess.open("user://rewind_pit.bin", FileAccess.READ)
+			var kept: Array = file.get_var() if file else [0.0, _home, _land(_home), 0.0]
+			s.t = kept[0]; s.pit = kept[1]; s.was = kept[2]; s.level = kept[3]
+			_add(func(): _slow = 4, func(): return _since > 400,
+				func(): _check(absf(state.call().get("level", -99.0) - s.level) < 0.05, "a pit shut off with its water has it after a reload: %.2f, was %.2f" % [state.call().get("level", -99.0), s.level]))
+		if _wanted("pit") or _wanted("reload"):
+			_add(func(): _m.call("rewind_to", s.pit, 40.0, s.t), func(): return not _m.call("is_rewinding") and _since > 500,
+				func():
+					_check(_differs(s.was, _land(s.pit)) == 0 and not state.call().get("in", true), "taken back to before the channel it is dry: land %d differ, %s" % [_differs(s.was, _land(s.pit)), state.call()])
+					_slow = 0)
 	if _wanted("beam"): # something that carves every tick
 		var at := _home + Vector3(34, 0, 34)
 		s.n = 0

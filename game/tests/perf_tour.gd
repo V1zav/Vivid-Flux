@@ -159,6 +159,13 @@ func _measure(what: String, seconds: float, step := Callable()) -> void:
 	for t in times: sum += t
 	var gpu_sum := 0.0
 	for t in gpu: gpu_sum += t
+	var worst := range(times.size()) # which frames, and when in the scene
+	worst.sort_custom(func(a, b): return times[a] > times[b])
+	var when := func(i: int) -> String:
+		var t := 0.0
+		for k in i: t += times[k]
+		return "%.1f ms at %.2f s" % [times[i], t / 1000.0]
+	print("TOUR worst of ", what, ": ", ", ".join(worst.slice(0, 6).map(when)))
 	times.sort()
 	gpu.sort()
 	var n := times.size()

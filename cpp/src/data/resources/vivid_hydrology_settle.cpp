@@ -886,23 +886,25 @@ struct Settler {
                 open.pop();
                 if (fine.border(c) || water(c) || (int)from.size() > MOST_METRES) { gone = true; break; }
                 if (key < level - 0.01f) { // over the edge: this hollow stays full, the rest runs on
-                    if (level > fine.height(cells.front()) + 0.05f && cells.size() > 3) add_held(cells, level, from);
+                    if (level > fine.height(cells.front()) + 0.05f && cells.size() > 3) add_held(cells, level, from, h.at);
                     left -= in; in = 0.0f; level = key;
                     cells.clear();
                 }
                 cells.push_back(c);
                 fine.beside(c, [&](int n) { if (from.emplace(n, c).second) open.push({ fine.height(n), n }); });
             }
-            if (!gone && !cells.empty()) add_held(cells, level, from);
+            if (!gone && !cells.empty()) add_held(cells, level, from, h.at);
         }
     }
-    void add_held(const std::vector<int> &p_cells, float p_level, const std::unordered_map<int, int> &p_from) {
+    void add_held(const std::vector<int> &p_cells, float p_level, const std::unordered_map<int, int> &p_from, double p_at) {
         Look look = old.nodes.empty() ? Look() : old.nodes[0].look;
         float nearest = 1e9f;
         const float x = fine.x(p_cells[0]), z = fine.z(p_cells[0]);
         for (const Lake &l : old.lakes) if (std::hypot(l.x - x, l.z - z) < nearest) { nearest = std::hypot(l.x - x, l.z - z); look = l.look; }
         for (const Node &n : old.nodes) if (std::hypot(n.x - x, n.z - z) < nearest) { nearest = std::hypot(n.x - x, n.z - z); look = n.look; }
+        const size_t before = now.pools.size();
         add_pit(p_cells, p_level, look, p_from);
+        if (now.pools.size() > before) now.pools.back().at = p_at;
     }
 
     // Where the sheets of lakes and rivers end: at what is dug and was no water before.
@@ -961,7 +963,7 @@ std::shared_ptr<Domain> Domain::settled(const Field &p_ground, const Field &p_cu
 
 std::vector<Held> Domain::held(float p_since) const {
     std::vector<Held> out;
-    for (const Pool &p : pools) if (p.dug) out.push_back({ p.x, p.z, p.holds(p_since) });
+    for (const Pool &p : pools) if (p.dug) out.push_back({ p.x, p.z, p.holds(p_since), p.at });
     return out;
 }
 

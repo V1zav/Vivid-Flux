@@ -56,6 +56,8 @@ private:
         bool back = false;              // a rewind shows it
         double head = 0.0;              // the moment shown then
         double phase = 0.0;             // seconds its ripples are behind the clock, after rewinds
+        std::vector<vivid_hydrology::Held> aside; // pits outside the land that goes back: they keep what they have
+        double came_by = 1e300;         // after a rewind: water that came later than this is gone
         double was_from = -1e300, was_to = 0.0; // the last rewind: from then on it is as at was_to
     };
 
