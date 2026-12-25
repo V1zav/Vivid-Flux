@@ -1,8 +1,9 @@
 extends SceneTree
 ## What a frame costs in the scenes one plays: always the same places, the same blows, no limit of FPS.
-##   T=300 bash tools/play.sh --audio-driver Dummy -s res://tests/perf_tour.gd -- [only=stand,run,dig,slide,lake,river,rain,enemies,strikes] [tag=before]
+##   T=80 bash tools/play.sh --audio-driver Dummy -s res://tests/perf_tour.gd -- [only=stand,run,dig,slide,lake,river,rain,enemies,strikes] [tag=before]
 ## One line per scene on stdout and in logs/perf_tour<tag>.csv. "load": the world dug by "dig" and "slide" of a run before
 ## is opened again and only its first seconds are measured. Sections: [PERF] in logs/vividflux.log.
+## About a minute for each half: only=stand,run,dig,slide and only=lake,river,rain,enemies,strikes.
 ## Nothing else may run meanwhile (tasklist); compare two runs of each in turns.
 
 const SEED := 424243 # nobody plays here: its edits are wiped
@@ -41,23 +42,23 @@ func _run() -> void:
 	_cam.far = 2000.0
 	root.add_child(_cam)
 	if only.has("load"):
-		await _measure("load", 12.0)
+		await _measure("load", 8.0)
 		_finish()
 		return
-	await create_timer(9.0).timeout
+	await create_timer(7.0).timeout
 	_free_run()
 	var land: Dictionary = _m.get_node("Water").call("landmarks", Vector3.ZERO)
-	if only.has("stand"): await _measure("stand", 6.0)
+	if only.has("stand"): await _measure("stand", 5.0)
 	if only.has("run"):
 		var from := _p.global_position
-		await _measure("run", 14.0, func(t: float):
+		await _measure("run", 8.0, func(t: float):
 			var x := from.x + 12.0 * t
 			_p.global_position = Vector3(x, _m.call("ground_height", x, from.z) + 1.0, from.z)
 			_p.velocity = Vector3.ZERO)
 	if only.has("dig"):
 		var from := _p.global_position
 		var dug := [0]
-		await _measure("dig", 9.0, func(t: float):
+		await _measure("dig", 8.0, func(t: float):
 			while dug[0] < mini(40, int(t / 0.15)):
 				var a: float = dug[0] * 0.45
 				var at: Vector3 = from + Vector3(cos(a), 0, sin(a)) * (5.0 + dug[0] * 0.12)
@@ -68,9 +69,9 @@ func _run() -> void:
 		for z in range(-420, 421, 14): for x in range(-420, 421, 14):
 			var h: float = _m.call("ground_height", x, z)
 			if h > hill.y: hill = Vector3(x, h, z)
-		await _go(hill + Vector3(-70, 30, 70), hill - Vector3(0, 12, 0), 9.0)
+		await _go(hill + Vector3(-70, 30, 70), hill - Vector3(0, 12, 0), 7.0)
 		_m.call("deform_blade", hill - Vector3(0, 17, 0), Vector2(200, 200), Basis(Vector3(0, 0, 1), deg_to_rad(24.0)), Vector3(-3e8, 0, 0))
-		await _measure("slide", 14.0)
+		await _measure("slide", 10.0)
 	var lakes: Array = land.lakes.filter(func(l): return not l.frozen)
 	lakes.sort_custom(func(a, b): return a.area > b.area)
 	var rivers: Array = land.rivers.filter(func(r): return not r.frozen)
@@ -78,19 +79,19 @@ func _run() -> void:
 	var river: Dictionary = rivers[rivers.size() / 4]
 	var beside: Vector3 = river.at - river.way.normalized() * 14.0 + Vector3(-river.way.z, 0, river.way.x).normalized() * (river.width * 0.5 + 3.0) + Vector3(0, 3.5, 0)
 	if only.has("lake"):
-		await _go(lakes[0].at + Vector3(60, 9, 60), lakes[0].at, 7.0)
-		await _measure("lake", 6.0)
+		await _go(lakes[0].at + Vector3(60, 9, 60), lakes[0].at, 5.0)
+		await _measure("lake", 5.0)
 	if only.has("river"):
-		await _go(beside, river.at, 7.0)
-		await _measure("river", 6.0)
-	if only.has("rain"):
 		await _go(beside, river.at, 5.0)
+		await _measure("river", 5.0)
+	if only.has("rain"):
+		await _go(beside, river.at, 2.0 if only.has("river") else 5.0)
 		current_scene.get_node("VividWeather").call("force_now", 1)
 		await create_timer(1.0).timeout
-		await _measure("rain", 6.0)
+		await _measure("rain", 5.0)
 		current_scene.get_node("VividWeather").call("force_now", 0)
 	if only.has("enemies"):
-		await _stand_at(Vector3(0, 0, 0), 7.0)
+		await _stand_at(Vector3(0, 0, 0), 5.0)
 		var kind := load("res://resources/enemies/inugami.tres").duplicate() as VividEnemyData
 		kind.attack_damage = 0.0
 		var director := VividEnemyDirector.new()
@@ -109,11 +110,11 @@ func _run() -> void:
 		await create_timer(2.0).timeout
 		for e in director.get_children(): if e is VividEnemy: e.take_damage(1.0, _p)
 		await create_timer(2.0).timeout
-		await _measure("enemies", 6.0)
+		await _measure("enemies", 5.0)
 	if only.has("strikes"):
-		if not only.has("enemies"): await _stand_at(Vector3(0, 0, 0), 7.0)
+		if not only.has("enemies"): await _stand_at(Vector3(0, 0, 0), 5.0)
 		var next := [0.0, 0]
-		await _measure("strikes", 6.0, func(t: float):
+		await _measure("strikes", 5.0, func(t: float):
 			if t < next[0]: return
 			_p.call("start_move", [&"attack", &"kick", &"shove"][next[1] % 3])
 			next[0] = t + 0.8
