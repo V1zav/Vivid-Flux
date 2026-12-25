@@ -2202,7 +2202,7 @@ void test_water_open_way() {
         if (!d.lakes[k].frozen && d.lakes[k].cells > 60) { lake = bank_of(d.lakes[k].x, d.lakes[k].z, d.lakes[k].level, 200.0f); of = (int)k; }
     for (const Segment &s : d.segments) {
         if (river.found) break;
-        const Node &a = d.nodes[(size_t)s.a], &b = d.nodes[(size_t)s.b];
+        const vivid_hydrology::Node &a = d.nodes[(size_t)s.a], &b = d.nodes[(size_t)s.b];
         if (a.frozen || a.half < 3.0f || a.level - b.level > 0.2f || s.fall) continue;
         river = bank_of(a.x, a.z, a.level, 12.0f);
     }
