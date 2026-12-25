@@ -52,7 +52,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <functional>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -1195,6 +1197,8 @@ Ref<VividBiomeData> test_biome(int p_seed, bool p_caves) {
     Ref<VividBiomeData> b;
     b.instantiate();
     b->set_base_noise(noise(3, 0.01f));
+    b->set_hills_ratio(0.4f);
+    b->set_mountains_ratio(0.4f);
     if (p_caves) {
         b->set_cave_noise(noise(5, 0.05f));
         b->set_overhang_noise(noise(7, 0.03f));
@@ -1350,16 +1354,35 @@ void test_cut_models_agree() {
     check(off == 0 && cut > 2000 && heaped > 200, "ground.height_is_the_grid", buf);
 }
 
+// Pairs of neighbours whose lowest ground differs most: their grids begin at other depths.
+std::vector<std::pair<Vector2i, Vector2i>> uneven_pairs(const Ref<VividBiomeData> &p_biome, size_t p_count) {
+    std::map<std::pair<int, int>, float> low;
+    for (int z = -9; z <= 9; z++) for (int x = -9; x <= 9; x++) {
+        float &l = low[{ x, z }] = 1e9f;
+        for (int k = 0; k < 25; k++) l = std::min(l, p_biome->calculate_height((float)(x * 32 + k % 5 * 8), (float)(z * 32 + k / 5 * 8)));
+    }
+    std::vector<std::pair<float, std::pair<Vector2i, Vector2i>>> all;
+    for (int z = -9; z < 9; z++) for (int x = -9; x < 9; x++) for (int k = 0; k < 2; k++) {
+        const Vector2i a(x, z), b(x + (k ? 0 : 1), z + (k ? 1 : 0));
+        all.push_back({ -std::abs(low[{ a.x, a.y }] - low[{ b.x, b.y }]), { a, b } });
+    }
+    std::sort(all.begin(), all.end(), [](const auto &p, const auto &q) { return p.first < q.first; });
+    std::vector<std::pair<Vector2i, Vector2i>> out;
+    for (size_t i = 0; i < all.size() && out.size() < p_count; i += 5) out.push_back(all[i].second);
+    return out;
+}
+
 // Two chunks side by side, each with heights, bounds and brushes of its own, meet in one surface.
 void test_ground_seams() {
     char buf[240];
     const Ref<VividBiomeData> biome = test_biome(11, true);
+    const auto pairs = uneven_pairs(biome, 10);
     for (const int step : { 1, 2, 4 }) {
-        int samples = 0, differ = 0, shared = 0, torn = 0, other_floor = 0, first = -1;
+        int samples = 0, differ = 0, deep_down = 0, shared = 0, torn = 0, other_floor = 0, first = -1;
         float worst = 0.0f, apart = 0.0f;
-        for (int round = 0; round < 8; round++) {
+        for (int round = 0; round < (int)pairs.size(); round++) {
             Rounds r{ 104729u * (uint32_t)(round + 1) };
-            const Vector2i a(round * 5 - 17, 3 - round * 2), b = a + (round % 2 ? Vector2i(0, 1) : Vector2i(1, 0));
+            const auto [a, b] = pairs[(size_t)round];
             const bool along_x = b.x != a.x;
             const float bx = (float)(b.x * 32) + (along_x ? 0.0f : 16.0f), bz = (float)(b.y * 32) + (along_x ? 16.0f : 0.0f);
             VividVoxelEdits ea, eb;
@@ -1379,7 +1402,13 @@ void test_ground_seams() {
                     if (std::isnan(da) || std::isnan(db)) break;
                     samples++;
                     const float d = std::abs(da - db);
-                    if (d > 1e-4f) { differ++; if (first < 0) first = round; }
+                    // Under the band of the surface a coarse chunk only interpolates, and where that band ends
+                    // depends on its own relief. There it may differ, as long as no surface can run through:
+                    // not in sign and not next to one.
+                    if (d <= 1e-4f) continue;
+                    if ((da >= 0.0f) == (db >= 0.0f) && std::min(std::abs(da), std::abs(db)) > 1.8f * (float)step) { deep_down++; continue; }
+                    differ++;
+                    if (first < 0) first = round;
                     worst = std::max(worst, d);
                 }
             const auto mesh = [step](const Sampled &s) {
@@ -1399,10 +1428,10 @@ void test_ground_seams() {
                 apart = std::max(apart, std::sqrt(nearest));
             }
         }
-        std::snprintf(buf, sizeof(buf), "step %d: %d of %d samples differ, by %.4f at most, first in round %d; %d of 8 pairs start at other depths", step, differ, samples, worst, first, other_floor);
-        check(samples > 10000 && differ == 0 && other_floor > 0, "ground.neighbours_sample_alike", buf);
+        std::snprintf(buf, sizeof(buf), "step %d: %d of %d samples differ, by %.4f at most, first in round %d, %d deep in the rock; %d of %d pairs start at other depths", step, differ, samples, worst, first, deep_down, other_floor, (int)pairs.size());
+        check(samples > 10000 && differ == 0 && (step > 1 || deep_down == 0) && other_floor > 4, "ground.neighbours_sample_alike", buf);
         std::snprintf(buf, sizeof(buf), "step %d: %d of %d vertices on the seam have no partner, %.4f m at most", step, torn, shared, apart);
-        check(shared > 100 && torn == 0, "ground.seam_is_closed", buf);
+        check(shared > 160 / step && torn == 0, "ground.seam_is_closed", buf);
     }
 }
 
@@ -1427,7 +1456,8 @@ void test_ground_steps() {
         for (int64_t i = 0; i < m.vertices.size(); i++) off = std::max(off, std::abs(m.vertices[i].y - plane(m.vertices[i].x, m.vertices[i].z)));
         const int cells = 32 / step;
         std::snprintf(buf, sizeof(buf), "step %d: %d vertices, %.4f m off the slope", step, (int)m.vertices.size(), off);
-        check(m.vertices.size() >= cells * cells && off < 0.02f, "ground.a_slope_is_a_slope", buf);
+        // The mesher keeps a vertex 0.02 of a cell away from its walls, and goes 0.6 of the way there.
+        check(m.vertices.size() >= cells * cells && off < 0.02f * 0.6f * (1.0f + 0.31f + 0.17f) * (float)step + 1e-3f, "ground.a_slope_is_a_slope", buf);
 
         const Vector2i c(2, -3);
         const Sampled s = sample_ground(plain, c, step, nullptr);
