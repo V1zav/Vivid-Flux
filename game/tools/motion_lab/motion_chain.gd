@@ -7,6 +7,8 @@ const GONE := 5.83       # as in vivid_inertia.h
 const FRAME := 1.0 / 60.0
 const DASH_TIME := 0.15   # dash_time of vivid_player.h
 const SLIDES_OUT := 10.0  # 1/s, `accel` on the ground there
+const CHAINS_FROM := 0.5  # of the recovery, as in vivid_melee.cpp: from here the next blow may begin
+const SAVES := "res://resources/motion_chains/"
 
 class Link:
 	var clip: RefCounted
@@ -16,6 +18,7 @@ class Link:
 	var times := 1        # of a loop
 	var over := 0.16      # seconds in which it comes out of the one before; 0: at once
 	var mirrored := false
+	var part := ""        # the saved chain it came with
 	var begins := 0.0
 	var _turns := PackedVector3Array()    # what was left of the motion before, at the beginning, as axis times angle
 	var _spins := PackedVector3Array()    # .. and how fast it went
@@ -39,6 +42,41 @@ func add(clip: RefCounted, where := -1) -> Link:
 	link.to = clip.length
 	links.insert(links.size() if where < 0 else where, link)
 	return link
+
+
+## A blow is left as early as the game lets go of it, if something comes after it.
+static func let_go(before: Link, clip: RefCounted) -> void:
+	if before.clip.marks.size() > 2 and not clip.loops and is_equal_approx(before.to, before.clip.length):
+		before.to = lerpf(before.clip.marks[1], before.clip.marks[2], CHAINS_FROM)
+
+
+## What is saved under this name: {} if there is nothing.
+static func saved(name: String) -> Dictionary:
+	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(SAVES + name + ".json")) if FileAccess.file_exists(SAVES + name + ".json") else null
+	return data if data is Dictionary and data.get("links") is Array else {}
+
+
+## Puts a saved chain at the end. A row is a motion {"clip": ..} or another chain {"chain": ..}; a number that is not there is as in
+## a fight. Gives back the names nothing was found for.
+func take(name: String, clips: Dictionary, within: Array[String] = []) -> Array[String]:
+	var data := saved(name)
+	if data.is_empty() or name in within: return [name]
+	var lost: Array[String] = []
+	var own_name: String = "" if data["links"].any(func(row): return row.has("chain")) else name # what joins chains has no name
+	for row: Dictionary in data["links"]:
+		if row.has("chain"):
+			lost.append_array(take(row["chain"], clips, within + ([name] as Array[String])))
+			continue
+		var clip: RefCounted = clips.get(row["clip"])
+		if clip == null:
+			lost.append(row["clip"])
+			continue
+		if not links.is_empty(): let_go(links[-1], clip)
+		var link := add(clip)
+		link.part = row.get("part", own_name)
+		link.speed = row.get("speed", link.speed); link.from = row.get("from", link.from); link.to = minf(row.get("to", link.to), clip.length)
+		link.times = int(row.get("times", link.times)); link.over = row.get("over", link.over); link.mirrored = row.get("mirrored", false)
+	return lost
 
 
 ## To be called after any change.

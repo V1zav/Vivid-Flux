@@ -1,0 +1,9 @@
+{
+	"group": "Уход и ответ",
+	"note": "Откуда: из памяти, без источника",
+	"links": [
+		{"clip": "vela/dodge_right", "to": 0.5, "over": 0.22},
+		{"clip": "vela/cross"},
+		{"clip": "vela/kick"}
+	]
+}

@@ -1,0 +1,8 @@
+{
+	"group": "Вращения",
+	"note": "Откуда: Black Belt Wiki, тхэквондо",
+	"links": [
+		{"clip": "vela/kick"},
+		{"clip": "vela/back_kick", "over": 0.24}
+	]
+}

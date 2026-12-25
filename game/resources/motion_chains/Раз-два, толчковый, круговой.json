@@ -1,0 +1,10 @@
+{
+	"group": "Муай-тай",
+	"note": "Откуда: Evolve MMA",
+	"links": [
+		{"clip": "vela/jab"},
+		{"clip": "vela/cross"},
+		{"clip": "vela/push_kick"},
+		{"clip": "vela/kick"}
+	]
+}

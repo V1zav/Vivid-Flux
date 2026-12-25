@@ -9,11 +9,10 @@ const Figure := preload("res://tools/motion_lab/motion_figure.gd")
 const Chain := preload("res://tools/motion_lab/motion_chain.gd")
 const Timeline := preload("res://tools/motion_lab/motion_timeline.gd")
 const CHARACTERS := "res://characters/"
-const SAVES := "res://resources/motion_chains/"
+const SAVED := "цепочка/"     # so begin the keys of saved chains in the list
 const MEMORY := "user://motion_lab.cfg"
 const FRAME := 1.0 / 60.0
 const KINDS: Array[String] = ["glb", "gltf", "fbx", "npz"]
-const CHAINS_FROM := 0.5       # of the recovery, as in vivid_melee.cpp: from here the next blow may begin
 const VIEWS := {"Сбоку": [PI / 2, 0.08], "Спереди": [PI, 0.08], "Три четверти": [PI * 0.8, 0.15], "Сзади": [0.0, 0.2], "Сверху": [PI / 2, 1.2]}
 
 var folders: Array[String] = []
@@ -55,9 +54,9 @@ var _says: Label
 var _as_fight: CheckBox
 var _circle: CheckBox
 var _solo_note: Label
-var _row: HBoxContainer
+var _row: HFlowContainer
 var _fields := {}
-var _chains: OptionButton
+var _saved := {}               # name: when the file was changed
 var _name: LineEdit
 
 
@@ -78,8 +77,8 @@ func _ready() -> void:
 		_say("Нет ни одного персонажа с моделью в " + CHARACTERS)
 		return
 	_look_for_files()
+	_look_for_chains()
 	_wear(_who.get_item_text(0))
-	_list_chains()
 	get_window().files_dropped.connect(_on_files_dropped)
 	if not clips.is_empty(): _show_alone(clips.get(_character + "/fight", clips.values()[0]))
 
@@ -89,6 +88,7 @@ func _process(delta: float) -> void:
 	if _since_look > 1.0:
 		_since_look = 0.0
 		if _look_for_files(): _refill()
+		if _look_for_chains(): _fill_tree()
 	if _figure == null or chain.links.is_empty(): return
 	if _plays:
 		_time += delta # the engine counts it at our speed already: hair and soft parts go as slowly as the body
@@ -258,6 +258,11 @@ func _step(frames: int) -> void:
 	_wind(fposmod(t, chain.length) if chain.circle and chain.length > FRAME else t)
 
 
+func _show(key: String) -> void:
+	if key.begins_with(SAVED): _show_saved(key.trim_prefix(SAVED))
+	else: _show_alone(clips[key])
+
+
 ## One motion by itself, round and round.
 func _show_alone(clip: RefCounted) -> void:
 	var alone: RefCounted = Chain.new()
@@ -280,16 +285,32 @@ func _play_chain(which: RefCounted) -> void:
 	if which == _own: _solo_note.text = "Цепочка: %d" % _own.links.size() if not _own.links.is_empty() else "Цепочка пустая: выбери движения слева и нажми «В цепочку»"
 
 
+func _show_saved(name: String) -> void:
+	var one: RefCounted = Chain.new()
+	one.figure = _figure
+	var lost: Array[String] = one.take(name, clips)
+	if one.links.is_empty(): return _say("Не прочиталась цепочка " + name)
+	_play_chain(one)
+	_solo_note.text = "Смотришь цепочку: " + name
+	_pause(false)
+	_say(Chain.saved(name).get("note", "") if lost.is_empty() else "Нет движений: " + ", ".join(lost))
+
+
+## Single motions and whole saved chains, one after another.
 func _to_chain(keys: Array) -> void:
 	for key: String in keys:
-		var clip: RefCounted = clips[key]
-		var where: int = _chosen + 1 if chain == _own and _chosen >= 0 else _own.links.size()
-		if _as_fight.button_pressed and where > 0: # the one before is left as early as the game lets go of it
-			var before: RefCounted = _own.links[where - 1]
-			if before.clip.marks.size() > 2 and clip.marks.size() > 2 and is_equal_approx(before.to, before.clip.length):
-				before.to = lerpf(before.clip.marks[1], before.clip.marks[2], CHAINS_FROM)
-		_own.add(clip, where)
-		if chain == _own and _chosen >= 0: _chosen = where
+		var more: RefCounted = Chain.new()
+		if key.begins_with(SAVED):
+			var name := key.trim_prefix(SAVED)
+			if _own.links.is_empty(): _name.text = name
+			var lost: Array[String] = more.take(name, clips)
+			if not lost.is_empty(): _say("Нет движений: " + ", ".join(lost))
+		else: more.add(clips[key])
+		for link: RefCounted in more.links:
+			var where: int = _chosen + 1 if chain == _own and _chosen >= 0 else _own.links.size()
+			if link == more.links[0] and _as_fight.button_pressed and where > 0: Chain.let_go(_own.links[where - 1], link.clip)
+			_own.links.insert(where, link)
+			if chain == _own and _chosen >= 0: _chosen = where
 	var at := _chosen
 	_own.figure = _figure
 	_play_chain(_own)
@@ -309,10 +330,10 @@ func _build_window() -> void:
 	set_anchors_preset(Control.PRESET_FULL_RECT)
 	var all := HSplitContainer.new()
 	all.set_anchors_preset(Control.PRESET_FULL_RECT)
-	all.split_offset = 300
+	all.split_offset = 0
 	add_child(all)
 	var left := VBoxContainer.new()
-	left.custom_minimum_size.x = 280
+	left.custom_minimum_size.x = 340
 	all.add_child(left)
 	_who = OptionButton.new()
 	_who.item_selected.connect(func(i): _wear(_who.get_item_text(i)))
@@ -327,10 +348,10 @@ func _build_window() -> void:
 	_tree.select_mode = Tree.SELECT_MULTI
 	_tree.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_tree.tooltip_text = "Щелчок — посмотреть. Двойной щелчок — в цепочку. Ctrl и Shift — выбрать несколько."
-	_tree.multi_selected.connect(func(item, _c, on): if on and item.get_metadata(0) and _tree.get_next_selected(_tree.get_next_selected(null)) == null: _show_alone(clips[item.get_metadata(0)]))
+	_tree.multi_selected.connect(func(item, _c, on): if on and item.get_metadata(0) and _tree.get_next_selected(_tree.get_next_selected(null)) == null: _show(item.get_metadata(0)))
 	_tree.item_activated.connect(func(): _to_chain(_selected()))
 	left.add_child(_tree)
-	left.add_child(_button("В цепочку", func(): _to_chain(_selected()), "Все выбранные, по порядку списка"))
+	left.add_child(_button("В цепочку", func(): _to_chain(_selected()), "Все выбранные, по порядку списка: движения и целые цепочки"))
 	left.add_child(_button("Добавить файлы…", _ask_files, "Модель с движениями (.glb, .fbx) или запись Kimodo (.npz). Можно просто бросить файл или папку в окно"))
 
 	var right := VBoxContainer.new()
@@ -361,7 +382,7 @@ func _build_window() -> void:
 	_strip.picked.connect(_choose)
 	right.add_child(_strip)
 
-	var keys := HBoxContainer.new()
+	var keys := HFlowContainer.new()
 	right.add_child(keys)
 	keys.add_child(_button("⏮", func(): _wind(0.0), "В начало (Home)"))
 	keys.add_child(_button("◀ кадр", func(): _step(-1), "На кадр назад (стрелка влево)"))
@@ -388,11 +409,12 @@ func _build_window() -> void:
 	_circle.toggled.connect(func(on): chain.circle = on; _rebuild())
 	keys.add_child(_circle)
 
-	var made := HBoxContainer.new()
+	var made := HFlowContainer.new()
 	right.add_child(made)
 	_solo_note = Label.new()
 	_solo_note.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_solo_note.clip_text = true
+	_solo_note.custom_minimum_size.x = 260
 	made.add_child(_solo_note)
 	made.add_child(_button("Показать цепочку", func(): _play_chain(_own); _pause(false)))
 	made.add_child(_button("Очистить", func(): _own.links.clear(); _play_chain(_own)))
@@ -402,10 +424,6 @@ func _build_window() -> void:
 	_as_fight.button_pressed = true
 	_as_fight.focus_mode = Control.FOCUS_NONE
 	made.add_child(_as_fight)
-	_chains = OptionButton.new()
-	_chains.item_selected.connect(func(i): if i > 0: _load_chain(_chains.get_item_text(i)))
-	_chains.focus_mode = Control.FOCUS_NONE
-	made.add_child(_chains)
 	_name = LineEdit.new()
 	_name.placeholder_text = "имя цепочки"
 	_name.custom_minimum_size.x = 150
@@ -413,12 +431,12 @@ func _build_window() -> void:
 	made.add_child(_name)
 	made.add_child(_button("Сохранить", _save_chain))
 
-	_row = HBoxContainer.new()
+	_row = HFlowContainer.new() # goes over into a second line in a narrow window
 	right.add_child(_row)
 	_row.add_child(_button("◀", func(): _shift(-1), "Поменять местами с предыдущим"))
 	_row.add_child(_button("▶", func(): _shift(1), "Поменять местами со следующим"))
-	for f: Array in [["speed", "Скорость, %", 5, 400, 1], ["from", "С кадра", 0, 9999, 1], ["to", "По кадр", 1, 9999, 1], ["times", "Повторов", 1, 50, 1], ["over", "Переход в него, с", 0, 1.5, 0.01]]:
-		_row.add_child(_label("  " + f[1]))
+	for f: Array in [["speed", "Скорость, %", 5, 400, 1], ["from", "С кадра", 0, 9999, 1], ["to", "По кадр", 1, 9999, 1], ["times", "Повторов", 1, 50, 1], ["over", "Переход, с", 0, 1.5, 0.01]]:
+		_row.add_child(_label(" " + f[1]))
 		var number := _number(f[2], f[3], f[4], 1, _on_field.bind(f[0]))
 		_fields[f[0]] = number
 		_row.add_child(number)
@@ -518,6 +536,19 @@ func _fill_tree() -> void:
 	_tree.clear()
 	var root := _tree.create_item()
 	var made := {}
+	for name: String in _saved:
+		if _search.text != "" and not name.containsn(_search.text): continue
+		var one: RefCounted = Chain.new()
+		one.take(name, clips)
+		var lasts := 0.0
+		for link: RefCounted in one.links: lasts += link.lasts()
+		if not made.has(""): made[""] = _head(root, "Цепочки", false)
+		var group: String = "/" + str(Chain.saved(name).get("group", "Мои"))
+		if not made.has(group): made[group] = _head(made[""], group.substr(1), false)
+		var item := _tree.create_item(made[group])
+		item.set_text(0, "%s   %d · %.1f с" % [name, one.links.size(), lasts])
+		item.set_tooltip_text(0, ", ".join(one.links.map(func(l): return _name_of(l.clip))))
+		item.set_metadata(0, SAVED + name)
 	var keys := clips.keys()
 	keys.sort_custom(func(a, b): return _order(a) < _order(b))
 	for key: String in keys:
@@ -631,12 +662,22 @@ func _drop() -> void:
 
 # ---- chains on the disk: plain numbers, so that whoever builds the moves can read them
 
-func _list_chains() -> void:
-	_chains.clear()
-	_chains.add_item("Открыть…")
-	if DirAccess.dir_exists_absolute(SAVES):
-		for file in DirAccess.get_files_at(SAVES):
-			if file.get_extension() == "json": _chains.add_item(file.get_basename())
+## Reads which chains there are. True if something is new or changed. By groups, the short ones first.
+func _look_for_chains() -> bool:
+	var there := {}
+	if DirAccess.dir_exists_absolute(Chain.SAVES):
+		for file in DirAccess.get_files_at(Chain.SAVES):
+			if file.get_extension() == "json": there[file.get_basename()] = FileAccess.get_modified_time(Chain.SAVES + file)
+	if there.size() == _saved.size() and there.keys().all(func(name): return _saved.get(name) == there[name]): return false
+	var sizes := {}
+	for name: String in there:
+		var data: Dictionary = Chain.saved(name)
+		sizes[name] = "%s/%03d/%s" % [data.get("group", "Мои"), data.get("links", []).size(), name]
+	var names := there.keys()
+	names.sort_custom(func(a, b): return sizes[a] < sizes[b])
+	_saved.clear()
+	for name: String in names: _saved[name] = there[name]
+	return true
 
 
 func _save_chain() -> void:
@@ -645,29 +686,15 @@ func _save_chain() -> void:
 	var rows := []
 	for link: RefCounted in _own.links:
 		rows.append({"clip": clips.find_key(link.clip), "speed": snappedf(link.speed, 0.001), "from": snappedf(link.from, 0.0001), "to": snappedf(link.to, 0.0001), "times": link.times, "over": snappedf(link.over, 0.001), "mirrored": link.mirrored})
-	DirAccess.make_dir_recursive_absolute(SAVES)
-	FileAccess.open(SAVES + name + ".json", FileAccess.WRITE).store_string(JSON.stringify({"character": _character, "links": rows}, "\t"))
-	_list_chains()
+		if link.part != "": rows[-1]["part"] = link.part
+	DirAccess.make_dir_recursive_absolute(Chain.SAVES)
+	var was: Dictionary = Chain.saved(name)
+	var file := FileAccess.open(Chain.SAVES + name + ".json", FileAccess.WRITE)
+	file.store_string(JSON.stringify({"group": was.get("group", "Мои"), "note": was.get("note", ""), "links": rows}, "\t"))
+	file.close()
+	_look_for_chains()
+	_fill_tree()
 	_say("Сохранено: resources/motion_chains/" + name + ".json")
-
-
-func _load_chain(name: String) -> void:
-	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(SAVES + name + ".json"))
-	if not data is Dictionary: return _say("Не прочиталось: " + name)
-	_own.links.clear()
-	var lost: Array[String] = []
-	for row: Dictionary in data["links"]:
-		if not clips.has(row["clip"]):
-			lost.append(row["clip"])
-			continue
-		var link: RefCounted = _own.add(clips[row["clip"]])
-		link.speed = row["speed"]; link.from = row["from"]; link.to = minf(row["to"], link.clip.length)
-		link.times = int(row["times"]); link.over = row["over"]; link.mirrored = row["mirrored"]
-	_name.text = name
-	_own.figure = _figure
-	_play_chain(_own)
-	_pause(false)
-	_say("Открыта цепочка " + name if lost.is_empty() else "Нет движений: " + ", ".join(lost))
 
 
 func _ask_files() -> void:

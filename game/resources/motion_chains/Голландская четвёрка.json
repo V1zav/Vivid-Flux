@@ -1,0 +1,10 @@
+{
+	"group": "Кикбоксинг",
+	"note": "Откуда: Fiji Muay Thai, Evolve MMA",
+	"links": [
+		{"clip": "vela/jab"},
+		{"clip": "vela/cross"},
+		{"clip": "vela/hook"},
+		{"clip": "vela/kick"}
+	]
+}

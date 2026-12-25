@@ -13,11 +13,11 @@ func _initialize() -> void:
 	await _wait(2.5) # the first picture waits for the shaders
 	_check("a motion plays from the start", lab._plays and lab.chain.links.size() == 1)
 	await _shot("1_alone")
-	_click(_place_of("vela/uppercut"))
+	_click(await _place_of("vela/uppercut"))
 	await _wait(0.2)
 	_check("a click shows it", lab.chain.links[0].clip.title == "uppercut" and lab.chain != lab._own)
 	for key: String in ["vela/jab", "vela/uppercut", "vela/push_kick", "vela/hook"]:
-		_click(_place_of(key), true)
+		_click(await _place_of(key), true)
 		await _wait(0.1)
 	_check("double clicks make a chain", lab.chain == lab._own and lab._own.links.map(func(l): return l.clip.title) == ["jab", "uppercut", "push_kick", "hook"])
 	_check("cut as in a fight", lab._own.links[0].to < lab._own.links[0].clip.length)
@@ -41,9 +41,23 @@ func _initialize() -> void:
 	lab._save_chain()
 	var was: float = lab._own.length
 	lab._own.links.clear()
-	lab._load_chain("_trial")
-	_check("saved and opened again", lab._own.links.size() == 4 and absf(lab._own.length - was) < 0.001)
-	DirAccess.remove_absolute(lab.SAVES + "_trial.json")
+	_click(await _place_of("цепочка/_trial"), true)
+	await _wait(0.1)
+	_check("saved and opened again", lab.chain == lab._own and lab._own.links.size() == 4 and absf(lab._own.length - was) < 0.001 and lab._name.text == "_trial")
+	_click(await _place_of("цепочка/Раз-два-три"), true)
+	await _wait(0.1)
+	lab._save_chain()
+	_check("saved over, the group stays", lab.Chain.saved("_trial").group == "Мои" and lab.Chain.saved("_trial").links.size() == 7)
+	_check("a chain after a chain", lab._own.links.size() == 7 and lab._own.links[6].part == "Раз-два-три")
+	DirAccess.remove_absolute(lab.Chain.SAVES + "_trial.json")
+	_click(await _place_of("цепочка/Танец, всё вместе"))
+	await _wait(0.1)
+	_check("a click plays a chain of chains", lab._plays and lab.chain != lab._own and lab.chain.links.size() == 19)
+	lab._pause(true)
+	lab._wind(4.95)
+	await _wait(0.1)
+	_check("nothing sticks out of the window", lab._row.get_global_rect().end.x <= lab.size.x + 1.0)
+	await _shot("5_chain_of_chains")
 	if lab.clips.has("записи/dodge_a"):
 		lab._show_alone(lab.clips["записи/dodge_a"])
 		lab._set_rate(0.5)
@@ -61,8 +75,11 @@ func _initialize() -> void:
 func _place_of(key: String) -> Vector2:
 	var item: TreeItem = lab._tree.get_root()
 	while item and item.get_metadata(0) != key: item = item.get_next_in_tree()
-	lab._tree.scroll_to_item(item)
-	return lab._tree.global_position + lab._tree.get_item_area_rect(item, 0).get_center() - lab._tree.get_scroll()
+	lab._tree.scroll_to_item(item, true)
+	await _wait(0.1)
+	var at: Vector2 = lab._tree.get_item_area_rect(item, 0).get_center() # counted from what is scrolled into view
+	_check("%s is where the list says" % key, lab._tree.get_item_at_position(at) == item)
+	return lab._tree.global_position + at
 
 
 func _click(at: Vector2, twice := false) -> void:

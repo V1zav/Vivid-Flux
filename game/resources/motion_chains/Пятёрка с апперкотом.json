@@ -1,0 +1,11 @@
+{
+	"group": "Кикбоксинг",
+	"note": "Откуда: Evolve MMA",
+	"links": [
+		{"clip": "vela/jab"},
+		{"clip": "vela/cross"},
+		{"clip": "vela/hook"},
+		{"clip": "vela/kick"},
+		{"clip": "vela/uppercut"}
+	]
+}

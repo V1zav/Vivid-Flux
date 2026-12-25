@@ -1,0 +1,8 @@
+{
+	"group": "Вращения",
+	"note": "Откуда: из игры: такие ряды уже есть в бою",
+	"links": [
+		{"clip": "vela/spin_kick", "to": 0.99},
+		{"clip": "vela/backfist", "over": 0.24}
+	]
+}

@@ -1,0 +1,9 @@
+{
+	"group": "Уход и ответ",
+	"note": "Откуда: из памяти, без источника",
+	"links": [
+		{"clip": "vela/duck"},
+		{"clip": "vela/uppercut"},
+		{"clip": "vela/hook"}
+	]
+}

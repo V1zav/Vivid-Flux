@@ -105,7 +105,43 @@ func _with_model() -> void:
 		_check("recording: upright", stands[vela.names.find("Head")].origin.y > 1.3, str(stands[vela.names.find("Head")].origin))
 		var toes: Vector3 = stands[vela.names.find("LeftToes")].origin - stands[vela.names.find("LeftFoot")].origin
 		_check("recording: looks ahead", toes.normalized().z < -0.6, str(toes))
+	_saved_chains(vela, clips)
 	scene.free()
+
+
+## The known combinations: every name in them is there, and where two motions meet no foot is flung faster than in a kick of its own
+## (16.5 m/s). What the author saves ("Мои") is their own affair.
+func _saved_chains(vela: RefCounted, clips: Dictionary) -> void:
+	var by_key := {}
+	for name: String in clips: by_key["vela/" + name] = clips[name]
+	var count := 0
+	var lost: Array[String] = []
+	var worst := 0.0
+	var where := ""
+	var known := {}
+	for file in DirAccess.get_files_at(Chain.SAVES):
+		var name := file.get_basename()
+		if file.get_extension() != "json" or Chain.saved(name).get("group", "Мои") == "Мои": continue
+		var chain: RefCounted = Chain.new()
+		chain.figure = vela
+		lost.append_array(chain.take(name, by_key))
+		chain.build()
+		count += 1
+		for i in range(1, chain.links.size()):
+			var link: RefCounted = chain.links[i]
+			var pair := "%s %.2f > %s %.2f" % [chain.links[i - 1].clip.title, chain.links[i - 1].to, link.clip.title, link.over]
+			if known.has(pair): continue
+			known[pair] = true
+			var before: Array[Transform3D] = []
+			for k in range(-1, 15):
+				var now := _at(chain, link.begins + k / 60.0)
+				if not before.is_empty():
+					for foot: String in ["LeftFoot", "RightFoot"]:
+						var speed: float = now[vela.names.find(foot)].origin.distance_to(before[vela.names.find(foot)].origin) * 60.0
+						if speed > worst: worst = speed; where = pair
+				before = now
+	_check("known chains", count > 30 and lost.is_empty(), "%d, not found: %s" % [count, lost])
+	_check("feet where they join", worst < 18.0, "%.1f m/s at most of %d joints, %s" % [worst, known.size(), where])
 
 
 func _row(n: int) -> Array[Quaternion]:

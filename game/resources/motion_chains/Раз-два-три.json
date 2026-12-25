@@ -1,0 +1,9 @@
+{
+	"group": "Бокс",
+	"note": "Откуда: ExpertBoxing",
+	"links": [
+		{"clip": "vela/jab"},
+		{"clip": "vela/cross"},
+		{"clip": "vela/hook"}
+	]
+}
