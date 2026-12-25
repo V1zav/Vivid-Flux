@@ -1226,7 +1226,7 @@ Sampled sample_ground(const Ref<VividBiomeData> &p_biome, const Vector2i &p_chun
         sum += heights[z * RES + x] = p_biome->calculate_height((float)(p_chunk.x * CS + x), (float)(p_chunk.y * CS + z));
     float y0 = 0.0f;
     int tall = 0;
-    VividVoxelSampler::compute_grid_bounds(heights, DEEP, p_edits ? p_edits->required_floor_y() : FLT_MAX, p_edits ? p_edits->required_ceiling_y() : -FLT_MAX, y0, tall);
+    VividVoxelSampler::compute_grid_bounds(heights, DEEP, p_edits ? p_edits->required_floor_y() : FLT_MAX, p_edits ? p_edits->required_ceiling_y() : -FLT_MAX, p_step, y0, tall);
     Sampled out;
     out.grid = VividVoxelSampler::sample_chunk(p_biome.ptr(), heights, RES, CS, Vector3((float)(p_chunk.x * CS), y0, (float)(p_chunk.y * CS)),
                                                p_step, (float)(sum / (RES * RES)), DEEP, std::max(tall, RES), 2 * p_step);
@@ -1236,16 +1236,16 @@ Sampled sample_ground(const Ref<VividBiomeData> &p_biome, const Vector2i &p_chun
 
 void test_ground_sampler() {
     char buf[200];
-    // Bounds by hand: heights 10.2 .. 30.7, 8 m of rock below, 2 planes above.
+    // Bounds by hand: heights 10.2 .. 30.7, 8 m of rock below, 2 planes above; at step 4 from a multiple of 4.
     PackedFloat32Array some;
     some.push_back(10.2f); some.push_back(30.7f); some.push_back(17.0f); some.push_back(12.0f);
     float y0 = 0.0f, dug_y0 = 0.0f, heap_y0 = 0.0f;
     int tall = 0, dug_tall = 0, heap_tall = 0;
-    VividVoxelSampler::compute_grid_bounds(some, 8, FLT_MAX, -FLT_MAX, y0, tall);
-    VividVoxelSampler::compute_grid_bounds(some, 8, -5.5f, -FLT_MAX, dug_y0, dug_tall);
-    VividVoxelSampler::compute_grid_bounds(some, 8, FLT_MAX, 40.5f, heap_y0, heap_tall);
+    VividVoxelSampler::compute_grid_bounds(some, 8, FLT_MAX, -FLT_MAX, 1, y0, tall);
+    VividVoxelSampler::compute_grid_bounds(some, 8, -5.5f, -FLT_MAX, 4, dug_y0, dug_tall);
+    VividVoxelSampler::compute_grid_bounds(some, 8, FLT_MAX, 40.5f, 1, heap_y0, heap_tall);
     std::snprintf(buf, sizeof(buf), "%.0f + %d, dug %.0f + %d, heaped %.0f + %d", y0, tall, dug_y0, dug_tall, heap_y0, heap_tall);
-    check(y0 == 2.0f && tall == 32 && dug_y0 == -14.0f && dug_tall == 48 && heap_y0 == 2.0f && heap_tall == 42, "ground.grid_bounds", buf);
+    check(y0 == 2.0f && tall == 32 && dug_y0 == -16.0f && dug_tall == 50 && heap_y0 == 2.0f && heap_tall == 42, "ground.grid_bounds", buf);
 
     // Without caves the field is the depth under the surface, in metres, at every step: at 1 to the
     // last bit, coarser only inside the rock and there within what a straight line leaves out.
@@ -1448,7 +1448,7 @@ void test_ground_steps() {
         for (int z = 0; z < side; z++) for (int x = 0; x < side; x++) slope[z * side + x] = plane((float)(x - halo), (float)(z - halo));
         float y0 = 0.0f;
         int tall = 0;
-        VividVoxelSampler::compute_grid_bounds(slope, 8, FLT_MAX, -FLT_MAX, y0, tall);
+        VividVoxelSampler::compute_grid_bounds(slope, 8, FLT_MAX, -FLT_MAX, step, y0, tall);
         tall = std::max(tall, side);
         const PackedFloat32Array d = VividVoxelSampler::build_density_grid(plain.ptr(), slope, side, side - 1, Vector3((float)-halo, y0, (float)-halo), step, plane(16, 16), 8, tall);
         const VividSurfaceNetsMesher::MeshData m = VividSurfaceNetsMesher::generate_mesh(d.ptr(), side, side - 1, step, y0, tall, 0.6f, halo, halo);

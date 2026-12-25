@@ -419,7 +419,7 @@ void VividSparseVoxelChunk::generate_voxel_mesh_data(
     // fixed 8 planes under the terrain and a mined shaft eventually exits the bottom of the
     // sampled world, taking the mesh and the collider with it.
     VividVoxelSampler::compute_grid_bounds(height_data_cache, surface_depth,
-                                           edits->required_floor_y(), edits->required_ceiling_y(), origin_y, grid_h);
+                                           edits->required_floor_y(), edits->required_ceiling_y(), step, origin_y, grid_h);
     world_offset.y = origin_y;
     if (grid_h < full_res) grid_h = full_res;
 

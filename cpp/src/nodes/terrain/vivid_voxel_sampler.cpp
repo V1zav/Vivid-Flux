@@ -16,6 +16,7 @@ void VividVoxelSampler::compute_grid_bounds(const PackedFloat32Array &heightmap,
                                             int surface_depth,
                                             float p_required_floor_y,
                                             float p_required_ceiling_y,
+                                            int p_step,
                                             float &out_origin_y,
                                             int &out_size_y) {
     const int n = heightmap.size();
@@ -40,7 +41,11 @@ void VividVoxelSampler::compute_grid_bounds(const PackedFloat32Array &heightmap,
 
     // floor() keeps the origin on an integer world-Y plane, which is the invariant that lets
     // neighbouring chunks with different reliefs still sample identical Y planes.
-    out_origin_y = std::floor(floor_h) - (float)surface_depth;
+    // LOD-GRID-Y: at step 2 or 4 the cells are that tall and are counted from the origin, so it has to lie on
+    // a multiple of the step, or two chunks of the same step cut the same border at other heights and their
+    // vertices do not meet (62 of 283 had no partner, a skirt hid it).
+    const float cell = (float)std::max(1, p_step);
+    out_origin_y = std::floor((std::floor(floor_h) - (float)surface_depth) / cell) * cell;
 
     // VOID + VERTICAL SEAM FIX (2026-08-12): fixed X/Z size but ADAPTIVE Y height at scale 1,
     // so high-relief chunks are covered without holes and every chunk still samples the same

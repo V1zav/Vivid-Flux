@@ -63,6 +63,7 @@ public:
                                     int surface_depth,
                                     float p_required_floor_y,
                                     float p_required_ceiling_y, // -FLT_MAX: no added ground
+                                    int p_step, // LOD-GRID-Y: cells of a coarse mesh start at the origin
                                     float &out_origin_y,
                                     int &out_size_y);
 
