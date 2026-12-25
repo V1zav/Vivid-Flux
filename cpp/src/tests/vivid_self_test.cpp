@@ -2581,6 +2581,15 @@ void test_water_open_way() {
             std::snprintf(buf, sizeof(buf), "%s: %.2f m closed off half way, %.2f from a save, %.2f later", what, stays, again, still);
             check(stays > 0.3f && stays < deep && std::abs(stays - again) < 0.02f && std::abs(stays - still) < 0.02f, "water.a_closed_pit_keeps_its_water", buf);
             check(in_pit(settle(shut), b, shut, 7.0f) < 0.0f, "water.and_was_dry_without_it", what);
+            // A world just opened: the cut counts as fresh, yet the water of the save stands there at once. Soil that
+            // slides while water is still on its way (here the pit gets deeper) takes none of it either.
+            const std::shared_ptr<Domain> opened = settle(shut, &d, 0.0f, held);
+            const Field slid = cut_by(b, { { 4.0f, 10.0f, 3.0f, -3.0f }, { 6.0f, 8.0f, 1.2f, -4.0f } });
+            const std::shared_ptr<Domain> deeper = opened ? settle(slid, opened.get(), 0.0f, opened->held(0.0f)) : nullptr;
+            const std::shared_ptr<Domain> back = deeper ? settle(shut, deeper.get(), 0.1f, deeper->held(0.1f)) : nullptr;
+            const float there = in_pit(opened, b, shut, 7.0f, 0.0f), kept = in_pit(back, b, shut, 7.0f);
+            std::snprintf(buf, sizeof(buf), "%s: %.2f m saved, %.2f at once after loading, %.2f after the soil slid twice", what, again, there, kept);
+            check(std::abs(there - again) < 0.02f && std::abs(kept - again) < 0.05f, "water.a_loaded_pit_keeps_its_water", buf);
             const Field emptied = cut_by(b, { { 4.0f, 10.0f, 3.0f, -3.0f }, { 9.0f, 15.0f, 3.0f, -9.0f } }); // a deeper hole beside it
             const std::shared_ptr<Domain> moved = settle(emptied, nullptr, 1e9f, after ? after->held(60.0f) : held);
             float before = 0.0f, now = 0.0f;

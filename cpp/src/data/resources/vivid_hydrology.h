@@ -110,6 +110,7 @@ struct Pool { // water that found a new place (settled): a pond on a 2 m grid, o
     std::vector<float> film, arrives;
     bool dug = false;     // it lies in a pit somebody made: cut off from other water it stays
     bool joined = false;  // open to a lake or a river
+    bool kept = false;    // closed off with its water (Held): while it moves, all of it is there already
     double at = -1.0;     // world time when water came here (VividWater writes it): a rewind to before that empties it
     Look look;
     Move move;
