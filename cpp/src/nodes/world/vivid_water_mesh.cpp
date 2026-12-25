@@ -73,6 +73,7 @@ at.y = std::min(p_centre.y + 0.1f, ground + std::max(0.12f, p_centre.y - (*p_gro
         }
         const float k = std::min(1.0f, std::fabs(u) * wide / p_half);
         s.add(at, p_normal, p_way * (p_speed * (1.0f - 0.7f * k * k)), p_look, u, false, u * wide, p_along.seconds, p_fall, p_rough, p_along.wave, p_move);
+        if (p_ground) s.kind.back().y = -1.0f; // the shader: this one has no bank to hide its edge in
     }
     if (!p_join) return;
     for (int i = 0; i < 6; i++) {
@@ -202,7 +203,7 @@ void add_pools(Surface &s, const hy::Domain &d) {
                     const float there = film(i - 1 + ox, j - 1 + oz);
                     if (there > -hy::Pool::NONE) flow += Vector2((float)ox, (float)oz) * CLAMP(here - there, -2.0f, 2.0f);
                 }
-                rough = std::min(1.0f, 0.25f + 0.5f * flow.length());
+                rough = std::min(0.6f, 0.1f + 0.35f * flow.length());
                 flow = flow.normalized() * (1.2f + 1.5f * std::min(1.0f, flow.length()));
             }
             return m = s.add(at, Vector3(0, 1, 0), flow, p.look, 0.0f, true, 0.0f, comes, 0.0f, rough, over, p.move);

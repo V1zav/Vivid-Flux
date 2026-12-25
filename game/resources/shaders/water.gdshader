@@ -84,7 +84,7 @@ void fragment() {
     vec3 ray = normalize(world - CAMERA_POSITION_WORLD);
     float far = distance(world, CAMERA_POSITION_WORLD);
     float fall = smoothstep(0.35, 0.9, info.z);
-    float still = UV2.y;
+    float still = clamp(UV2.y, 0.0, 1.0);
     float white = mix(info.w, info.w * running, still);
     vec2 current = mix(UV, UV * running, still);
     float speed = length(current);
@@ -165,15 +165,45 @@ void fragment() {
     float carried_foam = river * (0.32 + 0.11 * min(speed, 3.0)) * (1.0 - smoothstep(0.75, 1.0, abs(UV2.x)) * 0.5);
     float want = max(max(white * 0.95, shore), max(carried_foam, crest * 0.8));
     float foam = smoothstep(1.02 - want, 1.32 - want * 0.75, foam_map + 0.12) * step(0.02, want);
+    // Лента реки уходит под берег на 1.5 м (UNDER_BANK). Где берега нет, на краю обрыва и у подножия водопада,
+    // этот запас висел бы в воздухе: он тает.
+    float shown = 1.0;
+    vec3 tone = vec3(0.80, 0.84, 0.86);
+    if (UV2.y > -0.5 && UV2.y < 0.5 && abs(UV2.x) > 0.05) {
+        float past = abs(info.x) - (abs(info.x / UV2.x) - 1.5 * (1.0 - info.z));
+        shown = 1.0 - smoothstep(0.1, 0.9, past + (foam_map - 0.5) * 0.5) * (1.0 - fall);
+    }
     if (fall > 0.0) {
         // Струи: узор тянется вдоль падения и летит вместе с водой.
         vec2 p = vec2(info.x * 0.33, (info.y - clock - phase) * 0.60);
         float jets = texture(ripples, p).b * 0.6 + texture(ripples, p * vec2(2.3, 1.5) + 0.4).b * 0.4;
-        foam = mix(foam, smoothstep(0.34, 0.80, jets + 0.08 * fall), fall);
-        // Края рвутся на отдельные струи.
-        if (abs(UV2.x) + (jets - 0.5) * 1.3 * fall > 1.0 - 0.10 * fall) discard;
+        foam = mix(foam, smoothstep(0.24, 0.62, jets + 0.08 * fall), fall);
+        // Края рвутся на отдельные струи, у каждой край мягкий.
+        shown = mix(shown, 1.0 - smoothstep(0.80, 1.0, abs(UV2.x) + (jets - 0.5) * 1.3 + 0.08), fall);
+        tone = mix(tone, mix(vec3(0.42, 0.55, 0.62), vec3(0.90, 0.94, 0.96), smoothstep(0.30, 0.72, jets)), fall);
     }
+    if (shown < 0.03) discard;
     foam *= 1.0 / (1.0 + far * 0.0012);
+
+    // --- берег озера ---
+    // Вода набегает и отходит: тонкая кромка пены дышит по глубине, у каждого куска берега свой черёд
+    // (720 качаний на круг часов в 3600 с, по пять секунд). На мели по дну бегут блики.
+    if (still > 0.5 && running < 0.5) {
+        float turn = texture(ripples, world.xz * 0.006).b * 12.6 + texture(ripples, world.xz * 0.031).b * 6.3;
+        float swash = 0.5 + 0.5 * sin((clock + phase) * 1.2566371 + turn);
+        float line = 0.03 + 0.07 * swash;
+        float ragged = (foam_map - 0.45) * 0.10;
+        float edge = smoothstep(0.0, 0.015, depth) * (1.0 - smoothstep(line, line + 0.05, depth + ragged));
+        float wake = smoothstep(line + 0.03, line + 0.09, depth) * (1.0 - smoothstep(line + 0.10, line + 0.24, depth + ragged * 2.0)) * smoothstep(0.42, 0.7, foam_map) * (1.0 - swash);
+        foam = max(foam, (edge * 0.62 + wake * 0.5) * (1.0 - smoothstep(60.0, 220.0, far)));
+    }
+    float lit = (1.0 - smoothstep(20.0, 60.0, far)) * smoothstep(0.03, 0.25, depth) * (1.0 - smoothstep(0.8, 2.6, depth)) * (1.0 - fall);
+    if (lit > 0.01 && FRONT_FACING) {
+        vec3 floor_at = world + ray * under;
+        float a = texture(ripples, floor_at.xz * 0.17 + clock * vec2(0.02, 0.015)).b;
+        float b = texture(ripples, floor_at.xz * 0.21 - clock * vec2(0.015, 0.02) + 0.4).b;
+        bed *= 1.0 + lit * clarity * (pow(clamp(min(a, b) * 1.7, 0.0, 1.0), 4.0) * 1.1 - 0.15);
+    }
 
     // --- отражение ---
     float facing = clamp(dot(-ray, n), 0.0, 1.0);
@@ -217,10 +247,17 @@ void fragment() {
     }
 
     if (FRONT_FACING) {
-        ALBEDO = mix(look * (1.0 - pass) * 0.62, vec3(0.80, 0.84, 0.86), foam);
+        // На мели толща почти не красит, и вода пропадала: тонкий слой берёт немного её цвета сразу.
+        vec3 body = look * max(1.0 - pass, vec3(0.30 * smoothstep(0.02, 0.45, depth))) * 0.62;
+        ALBEDO = mix(body, tone, foam);
         EMISSION = mix(bed * pass * (1.0 - fresnel), vec3(0.0), foam) + mirrored * fresnel * hit * (1.0 - foam);
         ROUGHNESS = mix(0.06 + min(0.25, far * 0.0008) + 0.2 * raining * still, 0.85, foam);
         SPECULAR = 0.5 * (1.0 - hit * 0.9) * (1.0 - 0.7 * foam);
+        if (shown < 1.0) { // сквозь тающий край видно то, что за ним
+            ALBEDO *= shown;
+            EMISSION = mix(textureLod(screen_texture, SCREEN_UV, 0.0).rgb, EMISSION, shown);
+            SPECULAR *= shown;
+        }
     } else {
         // Из-под воды: через круг Снеллиуса видно небо, дальше — зеркало толщи (критический угол 48.6°).
         float window = smoothstep(0.62, 0.72, abs(dot(ray, n)));

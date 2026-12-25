@@ -614,7 +614,7 @@ struct Settler {
                             if (c < 0 || c >= METRES * METRES || c % METRES < i0 || c % METRES > i1 || c / METRES < j0 || c / METRES > j1) continue;
                             const size_t a = at(c);
                             if (p.floor[a] >= Pool::NONE || p.film[a] > -Pool::NONE) continue;
-                            p.film[a] = std::min(p_level, p.floor[a] + (oi || oj ? 0.08f : 0.2f));
+                            p.film[a] = std::min(p_level, p.floor[a] + (oi || oj ? 0.15f : 0.3f));
                             p.arrives[a] = (float)k / FRONT;
                         }
                 }

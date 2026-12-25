@@ -184,21 +184,21 @@ func _initialize() -> void:
 		var spot := _flat_shore(land.lakes, water)
 		var out: Vector3 = spot.out
 		var level: float = spot.level
-		var pit: Vector3 = spot.at + out * 7.0
-		var from: Vector3 = spot.at + out * 17.0 + Vector3(-out.z, 0, out.x) * 9.0 + Vector3(0, 7.5, 0)
-		var above: Vector3 = spot.at + out * 3.6 + Vector3(0, 21, 0)
+		var pit: Vector3 = spot.at + out * 10.0
+		var from: Vector3 = spot.at + out * 20.0 + Vector3(-out.z, 0, out.x) * 9.0 + Vector3(0, 7.5, 0)
+		var above: Vector3 = spot.at + out * 5.1 + Vector3(0, 24, 0)
 		print("WATER pit ", spot)
 		await _snap("pit0", from, pit - out * 4.0, 8.0)
 		var turn := Basis(Vector3.UP, atan2(-out.z, out.x))
 		_m.call("deform_box", Vector3(pit.x, level + 1.0, pit.z), Vector3(2.8, 4.0, 2.8), turn)
 		await _snap("pit1_closed", from, pit - out * 2.0, 6.0)
-		await _snap("pit1_closed_top", above, spot.at + out * 3.5, 0.3)
+		await _snap("pit1_closed_top", above, spot.at + out * 5.0, 0.3)
 		print("WATER pit closed: ", water.call("state_at", Vector3(pit.x, level - 2.0, pit.z)))
-		_m.call("deform_box", Vector3(spot.at.x, level + 1.0, spot.at.z) + out * 2.0, Vector3(4.4, 2.2, 1.3), turn)
+		_m.call("deform_box", Vector3(spot.at.x, level + 1.0, spot.at.z) + out * 3.5, Vector3(5.5, 2.2, 1.3), turn)
 		for k in 6:
 			await _snap("pit2_open%d" % k, from, pit - out * 2.0, 1.2 if k < 5 else 14.0)
 			print("WATER pit open: ", water.call("state_at", Vector3(pit.x, level - 2.0, pit.z)))
-		await _snap("pit2_open_top", above, spot.at + out * 3.5, 0.3)
+		await _snap("pit2_open_top", above, spot.at + out * 5.0, 0.3)
 		_m.call("heap_up", spot.at + out * 2.0, Vector2(2.2, 2.2), level + 0.8)
 		await _snap("pit3_shut", from, pit - out * 2.0, 6.0)
 	if only.has("dam"): # a river of the plain is dammed up, then the dam is cut through
