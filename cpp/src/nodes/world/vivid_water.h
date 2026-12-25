@@ -11,6 +11,7 @@
 #include <godot_cpp/classes/shader_material.hpp>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -40,6 +41,7 @@ public:
 private:
     struct Mailbox;
     struct Task;
+    struct Carved;
     struct SoundTask;
     struct Basin { // a domain on screen
         int ix = 0, iz = 0;
@@ -47,6 +49,7 @@ private:
         MeshInstance3D *mesh = nullptr; // null when it is dry
         std::shared_ptr<const vivid_hydrology::Domain> now; // WATER-SETTLES: over cut land; null = as generated
         bool busy = false;              // a worker has it
+        std::map<std::pair<int, int>, std::shared_ptr<Carved>> land; // KNOWN-LAND: edited chunks in it
         std::vector<vivid_hydrology::Held> given; // read from the save and on the way to `now`
         float stale = -1.0f;            // seconds since the land in it was cut; < 0: nothing new
         double born = 0.0;              // world time when `now` came on screen; its water moves until born + settles_in

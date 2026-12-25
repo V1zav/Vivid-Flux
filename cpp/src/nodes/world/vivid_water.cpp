@@ -68,6 +68,16 @@ struct VividWater::SoundTask {
     std::shared_ptr<Mailbox> mail;
 };
 
+// An edited chunk as the water knows it: own copy of the edits, and the heights a worker has worked out so far.
+// One worker at a time has it (Basin::busy); a changed chunk gets a new one.
+struct VividWater::Carved {
+    std::weak_ptr<VividVoxelEdits> from;
+    uint32_t revision = 0;
+    VividVoxelEdits edits;
+    std::vector<uint8_t> touched;
+    std::vector<float> natural, now; // NaN: not asked yet
+};
+
 struct VividWater::Task {
     uint64_t manager_id = 0;
     Ref<VividBiomeData> biome; // keeps the map alive
@@ -78,8 +88,7 @@ struct VividWater::Task {
     bool moves = false; // the change is seen happening
     float since = 1e9f;
     double clock = 0.0, came_by = 1e300; // Held::at
-    std::map<std::pair<int, int>, std::shared_ptr<const VividVoxelEdits>> edits; // own copies
-    std::map<std::pair<int, int>, PackedFloat32Array> heights; // of those chunks before any edit, where the terrain keeps them
+    std::map<std::pair<int, int>, std::shared_ptr<Carved>> land; // edited chunks
     std::vector<vivid_hydrology::Held> held; // in closed pits, from the save
     std::shared_ptr<Mailbox> mail;
 };
@@ -207,43 +216,54 @@ void VividWater::_work(void *p_userdata) {
         const bool had = t->map->has(t->ix, t->iz);
         const vivid_hydrology::Domain &d = t->map->domain(t->ix, t->iz);
         std::shared_ptr<vivid_hydrology::Domain> now;
-        if (!t->edits.empty()) {
+        if (!t->land.empty()) {
             // Both questions come one after the other for the same point: the land is worked out once.
             struct { float x = 1e30f, z = 0.0f, natural = 0.0f, now = 0.0f; } last;
-            // An edited chunk is mostly untouched land, and the land is what costs: every metre of it was worked
-            // out to learn that nothing is cut there.
-            std::map<std::pair<int, int>, std::vector<uint8_t>> touched;
             const int side = t->chunk_size + 1;
-            const auto edits_at = [t, &touched, side](float x, float z) -> const VividVoxelEdits * {
+            // KNOWN-LAND: a dug world is tens of thousands of cut columns, and a new blow changes a few of them. What
+            // is known of a chunk stays with it until its next edit; in between nothing is worked out twice.
+            const auto land_at = [t, side](float x, float z, int &r_at) -> Carved * {
                 const std::pair<int, int> c((int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size));
-                const auto it = t->edits.find(c);
-                if (it == t->edits.end()) return nullptr;
+                const auto it = t->land.find(c);
+                if (it == t->land.end()) return nullptr;
+                Carved &l = *it->second;
                 const int x0 = c.first * t->chunk_size, z0 = c.second * t->chunk_size;
-                std::vector<uint8_t> &mask = touched[c];
-                if (mask.empty()) mask = it->second->touched_columns(x0, z0, side);
-                for (const int k : { (int)std::floor(z) - z0, (int)std::ceil(z) - z0 }) for (const int i : { (int)std::floor(x) - x0, (int)std::ceil(x) - x0 })
-                    if (mask[(size_t)k * side + i]) return &*it->second;
+                if (l.touched.empty()) {
+                    l.touched = l.edits.touched_columns(x0, z0, side);
+                    l.natural.assign((size_t)side * side, NAN);
+                    l.now.assign((size_t)side * side, NAN);
+                }
+                const int i = (int)std::floor(x) - x0, k = (int)std::floor(z) - z0;
+                r_at = x == std::floor(x) && z == std::floor(z) ? k * side + i : -1; // -1: between the columns
+                if (r_at >= 0) return l.touched[(size_t)r_at] ? &l : nullptr;
+                for (const int v : { k, (int)std::ceil(z) - z0 }) for (const int u : { i, (int)std::ceil(x) - x0 })
+                    if (l.touched[(size_t)v * side + u]) return &l;
                 return nullptr;
             };
-            const auto ask = [t, &last, &edits_at, side](float x, float z) {
+            const auto ask = [t, &last, &land_at](float x, float z) {
                 if (last.x == x && last.z == z) return;
                 last.x = x; last.z = z;
-                const std::pair<int, int> c((int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size));
-                const auto known = t->heights.find(c);
-                const bool whole = x == std::floor(x) && z == std::floor(z);
-                last.natural = known == t->heights.end() || !whole ? t->biome->calculate_height(x, z)
-                             : known->second.ptr()[((int)z - c.second * t->chunk_size) * side + (int)x - c.first * t->chunk_size];
-                last.now = last.natural;
-                if (const VividVoxelEdits *e = edits_at(x, z)) last.now = e->carve_height(x, z, last.natural);
+                int at = -1;
+                Carved *l = land_at(x, z, at);
+                if (l && at >= 0 && !std::isnan(l->now[(size_t)at])) {
+                    last.natural = l->natural[(size_t)at];
+                    last.now = l->now[(size_t)at];
+                    return;
+                }
+                last.natural = last.now = t->biome->calculate_height(x, z);
+                if (!l) return;
+                last.now = l->edits.carve_height(x, z, last.natural);
+                if (at >= 0) { l->natural[(size_t)at] = last.natural; l->now[(size_t)at] = last.now; }
             };
-            const auto cut = [&last, &ask, &edits_at](float x, float z) {
-                if (!edits_at(x, z)) return 0.0f;
+            const auto cut = [&last, &ask, &land_at](float x, float z) {
+                int at = -1;
+                if (!land_at(x, z, at)) return 0.0f;
                 ask(x, z);
                 return last.natural - last.now;
             };
             std::vector<vivid_hydrology::Changed> boxes;
             const float cs = (float)t->chunk_size;
-            for (const auto &[c, e] : t->edits) boxes.push_back({ c.first * cs, c.second * cs, (c.first + 1) * cs, (c.second + 1) * cs });
+            for (const auto &[c, e] : t->land) boxes.push_back({ c.first * cs, c.second * cs, (c.first + 1) * cs, (c.second + 1) * cs });
             std::vector<vivid_hydrology::Held> held = t->held;
             if (t->was) for (const vivid_hydrology::Held &h : t->was->held(t->since)) if (h.at <= t->came_by) held.push_back(h);
             now = d.settled([&last, &ask](float x, float z) { ask(x, z); return last.now; }, cut,
@@ -318,12 +338,14 @@ void VividWater::_dispatch(Basin &p_basin) {
         if (vivid_hydrology::Map::index(x) != t->ix || vivid_hydrology::Map::index(z) != t->iz) continue; // a border is dry
         const std::shared_ptr<VividVoxelEdits> e = terrain->persistence.loaded_edits_of(terrain->get_seed(), c);
         if (!e || e->is_empty()) continue; // one not read yet says so when it is (edited)
-        auto copy = std::make_shared<VividVoxelEdits>();
-        copy->copy_from(*e);
-        t->edits[{ c.x, c.y }] = copy;
-        std::lock_guard<std::mutex> lock(terrain->heightmap_cache_mutex);
-        const auto known = terrain->heightmap_cache.find(c);
-        if (known != terrain->heightmap_cache.end() && known->value.size() == (t->chunk_size + 1) * (t->chunk_size + 1)) t->heights[{ c.x, c.y }] = known->value;
+        std::shared_ptr<Carved> &land = p_basin.land[{ c.x, c.y }];
+        if (!land || land->from.lock() != e || land->revision != e->revision()) {
+            land = std::make_shared<Carved>();
+            land->from = e;
+            land->revision = e->revision();
+            land->edits.copy_from(*e);
+        }
+        t->land[{ c.x, c.y }] = land;
     }
     { // water of closed pits out of the save, as soon as all the land around them is read
         const HashSet<Vector2i> &on_disk = terrain->persistence.edited_chunks_of(terrain->get_seed());
@@ -344,7 +366,7 @@ void VividWater::_dispatch(Basin &p_basin) {
     }
     // The last of the movement is over, or the cut is an old one read from the disk: the end at once.
     double latest = -1e9;
-    for (const auto &[c, e] : t->edits) latest = MAX(latest, e->latest_time());
+    for (const auto &[c, l] : t->land) latest = MAX(latest, l->edits.latest_time());
     t->was = p_basin.now;
     t->since = _since(p_basin);
     t->clock = terrain->get_world_time();
