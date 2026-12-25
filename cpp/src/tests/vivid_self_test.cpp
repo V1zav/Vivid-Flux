@@ -1332,6 +1332,13 @@ void test_cut_models_agree() {
         const int natural = (int)std::floor(h);
         VividVoxelEdits e;
         for (int k = 0; k < 1 + round % 7; k++) random_edit(r, Vector3(0, h, 0), 7.0f, 1.0 + k, { { &e, VividEditBounds() } });
+        if (round % 3 == 1) { // a piece has left the ground: whole columns are gone, some of them outside every brush
+            std::vector<VividVoxelEdits::Run> left;
+            const int x0 = (int)std::floor(r.next(-12.0f, 9.0f)), z0 = (int)std::floor(r.next(-12.0f, 9.0f)), deep = natural - (int)r.next(1.0f, 6.0f);
+            for (int z = z0; z < z0 + 4; z++) for (int x = x0; x < x0 + 4; x++) left.push_back({ x, z, deep, natural + 9 });
+            e.remove_runs(left, 20.0);
+        }
+        if (round % 3 == 2) e.bake_primitives(1); // old brushes live on as samples
         constexpr int SIDE = 25, TALL = 40;
         Grid g = plane_grid(SIDE, TALL, h);
         e.apply_to_grid(g.d.data(), SIDE, TALL, Vector3(-12, 0, -12), 1.0f);
