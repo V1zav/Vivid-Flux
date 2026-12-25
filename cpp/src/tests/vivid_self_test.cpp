@@ -1378,7 +1378,7 @@ void test_ground_seams() {
     const Ref<VividBiomeData> biome = test_biome(11, true);
     const auto pairs = uneven_pairs(biome, 10);
     for (const int step : { 1, 2, 4 }) {
-        int samples = 0, differ = 0, deep_down = 0, shared = 0, torn = 0, other_floor = 0, first = -1;
+        int samples = 0, differ = 0, between = 0, shared = 0, torn = 0, other_floor = 0, first = -1;
         float worst = 0.0f, apart = 0.0f;
         for (int round = 0; round < (int)pairs.size(); round++) {
             Rounds r{ 104729u * (uint32_t)(round + 1) };
@@ -1402,14 +1402,10 @@ void test_ground_seams() {
                     if (std::isnan(da) || std::isnan(db)) break;
                     samples++;
                     const float d = std::abs(da - db);
-                    // Under the band of the surface a coarse chunk only interpolates, and where that band ends
-                    // depends on its own relief. There it may differ, but not at a corner of a cell a surface goes through.
                     if (d <= 1e-4f) continue;
-                    bool surface = (da >= 0.0f) != (db >= 0.0f);
-                    for (const Sampled *s : { &sa, &sb }) for (const int w : { -step, step })
-                        for (const float n : { s->at(x + w, y, z), s->at(x, y + w, z), s->at(x, y, z + w) })
-                            surface |= !std::isnan(n) && (n >= 0.0f) != (da >= 0.0f);
-                    if (!surface) { deep_down++; continue; }
+                    // Between the corners of its cells a coarse chunk only interpolates under the band of the surface, and
+                    // where that band ends depends on its own relief. A mesh stands on the corners: those are the same.
+                    if (((x | y | z) & (step - 1)) != 0) { between++; continue; }
                     differ++;
                     if (first < 0) first = round;
                     worst = std::max(worst, d);
@@ -1431,8 +1427,8 @@ void test_ground_seams() {
                 apart = std::max(apart, std::sqrt(nearest));
             }
         }
-        std::snprintf(buf, sizeof(buf), "step %d: %d of %d samples differ, by %.4f at most, first in round %d, %d deep in the rock; %d of %d pairs start at other depths", step, differ, samples, worst, first, deep_down, other_floor, (int)pairs.size());
-        check(samples > 10000 && differ == 0 && (step > 1 || deep_down == 0) && other_floor > 1, "ground.neighbours_sample_alike", buf);
+        std::snprintf(buf, sizeof(buf), "step %d: %d of %d samples differ, by %.4f at most, first in round %d, %d between the corners; %d of %d pairs start at other depths", step, differ, samples, worst, first, between, other_floor, (int)pairs.size());
+        check(samples > 10000 && differ == 0 && (step > 1 || between == 0) && other_floor > 1, "ground.neighbours_sample_alike", buf);
         std::snprintf(buf, sizeof(buf), "step %d: %d of %d vertices on the seam have no partner, %.4f m at most", step, torn, shared, apart);
         check(shared > 160 / step && torn == 0, "ground.seam_is_closed", buf);
     }
