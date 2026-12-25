@@ -746,6 +746,15 @@ void test_edits_primitives() {
             all = all && with.undo({ 2 }, 0.0).valid && loaded.undo({ 2 }, 0.0).valid && same(with, without) && same(loaded, without) && !with.undo({ 2 }, 0.0).valid;
         }
         check(all, "edits.undo_one_blow");
+        // A moment a hair before the blow, closer than a float can tell, in a world of an hour and of a week.
+        bool hair = true;
+        for (const double clock : { 909.45, 3600.7, 86400.3, 604800.9 }) {
+            const double when = (double)(float)clock, before = when - 0.3 * (when - (double)std::nextafter((float)clock, 0.0f));
+            VividVoxelEdits e;
+            e.carve_box(Vector3(0, 10, 0), Vector3(2, 2, 2), Basis(), VividEditBounds(), clock, 7);
+            hair = hair && (float)before == (float)clock && !e.undo({ 7 }, when).valid && e.done_after(before).size() == 1 && e.undo({ 7 }, before).valid && e.is_empty();
+        }
+        check(hair, "edits.undo_a_hair_before");
         VividVoxelEdits half;
         fill(half, true);
         const std::vector<VividVoxelEdits::Deed> late = half.done_after(49.5), here = half.done_after(0.0, Vector3(7.4f, 11, 1), 0.5f);

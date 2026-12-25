@@ -444,20 +444,22 @@ VividEditBounds VividVoxelEdits::forget(const Gone_ &p_gone) {
 
 VividEditBounds VividVoxelEdits::rewind(double p_time) {
     std::lock_guard<std::mutex> lock(mutex);
-    const VividEditBounds b = forget([t = (float)p_time](uint32_t, float p_when) { return p_when > t; });
+    const VividEditBounds b = forget([p_time](uint32_t, float p_when) { return (double)p_when > p_time; }); // see undo
     if (b.valid) latest_time_ = std::min(latest_time_, p_time);
     return b;
 }
 
 VividEditBounds VividVoxelEdits::undo(const std::vector<uint32_t> &p_causes, double p_time) {
     std::lock_guard<std::mutex> lock(mutex);
-    return forget([&, t = (float)p_time](uint32_t p_cause, float p_when) {
-        return p_when > t && std::binary_search(p_causes.begin(), p_causes.end(), p_cause);
+    // As doubles, like whoever asks: rounded to a float, a moment just before a blow becomes the blow's own (after
+    // an hour of play floats are 0.2 ms apart, after a day 8 ms), and the blow stayed in the ground.
+    return forget([&](uint32_t p_cause, float p_when) {
+        return (double)p_when > p_time && std::binary_search(p_causes.begin(), p_causes.end(), p_cause);
     });
 }
 
 std::vector<VividVoxelEdits::Deed> VividVoxelEdits::done_after(double p_time, const Vector3 &p_centre, float p_radius) const {
-    const float t = (float)p_time;
+    const double t = p_time; // see undo
     const auto near = [&](const Vector3 &lo, const Vector3 &hi) {
         return p_radius < 0.0f || p_centre.clamp(lo, hi).distance_squared_to(p_centre) <= p_radius * p_radius;
     };
