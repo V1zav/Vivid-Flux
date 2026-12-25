@@ -174,7 +174,7 @@ void fragment() {
         shown = 1.0 - smoothstep(0.1, 0.9, past + (foam_map - 0.5) * 0.5) * (1.0 - fall);
         // Глубже, чем бывает русло в этом месте (Leopold: до 3.4 м в середине), под водой пусто: край над обрывом.
         float k = abs(info.x) / max(0.5, abs(info.x) - past);
-        shown *= 1.0 - smoothstep(0.0, 0.7, depth - 3.4 * max(0.0, 1.0 - k * k) - 0.5 + (foam_map - 0.5) * 0.4) * (1.0 - fall);
+        shown *= 1.0 - smoothstep(0.0, 0.7, max(depth, under * 0.6 * smoothstep(0.0, 0.2, info.z)) - 3.4 * max(0.0, 1.0 - k * k) - 0.5 + (foam_map - 0.5) * 0.4) * (1.0 - fall);
     }
     if (fall > 0.0) {
         // Струи: узор тянется вдоль падения и летит вместе с водой.
@@ -184,6 +184,7 @@ void fragment() {
         // Края рвутся на отдельные струи, у каждой край мягкий.
         shown = mix(shown, 1.0 - smoothstep(0.80, 1.0, abs(UV2.x) + (jets - 0.5) * 1.3 + 0.08), fall);
         tone = mix(tone, mix(vec3(0.42, 0.55, 0.62), vec3(0.90, 0.94, 0.96), smoothstep(0.30, 0.72, jets)), fall);
+        tone *= mix(1.0, 0.70 + 0.55 * texture(ripples, p * vec2(0.55, 0.22) + 0.7).b, fall); // толще и тоньше: без этого стена белой бумаги
     }
     if (shown < 0.03) discard;
     foam *= 1.0 / (1.0 + far * 0.0012);

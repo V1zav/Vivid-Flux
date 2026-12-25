@@ -132,6 +132,10 @@ func _initialize() -> void:
 		lakes.sort_custom(func(a, b): return a.area > b.area)
 		var at: Vector3 = lakes[0].at
 		await _snap("lake", _shore(at) + Vector3(0, 2, 0), at, 6.0)
+	if only.has("shore"): # the edge of a lake close by, eight pictures half a second apart
+		var spot := _flat_shore(land.lakes, water)
+		var away: Vector3 = spot.out
+		for k in 8: await _snap("shore%d" % k, spot.at + away * 5.0 + Vector3(-away.z, 0, away.x) * 3.0 + Vector3(0, 2.2, 0), spot.at - away * 3.0, 6.0 if k == 0 else 0.5)
 	if only.has("fall"):
 		var falls: Array = land.falls
 		falls.sort_custom(func(a, b): return a.drop > b.drop)
