@@ -586,20 +586,21 @@ struct Settler {
             for (const Pool &o : was->pools) { const int c = o.cell(p.x, p.z); if (c >= 0) before = std::max(before, o.level + o.move.at(since)); }
             const float drop = before - p.level;
             if (std::abs(drop) > 0.03f) {
-                // The way back from the deepest place: its highest point is the weir everything comes over.
+                // The way back from the deepest place: where the least gets through is the weir everything comes over.
                 std::vector<int> way;
                 for (int c = low; c >= 0;) { way.push_back(c); const auto f = p_from.find(c); c = f == p_from.end() ? -1 : f->second; }
                 std::reverse(way.begin(), way.end());
-                int crest = way[0];
-                for (const int c : way) if (fine.height(c) > fine.height(crest)) crest = c;
-                int broad = METRES;
-                for (const int step : { 1, METRES }) { // the narrower way across it
-                    int n = 1;
-                    for (const int s : { -step, step })
-                        for (int c = crest + s; n < 40 && !fine.border(c) && fine.height(c) < p_level; c += s) n++;
-                    broad = std::min(broad, n);
+                float flow = 1e9f;
+                for (const int on : way) {
+                    int broad = 40;
+                    for (const int step : { 1, METRES }) {
+                        int n = 1;
+                        for (const int s : { -step, step })
+                            for (int c = on + s; n < 40 && !fine.border(c) && fine.height(c) < p_level; c += s) n++;
+                        broad = std::min(broad, n);
+                    }
+                    flow = std::min(flow, WEIR * (float)broad * std::pow(std::max(0.1f, p_level - fine.height(on)), 1.5f));
                 }
-                const float head = std::max(0.1f, p_level - fine.height(crest)), flow = WEIR * (float)broad * std::pow(head, 1.5f);
                 const float share = std::min(1.0f, std::abs(drop) / std::max(0.1f, p.deep));
                 const float comes = way.size() > 1 && drop < 0.0f ? (float)way.size() / FRONT : 0.0f;
                 p.move = { drop, comes, std::min(60.0f, std::max(1.5f, 2.0f * share * p.volume / flow / HURRY)) }; // it slows down as the levels meet

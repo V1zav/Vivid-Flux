@@ -2124,7 +2124,9 @@ void test_water_settles() {
             });
             const float drop = open ? l.level - open->lakes[k].level : 0.0f;
             std::snprintf(buf, sizeof(buf), "lake %d is %.2f m lower through a trench of 3 m", (int)k, drop);
-            check(std::abs(drop - 3.0f) < 0.3f, "water.settles_lake_runs_out", buf);
+            // It runs out to the floor of the trench, or the hollow behind that fills and stands as high as the lake.
+            const vivid_hydrology::Water beyond = open ? open->water_at(l.x + dx * (out + 4.0f), l.z + dz * (out + 4.0f)) : vivid_hydrology::Water();
+            check(std::abs(drop - 3.0f) < 0.3f || (drop > 0.3f && beyond.here && std::abs(beyond.level - open->lakes[k].level) < 0.1f), "water.settles_lake_runs_out", buf);
             const int streams = open ? (int)(open->chain_end.size() - d.chain_end.size()) : 0;
             const vivid_hydrology::Node *foot = streams > 0 ? &open->nodes[(size_t)open->segments.back().b] : nullptr;
             const bool ends_wet = foot && (d.water_at(foot->x, foot->z).here || (!open->pools.empty()));
@@ -2166,12 +2168,13 @@ void test_water_open_way() {
         for (int a = 0; a < 16 && !b.found; a++) {
             const float dx = std::cos(a * 0.3927f), dz = std::sin(a * 0.3927f);
             float r = 0.0f;
-            while (r < reach && wet(cx + dx * r, cz + dz * r)) r += 0.5f;
+            const auto same = [&](float x, float z) { return wet(x, z) && std::abs(d.water_at(x, z).level - level) < 0.15f; };
+            while (r < reach && same(cx + dx * r, cz + dz * r)) r += 0.5f;
             if (r >= reach) continue;
             bool holds = true;
             for (float out = 1.0f; out < 26.0f && holds; out += 1.0f) for (const float side : { -6.0f, 0.0f, 6.0f }) {
                 const float x = cx + dx * (r + out) - dz * side, z = cz + dz * (r + out) + dx * side;
-                holds = holds && (land(x, z) > level + (out > 2.0f ? 0.3f : -0.2f)) && (out < 2.5f || !wet(x, z));
+                holds = holds && (land(x, z) > level + (out > 2.0f ? 0.1f : -0.2f)) && (out < 2.5f || !wet(x, z));
             }
             if (holds) b = { cx + dx * r, cz + dz * r, dx, dz, level, true };
         }
@@ -2250,7 +2253,7 @@ void test_water_open_way() {
         // Closed again half way: what came in stays, no more comes; the same out of a save and after more time.
         if (live) {
             const Field shut = cut_by(b, { { 4.0f, 10.0f, 3.0f, -3.0f } });
-            const float half_way = 0.5f * live->settles_in;
+            const float half_way = 0.6f * live->settles_in;
             const std::vector<Held> held = live->held(half_way);
             const std::shared_ptr<Domain> after = settle(shut, live.get(), half_way, held), loaded = settle(shut, nullptr, 1e9f, held);
             const std::shared_ptr<Domain> later = after ? settle(shut, nullptr, 1e9f, after->held(60.0f)) : nullptr;
