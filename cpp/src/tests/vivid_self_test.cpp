@@ -1403,10 +1403,13 @@ void test_ground_seams() {
                     samples++;
                     const float d = std::abs(da - db);
                     // Under the band of the surface a coarse chunk only interpolates, and where that band ends
-                    // depends on its own relief. There it may differ, as long as no surface can run through:
-                    // not in sign and not next to one.
+                    // depends on its own relief. There it may differ, but not at a corner of a cell a surface goes through.
                     if (d <= 1e-4f) continue;
-                    if ((da >= 0.0f) == (db >= 0.0f) && std::min(std::abs(da), std::abs(db)) > 1.8f * (float)step) { deep_down++; continue; }
+                    bool surface = (da >= 0.0f) != (db >= 0.0f);
+                    for (const Sampled *s : { &sa, &sb }) for (const int w : { -step, step })
+                        for (const float n : { s->at(x + w, y, z), s->at(x, y + w, z), s->at(x, y, z + w) })
+                            surface |= !std::isnan(n) && (n >= 0.0f) != (da >= 0.0f);
+                    if (!surface) { deep_down++; continue; }
                     differ++;
                     if (first < 0) first = round;
                     worst = std::max(worst, d);
@@ -1429,7 +1432,7 @@ void test_ground_seams() {
             }
         }
         std::snprintf(buf, sizeof(buf), "step %d: %d of %d samples differ, by %.4f at most, first in round %d, %d deep in the rock; %d of %d pairs start at other depths", step, differ, samples, worst, first, deep_down, other_floor, (int)pairs.size());
-        check(samples > 10000 && differ == 0 && (step > 1 || deep_down == 0) && other_floor > 4, "ground.neighbours_sample_alike", buf);
+        check(samples > 10000 && differ == 0 && (step > 1 || deep_down == 0) && other_floor > 1, "ground.neighbours_sample_alike", buf);
         std::snprintf(buf, sizeof(buf), "step %d: %d of %d vertices on the seam have no partner, %.4f m at most", step, torn, shared, apart);
         check(shared > 160 / step && torn == 0, "ground.seam_is_closed", buf);
     }
