@@ -31,6 +31,8 @@ const BRAKES_FROM := 3.0          # m/s: slower she just stops
 const PARRY_LASTS := 0.4          # s, the clip
 const CAUGHT_LASTS := 0.5         # s a blow on her guard throws her back, the clip
 const DUCK_LASTS := 0.4            # s she bends down when she dodges on the spot
+const LEAP_LASTS := 0.72           # s of a dodge to a side with the landing; the game carries her in the first of them
+const LEAP_LANDS := 0.34           # .. from here on she may walk on
 const STANDS_BELOW := 1.0         # m/s: a blow begun slower than this is one of the whole body
 const LONG_IDLE: Array[StringName] = [&"idle_look", &"idle_weight", &"idle_stretch_arms", &"idle_stretch_legs"]
 const OWN_LOOK: Array[StringName] = [&"idle_look", &"idle_stretch_arms", &"idle_stretch_legs"]
@@ -87,6 +89,7 @@ var _struck := false               # it began since the last frame
 var _chained := false              # .. out of another blow
 var _parry := 0.0                  # seconds the parry still shows
 var _duck := 0.0
+var _leap := 0.0                   # s left of a dodge to a side
 var _caught := 0.0                 # .. and the blow that met her guard
 var _covers := false               # the arms are up before the face
 var _fists_up := 0.0               # seconds she still keeps the fighting stance; 0 she stands at ease
@@ -241,10 +244,22 @@ func _on_blow_met(end: int, at: Vector3, push: Vector3) -> void:
 func _on_dodged(direction: int) -> void:
 	if _fists_up > 0.0 or _aim_time > 0.0:
 		_aim_time = maxf(_aim_time, 0.6) # she does not turn her back to the one she fights
+	if not _player.is_on_floor():
+		return
 	if direction == 0:
 		_duck = DUCK_LASTS
-		if _player.is_on_floor():
-			_moves.cut(&"duck", _calmed(0.1), true)
+		_moves.cut(&"duck", _calmed(0.1), true)
+		return
+	# By where she looks, not by the key: who runs to the left has the left ahead of her.
+	var up := _player.up_direction
+	var way: Vector3 = _player.call(&"get_dash_way")
+	var faces := _across(-_player.global_basis.z, up, _facing) if _aim_time > 0.0 else _facing
+	var aside := way.dot(faces.cross(up)) # her right is positive
+	var ahead := way.dot(faces)
+	var one := StringName("dodge_" + (("front" if ahead > 0.0 else "back") if absf(ahead) > absf(aside) else "right" if aside > 0.0 else "left"))
+	if _moves.has(one): # a model of before has none
+		_leap = LEAP_LASTS
+		_moves.cut(one, 0.12, true)
 
 
 func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
@@ -260,6 +275,8 @@ func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
 		way = _player.call(&"get_strike_way") # she turns to the one she strikes
 	elif _aim_time > 0.0 or _fists_up > 0.0 and pace < STANDS_BELOW:
 		way = -_player.global_basis.z
+	elif _leap > 0.0:
+		way = _facing # a leap does not turn her to where she flies
 	elif pace > 0.4:
 		way = v
 	# Gravity may turn: both are kept across `up`.
@@ -292,10 +309,15 @@ func _choose_move(pace: float, delta: float) -> void:
 	_parry -= delta
 	_caught -= delta
 	_duck -= delta
+	_leap -= delta
 	if _strike == &"" and _covers_up(walks or in_air or swims):
 		return
 	if _duck > 0.0 and _strike == &"" and _moves.clip == &"duck" and not (walks or in_air or swims):
 		_fists_up = fists_up_for
+		return
+	if _leap > 0.0 and _strike == &"" and _moves.clip.begins_with("dodge") and not (in_air or swims) and (_leap > LEAP_LASTS - LEAP_LANDS or not walks):
+		_fists_up = fists_up_for
+		_top_pace = 0.0 # nothing to brake for
 		return
 	if _strike != &"" and _strikes_standing(not _blow.plants and not _player.call(&"holds_feet") and (walks or in_air or swims or pace > STANDS_BELOW), delta):
 		return
@@ -403,7 +425,7 @@ func _live(v: Vector3, up: Vector3, pace: float) -> void:
 		gravity = -up * 0.05 # none: nothing to lean against
 	var steps := _air_time <= 0.2 and _trial == &"" and pace > 0.3
 	v -= _player.call(&"get_strike_step") # the clip of a shove leans by itself
-	_life.set_steady(_strike != &"" and _player.call(&"holds_feet"))
+	_life.set_steady(_leap > 0.0 or _strike != &"" and _player.call(&"holds_feet")) # the recording leans by itself
 	_life.move(v if _air_time <= 0.2 else Vector3.ZERO, gravity, 0.25 if _gliding else clampf(pace / 6.0, 0.0, 1.0), _moves.get_stride() if steps else -1.0, _moves.get_stride_seconds())
 	var busy := _aim_time > 0.0 or _fists_up > 0.0
 	var own := _trial != &"" or LONG_IDLE.has(_moves.clip) # these clips have a face of their own

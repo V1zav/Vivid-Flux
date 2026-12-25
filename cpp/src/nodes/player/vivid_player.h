@@ -164,6 +164,7 @@ public:
     // Actions return false when they cannot happen right now (cooldown, recovery, overheat).
     bool start_dash();
     bool get_is_dashing() const { return is_dashing; }
+    Vector3 get_dash_way() const { return dash_dir; } // of the last dodge; zero: on the spot
     bool is_invulnerable() const { return is_dashing || observer; }
 
     // Combat

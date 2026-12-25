@@ -93,6 +93,7 @@ void VividPlayer::_bind_methods() {
 
     ClassDB::bind_method(D_METHOD("start_dash"), &VividPlayer::start_dash);
     ClassDB::bind_method(D_METHOD("get_is_dashing"), &VividPlayer::get_is_dashing);
+    ClassDB::bind_method(D_METHOD("get_dash_way"), &VividPlayer::get_dash_way);
     ClassDB::bind_method(D_METHOD("is_invulnerable"), &VividPlayer::is_invulnerable);
 
     ClassDB::bind_method(D_METHOD("start_move", "action"), &VividPlayer::start_move);

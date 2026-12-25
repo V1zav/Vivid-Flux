@@ -649,6 +649,24 @@
    0.2
   ]
  },
+ "slides": {
+  "dodge_left": [
+   -5.5,
+   0.0
+  ],
+  "dodge_right": [
+   5.5,
+   0.0
+  ],
+  "dodge_back": [
+   0.0,
+   -5.5
+  ],
+  "dodge_front": [
+   0.0,
+   5.5
+  ]
+ },
  "long_idle": [
   "idle_look",
   "idle_stretch_arms",

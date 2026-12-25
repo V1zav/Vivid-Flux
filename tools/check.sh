@@ -49,6 +49,11 @@ echo "ok   $(grep -o 'RESCHECK done.*' "$OUT/resources.txt")"
 godot -s res://tests/unit_tests.gd > "$OUT/unit.txt" 2>&1 || { grep "\[TEST\] FAIL" "$GAME/logs/vividflux.log" >> "$OUT/unit.txt"; fail unit unit; }
 echo "ok   $(grep -o 'TEST\] done.*' "$GAME/logs/vividflux.log")"
 
+# 4b. the workshop of motions: transitions, other skeletons, recordings (tools/motion_lab)
+godot -s res://tests/motion_lab_test.gd > "$OUT/motion_lab.txt" 2>&1 || fail "motion lab" motion_lab
+grep -qE "SCRIPT ERROR|^ERROR:" "$OUT/motion_lab.txt" && fail "motion lab (ERROR lines)" motion_lab
+echo "ok   $(grep -o 'motion lab: [0-9]* failed' "$OUT/motion_lab.txt")"
+
 # 5. terrain smoke (optional, ~2 min)
 if [ $SMOKE = 1 ]; then
   S="-s res://tests/edit_persist_smoke.gd --"

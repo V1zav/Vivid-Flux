@@ -40,6 +40,7 @@ func _initialize() -> void:
 		await _reach(1.7)
 		await _reach(1.4)
 		await _flow()
+		await _dodges()
 		await _guard()
 	print("FIGHT: %d failed" % _failed)
 	quit(_failed)
@@ -252,6 +253,30 @@ func _flow() -> void:
 				if off > worst: worst = off; where = "%s, frame %d" % [skeleton.get_bone_name(watched[j]), k]
 		if OS.get_cmdline_user_args().has("track"): print(range(2, seen.size()).map(func(k): return "%d:%s" % [k, range(5).map(func(j): return "%.3f" % (seen[k][j] - 2.0 * seen[k - 1][j] + seen[k - 2][j]).length())]))
 		_check(seen.size() > 40 and worst < (0.2 if chain[2] == &"dash" else 0.13), "%s flows: worst %.3f m (%s) of %d frames" % [chain, worst, where, seen.size()])
+
+## A dodge is a leap of its own: she looks where she looked, is never laid over like a board, and ends in the stance.
+func _dodges() -> void:
+	var skeleton := _vela.find_children("*", "Skeleton3D", true, false)[0] as Skeleton3D
+	var place := func(bone: String) -> Vector3: return skeleton.global_transform * skeleton.get_bone_global_pose(skeleton.find_bone(bone)).origin
+	for row: Array in [[&"move_left", &"dodge_left"], [&"move_right", &"dodge_right"], [&"move_back", &"dodge_back"], [&"move_forward", &"dodge_front"]]:
+		for fists: float in [4.0, 0.0]:
+			await _rest()
+			_vela.set("_fists_up", fists)
+			await _ticks(30)
+			var looks: Vector3 = -_vela.global_basis.z
+			_key(row[0], true); await _ticks(1)
+			_key(&"dash", true); await _ticks(4)
+			var clip: StringName = _vela.get("_moves").clip
+			_key(&"dash", false); _key(row[0], false)
+			var laid := 0.0
+			var wide := 0.0
+			for i in 50:
+				await _ticks(1)
+				laid = maxf(laid, rad_to_deg(((place.call("Neck") - place.call("Hips")) as Vector3).angle_to(Vector3.UP)))
+				wide = maxf(wide, (place.call("LeftFoot") - place.call("RightFoot")).length())
+			var up: bool = place.call("LeftHand").y > place.call("UpperChest").y - 0.05 and place.call("RightHand").y > place.call("UpperChest").y - 0.05
+			_check(clip == row[1] and laid < 30.0 and wide > 0.55 and up and looks.dot(-_vela.global_basis.z) > 0.95,
+				"%s, fists %s: clip %s, trunk %.0f degrees at most, feet %.2f m apart, fists up after it %s" % [row[0], "up" if fists > 0.0 else "down", clip, laid, wide, up])
 
 ## The inugami jumps; the key goes down so many ticks before it touches her.
 func _guard() -> void:

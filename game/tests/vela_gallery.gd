@@ -30,6 +30,8 @@ const FIGHTS := {
 	"42_duck": [1.9, false, 50, [[4, "dash", 1], [6, "dash", 0]]],
 	"43_dodge_back": [1.9, false, 60, [[4, "move_back", 1], [4, "dash", 1], [7, "dash", 0], [7, "move_back", 0]]],
 	"44_dodge_side": [1.9, false, 60, [[4, "move_right", 1], [4, "dash", 1], [7, "dash", 0], [7, "move_right", 0]]],
+	"46_dodge_left": [1.9, false, 60, [[4, "move_left", 1], [4, "dash", 1], [7, "dash", 0], [7, "move_left", 0]]],
+	"47_dodge_walks_on": [0.0, false, 80, [[4, "move_right", 1], [4, "dash", 1], [7, "dash", 0]]],
 	"45_dodge_into_jab": [3.4, false, 75, [[4, "move_forward", 1], [6, "dash", 1], [6, "attack", 1], [9, "attack", 0], [20, "dash", 0], [20, "move_forward", 0]]],
 }
 
