@@ -1086,6 +1086,34 @@ bool VividWorldSaveSystem::load_world_clock(int64_t seed, double &r_world_time) 
     return true;
 }
 
+bool VividWorldSaveSystem::save_water(int64_t seed, const Array &p_pits) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const String path = get_world_dir(seed) + String("water.json");
+    if (p_pits.is_empty() && !FileAccess::file_exists(path)) return true;
+    if (!_ensure_directory(get_world_dir(seed))) return false;
+    Dictionary d;
+    d["version"] = 1;
+    d["pits"] = p_pits;
+    Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+    if (f.is_null()) {
+        VIVID_ERR("[WATER] cannot write water.json for seed ", seed);
+        return false;
+    }
+    f->store_string(JSON::stringify(d));
+    f->close();
+    return true;
+}
+
+Array VividWorldSaveSystem::load_water(int64_t seed) {
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const String path = get_world_dir(seed) + String("water.json");
+    if (!FileAccess::file_exists(path)) return Array();
+    const Variant v = JSON::parse_string(FileAccess::get_file_as_string(path));
+    if (v.get_type() != Variant::DICTIONARY) return Array();
+    const Variant pits = ((Dictionary)v).get("pits", Array());
+    return pits.get_type() == Variant::ARRAY ? (Array)pits : Array();
+}
+
 bool VividWorldSaveSystem::save_blows(int64_t seed, const std::vector<uint8_t> &p_records, bool p_append) {
     std::lock_guard<std::mutex> lock(io_mutex);
     const String dir = get_world_dir(seed), path = dir + String("blows.log");

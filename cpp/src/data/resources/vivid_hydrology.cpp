@@ -567,6 +567,26 @@ int lake_at(const Domain &d, float x, float z, float &r_shore) {
     return id - 1;
 }
 
+int river_at(const Domain &d, float x, float z, float &r_t) {
+    const int bi = (int)((x - d.x0) / BIN), bj = (int)((z - d.z0) / BIN);
+    if (bi < 0 || bj < 0 || bi >= BINS || bj >= BINS) return -1;
+    int on = -1;
+    float best = 0.0f;
+    for (uint32_t q = d.bin_from[(size_t)bj * BINS + bi]; q < d.bin_from[(size_t)bj * BINS + bi + 1]; q++) {
+        const Segment &s = d.segments[d.bin_items[q]];
+        if (d.nodes[(size_t)s.a].frozen || d.nodes[(size_t)s.b].frozen) continue;
+        const Near n = near_segment(d, s, x, z);
+        if (n.d - n.half > best) continue;
+        best = n.d - n.half; on = d.bin_items[q]; r_t = n.t;
+    }
+    return on;
+}
+
+float level_on(const Domain &d, int p_segment, float t) {
+    const Segment &s = d.segments[(size_t)p_segment];
+    const Node &a = d.nodes[(size_t)s.a], &b = d.nodes[(size_t)s.b];
+    return lerp(a.level, b.level, s.fall ? drop_at(t, std::hypot(b.x - a.x, b.z - a.z)) : t);
+}
 
 void Domain::sort_into_bins() {
     std::vector<std::vector<uint16_t>> bins((size_t)BINS * BINS);
@@ -664,14 +684,17 @@ Water Domain::water_at(float x, float z, float p_since) const {
     Water w;
     float shore = -1e6f;
     const int l = lake_at(*this, x, z, shore);
-    if (l >= 0 && shore > -DAM && !lakes[l].frozen) {
+    const bool pit = shut(x, z);
+    if (l >= 0 && shore > -DAM && !lakes[l].frozen && !pit) {
         w.here = true;
         w.level = lakes[l].level + lakes[l].move.at(p_since);
         w.look = &lakes[l].look;
     }
     for (const Pool &p : pools) {
-        const float level = p.level + p.move.at(p_since);
-        if (!p.has(x, z) || (w.here && w.level >= level)) continue;
+        const int c = p.cell(x, z);
+        if (c < 0) continue;
+        const float level = p.level_at(c, p_since);
+        if (w.here && w.level >= level) continue;
         w.here = true;
         w.level = level;
         w.look = &p.look;
@@ -684,7 +707,7 @@ Water Domain::water_at(float x, float z, float p_since) const {
     for (uint32_t q = bin_from[(size_t)bj * BINS + bi]; q < bin_from[(size_t)bj * BINS + bi + 1]; q++) {
         const Segment &g = segments[bin_items[q]];
         const Node &a = nodes[g.a], &b = nodes[g.b];
-        if (!a.runs() && !b.runs()) continue;
+        if ((!a.runs() && !b.runs()) || (pit && a.sheet < 0)) continue;
         const Near s = near_segment(*this, g, x, z);
         if (s.d - s.half > best) continue;
         best = s.d - s.half;

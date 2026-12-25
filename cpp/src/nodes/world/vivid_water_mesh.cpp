@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace godot {
@@ -80,9 +81,11 @@ at.y = std::min(p_centre.y + 0.1f, ground + std::max(0.12f, p_centre.y - (*p_gro
     }
 }
 
-void add_rivers(Surface &s, const hy::Domain &d) {
+// p_open: the streams over open ground, or the rivers in their beds.
+void add_rivers(Surface &s, const hy::Domain &d, bool p_open) {
     int from = 0;
     for (const int end : d.chain_end) {
+        if ((d.nodes[(size_t)d.segments[(size_t)from].a].sheet >= 0) != p_open) { from = end; continue; }
         bool open = false; // is there a row to go on from
         Course along;
         // A wave that stands still against the current v is 2 pi v^2 / g long.
@@ -173,23 +176,105 @@ void add_lakes(Surface &s, const hy::Domain &d) {
     }
 }
 
-// Ponds on their own 2 m grid: a sheet over every wet cell and the ring around it, the ground cuts the shore.
+// Ponds: a sheet over every wet cell and the ring around it, the ground cuts the shore. A pit has its vertices
+// where the ground has its samples; while it fills they carry the stream that runs down into it (film).
 void add_pools(Surface &s, const hy::Domain &d) {
     for (const hy::Pool &p : d.pools) {
-        std::vector<int> made((size_t)(p.w + 1) * (p.h + 1), -1);
-        const auto wet = [&p](int i, int j) { return i >= 0 && j >= 0 && i < p.w && j < p.h && p.wet[(size_t)j * p.w + i]; };
+        const bool pit = p.step < 1.5f;
+        const int off = pit ? 1 : 0; // corners are samples: one more ring
+        const int w = p.w + 1 + off, h = p.h + 1 + off;
+        std::vector<int> made((size_t)w * h, -1);
+        const auto cell = [&p](int i, int j) { return i >= 0 && j >= 0 && i < p.w && j < p.h ? j * p.w + i : -1; };
+        const auto wet = [&](int i, int j) { const int c = cell(i, j); return c >= 0 && p.floor[(size_t)c] < hy::Pool::NONE; };
+        const auto film = [&](int i, int j) { const int c = cell(i, j); return c >= 0 && !p.film.empty() ? p.film[(size_t)c] : -hy::Pool::NONE; };
         const auto corner = [&](int i, int j) {
-            int &m = made[(size_t)j * (p.w + 1) + i];
+            int &m = made[(size_t)j * w + i];
             if (m >= 0) return m;
-            const Vector3 at(p.x0 - d.x0 + 2.0f * i, p.level, p.z0 - d.z0 + 2.0f * j);
-            return m = s.add(at, Vector3(0, 1, 0), Vector2(), p.look, 0.0f, true, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, p.move);
+            const float half = pit ? -0.5f : 0.0f;
+            const Vector3 at(p.x0 - d.x0 + p.step * i + half, p.level, p.z0 - d.z0 + p.step * j + half);
+            Vector2 flow;
+            float over = 0.0f, comes = 0.0f, rough = 0.0f;
+            const float here = pit ? film(i - 1, j - 1) : -hy::Pool::NONE;
+            if (here > -hy::Pool::NONE) {
+                over = std::min(-0.001f, here - p.level);
+                comes = p.arrives[(size_t)cell(i - 1, j - 1)];
+                for (const auto &[ox, oz] : { std::pair<int, int>{ 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) {
+                    const float there = film(i - 1 + ox, j - 1 + oz);
+                    if (there > -hy::Pool::NONE) flow += Vector2((float)ox, (float)oz) * CLAMP(here - there, -2.0f, 2.0f);
+                }
+                rough = std::min(1.0f, 0.25f + 0.5f * flow.length());
+                flow = flow.normalized() * (1.2f + 1.5f * std::min(1.0f, flow.length()));
+            }
+            return m = s.add(at, Vector3(0, 1, 0), flow, p.look, 0.0f, true, 0.0f, comes, 0.0f, rough, over, p.move);
         };
-        for (int j = 0; j < p.h; j++) for (int i = 0; i < p.w; i++) {
-            if (!wet(i, j) && !wet(i - 1, j) && !wet(i + 1, j) && !wet(i, j - 1) && !wet(i, j + 1)) continue;
+        for (int j = 0; j + 1 < h; j++) for (int i = 0; i + 1 < w; i++) {
+            if (pit ? !wet(i - 1, j - 1) && !wet(i, j - 1) && !wet(i - 1, j) && !wet(i, j)
+                    : !wet(i, j) && !wet(i - 1, j) && !wet(i + 1, j) && !wet(i, j - 1) && !wet(i, j + 1)) continue;
             const int v[4] = { corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1) };
             for (int k : { 0, 1, 2, 0, 2, 3 }) s.index.push_back(v[k]);
         }
     }
+}
+
+// OPEN-WAY: takes the triangles from p_from on out of the squares of dug ground (Domain::shut). A large one is
+// halved along its longest side until its pieces are smaller than a wall is thick.
+void cut_out(Surface &s, const hy::Domain &d, size_t p_from) {
+    if (d.dug_tile.empty()) return;
+    const auto closed = [&d](float x, float z) { // the square of four samples a point lies in: one is dug, none has the old water
+        const float i = std::floor(x), j = std::floor(z);
+        bool any = false;
+        for (const float oj : { 0.0f, 1.0f }) for (const float oi : { 0.0f, 1.0f }) any |= d.shut(d.x0 + i + oi, d.z0 + j + oj);
+        return any && d.shut(d.x0 + std::floor(x + 0.5f), d.z0 + std::floor(z + 0.5f));
+    };
+    const auto near = [&d](const Vector3 &a, const Vector3 &b, const Vector3 &c) {
+        const int T = hy::Domain::TILE, N = hy::Domain::TILES;
+        const int i0 = CLAMP((int)(MIN(a.x, MIN(b.x, c.x)) - 1.0f) / T, 0, N - 1), i1 = CLAMP((int)(MAX(a.x, MAX(b.x, c.x)) + 1.0f) / T, 0, N - 1);
+        const int j0 = CLAMP((int)(MIN(a.z, MIN(b.z, c.z)) - 1.0f) / T, 0, N - 1), j1 = CLAMP((int)(MAX(a.z, MAX(b.z, c.z)) + 1.0f) / T, 0, N - 1);
+        for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) if (d.dug_tile[(size_t)j * N + i] >= 0) return true;
+        return false;
+    };
+    const auto middle = [&s](int a, int b) {
+        s.v.push_back((s.v[(size_t)a] + s.v[(size_t)b]) * 0.5f);
+        s.n.push_back((s.n[(size_t)a] + s.n[(size_t)b]).normalized());
+        s.flow.push_back((s.flow[(size_t)a] + s.flow[(size_t)b]) * 0.5f);
+        s.kind.push_back((s.kind[(size_t)a] + s.kind[(size_t)b]) * 0.5f);
+        s.look.push_back(s.look[(size_t)a].lerp(s.look[(size_t)b], 0.5f));
+        for (int k = 0; k < 4; k++) {
+            const float custom = 0.5f * (s.custom[(size_t)a * 4 + k] + s.custom[(size_t)b * 4 + k]), motion = 0.5f * (s.motion[(size_t)a * 4 + k] + s.motion[(size_t)b * 4 + k]);
+            s.custom.push_back(custom);
+            s.motion.push_back(motion);
+        }
+        return (int)s.v.size() - 1;
+    };
+    struct Triangle { int a, b, c; };
+    std::vector<Triangle> work;
+    std::vector<int32_t> kept(s.index.begin(), s.index.begin() + (ptrdiff_t)p_from);
+    std::unordered_map<uint64_t, int> halves; // an edge is halved once for both its triangles
+    for (size_t t = p_from; t + 2 < s.index.size(); t += 3) work.push_back({ s.index[t], s.index[t + 1], s.index[t + 2] });
+    while (!work.empty()) {
+        const Triangle t = work.back();
+        work.pop_back();
+        const Vector3 a = s.v[(size_t)t.a], b = s.v[(size_t)t.b], c = s.v[(size_t)t.c];
+        const auto keep = [&] { for (const int k : { t.a, t.b, t.c }) kept.push_back(k); };
+        if (!near(a, b, c)) { keep(); continue; }
+        const auto side = [](const Vector3 &p, const Vector3 &q) { return (p.x - q.x) * (p.x - q.x) + (p.z - q.z) * (p.z - q.z); };
+        const float ab = side(a, b), bc = side(b, c), ca = side(c, a);
+        if (MAX(ab, MAX(bc, ca)) < 0.6f) {
+            const Vector3 m = (a + b + c) / 3.0f;
+            if (!closed(m.x, m.z)) keep();
+            continue;
+        }
+        const auto half = [&](int p, int q) {
+            const uint64_t key = ((uint64_t)(uint32_t)MIN(p, q) << 32) | (uint32_t)MAX(p, q);
+            const auto f = halves.find(key);
+            if (f != halves.end()) return f->second;
+            return halves[key] = middle(p, q);
+        };
+        if (ab >= bc && ab >= ca) { const int m = half(t.a, t.b); work.push_back({ t.a, m, t.c }); work.push_back({ m, t.b, t.c }); }
+        else if (bc >= ca) { const int m = half(t.b, t.c); work.push_back({ t.a, t.b, m }); work.push_back({ t.a, m, t.c }); }
+        else { const int m = half(t.c, t.a); work.push_back({ t.a, t.b, m }); work.push_back({ m, t.b, t.c }); }
+    }
+    s.index.swap(kept);
 }
 
 // Gradient noise on a torus of p_period cells.
@@ -213,8 +298,10 @@ float wrapped(float x, float y, int p_period, uint32_t p_seed) {
 Ref<ArrayMesh> build_water_mesh(const vivid_hydrology::Domain &p_domain) {
     Surface s;
     add_lakes(s, p_domain);
+    add_rivers(s, p_domain, false);
+    cut_out(s, p_domain, 0);
     add_pools(s, p_domain);
-    add_rivers(s, p_domain);
+    add_rivers(s, p_domain, true);
     if (s.index.empty()) return Ref<ArrayMesh>();
     Array arrays;
     arrays.resize(Mesh::ARRAY_MAX);

@@ -2134,7 +2134,7 @@ void test_water_settles() {
             bool inside = true;
             for (const Pool &pool : open ? open->pools : std::vector<Pool>()) {
                 lies += pool.volume;
-                inside &= pool.x0 > d.x0 + 4.0f && pool.z0 > d.z0 + 4.0f && pool.x0 + 2.0f * pool.w < d.x0 + SIZE - 4.0f && pool.z0 + 2.0f * pool.h < d.z0 + SIZE - 4.0f;
+                inside &= pool.x0 > d.x0 + 4.0f && pool.z0 > d.z0 + 4.0f && pool.x0 + pool.step * pool.w < d.x0 + SIZE - 4.0f && pool.z0 + pool.step * pool.h < d.z0 + SIZE - 4.0f;
             }
             char more[96];
             std::snprintf(more, sizeof(more), "%.0f m3 ran out, %.0f m3 in %d ponds", gone, lies, open ? (int)open->pools.size() : 0);
@@ -2144,6 +2144,137 @@ void test_water_settles() {
         }
     }
     check(false, "water.settles_lake_runs_out", "no lake to try");
+}
+
+// OPEN-WAY: connected vessels beside a lake and a river. The answers are known before the water is asked.
+void test_water_open_way() {
+    using namespace vivid_hydrology;
+    using Field = std::function<float(float, float)>;
+    vivid_landform::Params p;
+    p.seed = 3715;
+    const Map map(p, [p](float x, float z) { return vivid_landform::height_at(p, x, z, 0.0f); });
+    const Domain &d = map.domain(0, 0);
+    const Field land = [&](float x, float z) { return map.carve(x, z, vivid_landform::height_at(p, x, z, 0.0f)); };
+    struct Box { float from, to, side, floor; }; // along the way out of the water, metres; bottom over its level
+    char buf[160];
+
+    // A place on the shore of water where the bank holds for 20 m, and the way out of it.
+    struct Bank { float x = 0, z = 0, dx = 1, dz = 0, level = 0; bool found = false; };
+    const auto wet = [&](float x, float z) { const Water w = d.water_at(x, z); return w.here && w.level > land(x, z); };
+    const auto bank_of = [&](float cx, float cz, float level, float reach) {
+        Bank b;
+        for (int a = 0; a < 16 && !b.found; a++) {
+            const float dx = std::cos(a * 0.3927f), dz = std::sin(a * 0.3927f);
+            float r = 0.0f;
+            while (r < reach && wet(cx + dx * r, cz + dz * r)) r += 0.5f;
+            if (r >= reach) continue;
+            bool holds = true;
+            for (float out = 1.0f; out < 26.0f && holds; out += 1.0f) for (const float side : { -6.0f, 0.0f, 6.0f }) {
+                const float x = cx + dx * (r + out) - dz * side, z = cz + dz * (r + out) + dx * side;
+                holds = holds && (land(x, z) > level + (out > 2.0f ? 0.3f : -0.2f)) && (out < 2.5f || !wet(x, z));
+            }
+            if (holds) b = { cx + dx * r, cz + dz * r, dx, dz, level, true };
+        }
+        return b;
+    };
+    const auto cut_by = [&](const Bank &b, std::vector<Box> p_boxes) {
+        return Field([&land, b, p_boxes](float x, float z) {
+            const float along = (x - b.x) * b.dx + (z - b.z) * b.dz, side = std::abs((x - b.x) * b.dz - (z - b.z) * b.dx);
+            float off = 0.0f;
+            for (const Box &o : p_boxes) if (along > o.from && along < o.to && side < o.side) off = std::max(off, land(x, z) - (b.level + o.floor));
+            return off;
+        });
+    };
+    const auto settle = [&](const Field &p_cut, const Domain *p_was = nullptr, float p_since = 1e9f, const std::vector<Held> &p_held = {}) {
+        return d.settled([&land, p_cut](float x, float z) { return land(x, z) - p_cut(x, z); }, p_cut, p_was, p_since, p_held);
+    };
+    // Depth of the water in the middle of the pit, -1: dry.
+    const auto in_pit = [&](const std::shared_ptr<Domain> &p_d, const Bank &b, const Field &p_cut, float p_along, float p_since = 1e9f) {
+        const float x = std::round(b.x + b.dx * p_along), z = std::round(b.z + b.dz * p_along);
+        const Water w = p_d ? p_d->water_at(x, z, p_since) : d.water_at(x, z);
+        const float ground = land(x, z) - p_cut(x, z);
+        return w.here && w.level > ground ? w.level - ground : -1.0f;
+    };
+
+    Bank lake, river;
+    int of = -1;
+    for (size_t k = 0; k < d.lakes.size() && !lake.found; k++)
+        if (!d.lakes[k].frozen && d.lakes[k].cells > 60) { lake = bank_of(d.lakes[k].x, d.lakes[k].z, d.lakes[k].level, 200.0f); of = (int)k; }
+    for (const Segment &s : d.segments) {
+        if (river.found) break;
+        const Node &a = d.nodes[(size_t)s.a], &b = d.nodes[(size_t)s.b];
+        if (a.frozen || a.half < 3.0f || a.level - b.level > 0.2f || s.fall) continue;
+        river = bank_of(a.x, a.z, a.level, 12.0f);
+    }
+    check(lake.found && river.found, "water.open_way_finds_banks");
+    if (!lake.found || !river.found) return;
+
+    for (const Bank &b : { lake, river }) {
+        const bool is_lake = b.level == lake.level;
+        const char *what = is_lake ? "lake" : "river";
+        // A closed pit is dry however deep it is and however near: 1.5 m of ground hold.
+        bool dry = true;
+        for (const float deep : { -0.5f, -2.0f, -6.0f, -15.0f }) for (const float wall : { 2.0f, 4.0f, 9.0f }) {
+            const Field pit = cut_by(b, { { wall, wall + 6.0f, 3.0f, deep } });
+            const std::shared_ptr<Domain> now = settle(pit);
+            const float depth = in_pit(now, b, pit, wall + 3.0f);
+            const float drop = !now ? 0.0f : is_lake ? d.lakes[(size_t)of].level - now->lakes[(size_t)of].level : 0.0f;
+            if (depth > 0.0f || std::abs(drop) > 0.001f || (now && !now->pools.empty())) {
+                dry = false;
+                std::snprintf(buf, sizeof(buf), "%s: pit %.1f m deep behind %.0f m of ground has %.2f m of water, the lake fell %.2f", what, -deep, wall, depth, drop);
+            }
+        }
+        check(dry, "water.a_closed_pit_is_dry", dry ? what : buf);
+
+        // A channel lets it in up to the level of the water, a sill over the water does not.
+        const Field open = cut_by(b, { { 4.0f, 10.0f, 3.0f, -3.0f }, { -4.0f, 5.0f, 1.6f, -1.0f } });
+        const std::shared_ptr<Domain> full = settle(open);
+        const float deep = in_pit(full, b, open, 7.0f);
+        std::snprintf(buf, sizeof(buf), "%s: %.2f m of water in a pit of 3 m through a channel", what, deep);
+        check(deep > 2.6f && deep < 3.15f, "water.a_channel_fills_the_pit", buf);
+        const Field sill = cut_by(b, { { 4.0f, 10.0f, 3.0f, -3.0f }, { -4.0f, 5.0f, 1.6f, 0.15f } });
+        check(in_pit(settle(sill), b, sill, 7.0f) < 0.0f, "water.a_sill_over_the_water_holds", what);
+
+        // It takes time: at first the pit is dry, then it rises, and never over the water it comes from.
+        const std::shared_ptr<Domain> live = settle(open, &d, 0.0f);
+        float at_once = in_pit(live, b, open, 7.0f, 0.0f), last = 0.0f;
+        bool rises = live != nullptr;
+        for (float t = 0.0f; live && t <= live->settles_in; t += 0.25f) {
+            const float h = std::max(0.0f, in_pit(live, b, open, 7.0f, t));
+            rises = rises && h > last - 0.01f && h < deep + 0.05f;
+            last = h;
+        }
+        std::snprintf(buf, sizeof(buf), "%s: %.2f m at once, %.2f m after %.1f s", what, at_once, last, live ? live->settles_in : 0.0f);
+        check(rises && at_once < 0.25f && std::abs(last - deep) < 0.05f && live->settles_in > 1.4f, "water.a_pit_takes_time", buf);
+
+        // Closed again half way: what came in stays, no more comes; the same out of a save and after more time.
+        if (live) {
+            const Field shut = cut_by(b, { { 4.0f, 10.0f, 3.0f, -3.0f } });
+            const float half_way = 0.5f * live->settles_in;
+            const std::vector<Held> held = live->held(half_way);
+            const std::shared_ptr<Domain> after = settle(shut, live.get(), half_way, held), loaded = settle(shut, nullptr, 1e9f, held);
+            const std::shared_ptr<Domain> later = after ? settle(shut, nullptr, 1e9f, after->held(60.0f)) : nullptr;
+            const float stays = in_pit(after, b, shut, 7.0f), again = in_pit(loaded, b, shut, 7.0f), still = in_pit(later, b, shut, 7.0f);
+            std::snprintf(buf, sizeof(buf), "%s: %.2f m closed off half way, %.2f from a save, %.2f later", what, stays, again, still);
+            check(stays > 0.3f && stays < deep && std::abs(stays - again) < 0.02f && std::abs(stays - still) < 0.02f, "water.a_closed_pit_keeps_its_water", buf);
+            check(in_pit(settle(shut), b, shut, 7.0f) < 0.0f, "water.and_was_dry_without_it", what);
+            const Field emptied = cut_by(b, { { 4.0f, 10.0f, 3.0f, -3.0f }, { 9.0f, 15.0f, 3.0f, -9.0f } }); // a deeper hole beside it
+            const std::shared_ptr<Domain> moved = settle(emptied, nullptr, 1e9f, after ? after->held(60.0f) : held);
+            float before = 0.0f, now = 0.0f;
+            for (const Held &h : held) before += h.volume;
+            if (moved) for (const Held &h : moved->held(1e9f)) now += h.volume;
+            std::snprintf(buf, sizeof(buf), "%s: %.1f m3 -> %.1f m3", what, before, now);
+            check(std::abs(before - now) < 0.03f * before + 0.5f, "water.a_pit_loses_nothing", buf);
+        }
+    }
+    // The lake gives what the pit takes: levels meet, A (L - h) = V(h).
+    const Field great = cut_by(lake, { { 5.0f, 23.0f, 6.0f, -8.0f }, { -4.0f, 6.0f, 1.6f, -2.0f } });
+    const std::shared_ptr<Domain> shared = settle(great);
+    float taken = 0.0f, drop = 0.0f;
+    if (shared) { for (const Pool &o : shared->pools) taken += o.volume; drop = d.lakes[(size_t)of].level - shared->lakes[(size_t)of].level; }
+    const float given = drop * (float)d.lakes[(size_t)of].cells * CELL * CELL;
+    std::snprintf(buf, sizeof(buf), "the pit took %.0f m3, the lake gave %.0f m3 and fell %.3f m", taken, given, drop);
+    check(taken > 1000.0f && std::abs(given - taken) < 0.12f * taken, "water.a_lake_gives_what_the_pit_takes", buf);
 }
 
 // Bodies in water against Archimedes and the terminal speed; what falls by the temperature.
@@ -2261,6 +2392,7 @@ int VividSelfTest::run() {
     test_combat_body();
     test_hydrology();
     test_water_settles();
+    test_water_open_way();
     test_water_bodies();
     vivid_log::write_fmt(g_failures ? vivid_log::LEVEL_ERROR : vivid_log::LEVEL_INFO,
                          "[TEST] done: %d checks, %d failed", g_checks, g_failures);

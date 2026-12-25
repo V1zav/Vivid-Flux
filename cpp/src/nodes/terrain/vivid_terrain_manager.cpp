@@ -110,6 +110,7 @@ void VividTerrainManager::_ready() {
         water = memnew(VividWater);
         water->set_name("Water");
         water->init(this);
+        water->load_held();
         add_child(water);
     }
     if (ground_materials.is_empty() && !is_editor_mode) {
@@ -727,12 +728,14 @@ void VividTerrainManager::_load_world_clock() {
         const PackedByteArray file = save_system->load_blows(seed);
         if (blows.read(file.ptr(), (size_t)file.size()) && !is_editor_mode) save_system->save_blows(seed, blows.everything(), false);
     }
+    if (water) water->load_held();
     VIVID_LOG("[CLOCK] world ", (int64_t)seed, " time ", world_time, " s");
 }
 
 void VividTerrainManager::_save_world_clock() {
     if (!save_system || is_editor_mode) return;
     save_system->save_world_clock(seed, world_time);
+    if (water) water->save_held();
     const std::vector<uint8_t> changed = blows.take_changes();
     if (!changed.empty()) save_system->save_blows(seed, changed, true);
 }

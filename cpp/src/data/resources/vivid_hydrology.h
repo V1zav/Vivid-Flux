@@ -18,6 +18,7 @@
 
 #include "vivid_landform.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -98,20 +99,38 @@ struct Lake {
     Move move;
 };
 
-struct Pool { // water that found a new place, on a 2 m grid (settled)
+struct Pool { // water that found a new place (settled): a pond on a 2 m grid, or a pit on the 1 m grid the land is dug on
     float level = 0, deep = 0, volume = 0;
     float x = 0, z = 0;   // its deepest cell
     float x0 = 0, z0 = 0; // corner of the grid
+    float step = 2.0f;    // side of a cell
     int w = 0, h = 0, cells = 0;
-    std::vector<uint8_t> wet;
+    std::vector<float> floor; // ground of a wet cell, NONE elsewhere
+    // While a pit fills, water runs to its deepest place over the ground: its height there, and when it comes. Or empty.
+    std::vector<float> film, arrives;
+    bool dug = false;     // it lies in a pit somebody made: cut off from other water it stays
     Look look;
     Move move;
-    bool has(float px, float pz) const {
-        if (px < x0 || pz < z0) return false;
-        const int i = (int)((px - x0) * 0.5f), j = (int)((pz - z0) * 0.5f);
-        return i < w && j < h && wet[(size_t)j * w + i];
+    static constexpr float NONE = 1e9f;
+    int cell(float px, float pz) const { // -1: outside or dry
+        if (px < x0 || pz < z0) return -1;
+        const int i = (int)((px - x0) / step), j = (int)((pz - z0) / step);
+        return i < w && j < h && floor[(size_t)j * w + i] < NONE ? j * w + i : -1;
+    }
+    bool has(float px, float pz) const { return cell(px, pz) >= 0; }
+    float level_at(int p_cell, float p_since) const {
+        const float flat = level + move.at(p_since);
+        return !film.empty() && p_since >= arrives[(size_t)p_cell] ? std::max(flat, film[(size_t)p_cell]) : flat;
+    }
+    float holds(float p_since) const { // m3 in it at that moment
+        const float flat = level + move.at(p_since);
+        float sum = 0.0f;
+        for (const float f : floor) if (f < flat) sum += flat - f;
+        return sum * step * step;
     }
 };
+struct Held { float x = 0, z = 0, volume = 0; }; // water in a pit without a way in or out: the one thing the land alone does not tell
+struct Changed { float x0, z0, x1, z1; };        // where the land may differ from the generated one
 constexpr float ACROSS[7] = { -1.0f, -0.62f, -0.28f, 0.0f, 0.28f, 0.62f, 1.0f }; // where a river's surface has vertices
 using Sheet = std::array<float, 7>; // height of the ground there
 
@@ -144,6 +163,18 @@ struct Domain {
     std::vector<Fall> falls;
     std::vector<Pool> pools;        // these three only over changed land (settled)
     std::vector<Sheet> sheets;
+    // OPEN-WAY: ground dug beside lakes and rivers, on a 1 m grid. Their sheets lie on under the banks; here they
+    // are not water, what stands in such a pit is a Pool of its own. 32 x 32 bits a tile.
+    static constexpr int TILE = 32, TILES = 40;
+    std::vector<int16_t> dug_tile; // TILES * TILES, -1 none; empty when nothing is dug
+    std::vector<std::array<uint32_t, TILE>> dug_bits;
+    bool shut(float x, float z) const {
+        if (dug_tile.empty()) return false;
+        const int i = (int)(x - x0 + 0.5f), j = (int)(z - z0 + 0.5f);
+        if (i < 0 || j < 0 || i >= TILE * TILES || j >= TILE * TILES) return false;
+        const int t = dug_tile[(size_t)(j / TILE) * TILES + i / TILE];
+        return t >= 0 && (dug_bits[(size_t)t][(size_t)(j % TILE)] >> (i % TILE) & 1u);
+    }
     bool settled_over = false;
     float settles_in = 0;           // seconds until nothing moves any more
     std::vector<uint8_t> lake;      // per grid node: lake index + 1, spread a few cells outside
@@ -161,8 +192,11 @@ struct Domain {
     // The same water over changed land (WATER-SETTLES, vivid_hydrology_settle.cpp). Null when nothing changes.
     // p_cut: metres taken off at a point, < 0 where ground was added. p_was: what is on screen now, p_since
     // seconds after its own change, so that the new water moves on from there; null: the end at once.
+    // p_held: what stood in closed pits before. p_changed: boxes outside of which p_cut is 0; empty = anywhere.
     std::shared_ptr<Domain> settled(const std::function<float(float, float)> &p_ground, const std::function<float(float, float)> &p_cut,
-                                    const Domain *p_was = nullptr, float p_since = 1e9f) const;
+                                    const Domain *p_was = nullptr, float p_since = 1e9f,
+                                    const std::vector<Held> &p_held = {}, const std::vector<Changed> &p_changed = {}) const;
+    std::vector<Held> held(float p_since) const; // what the pits hold at that moment
     void note_fall(const Segment &p_segment);
     void sort_into_bins(); // segments by place, for the questions above
 };

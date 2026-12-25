@@ -47,6 +47,7 @@ private:
         MeshInstance3D *mesh = nullptr; // null when it is dry
         std::shared_ptr<const vivid_hydrology::Domain> now; // WATER-SETTLES: over cut land; null = as generated
         bool busy = false;              // a worker has it
+        std::vector<vivid_hydrology::Held> given; // read from the save and on the way to `now`
         float stale = -1.0f;            // seconds since the land in it was cut; < 0: nothing new
         double born = 0.0;              // world time when `now` came on screen; its water moves until born + settles_in
         // REWIND: a state and its water are functions of time, so an earlier one only has to be shown.
@@ -88,6 +89,10 @@ private:
     float _since(const Basin &p_basin) const;
     const Basin *_basin_at(float p_x, float p_z) const;
     void _apply_one();
+    // Water in closed pits cannot be told from the land: it is kept with the world (water.json). Here is what
+    // no domain on screen has yet.
+    std::vector<std::pair<std::pair<int, int>, vivid_hydrology::Held>> held;
+    int held_seed = 0;
     void _tell_time(const Basin &p_basin) const;
     static constexpr size_t PAST_STATES = 8; // of one basin; an older moment is worked out from the land
     void _apply_sound();
@@ -112,6 +117,8 @@ public:
     bool nearest_fall(const Vector3 &p_position, float p_reach, Vector3 &r_at, float &r_drop) const;
     void splash(const Vector3 &p_position, float p_power); // 0.1 a step .. 1 a body .. 5 a rock
     void edited(const Vector2i &p_chunk); // the land there was cut
+    void load_held(); // of the world that is on now; saved with its clock
+    void save_held();
     // VividRewind: the basins of these chunks show their past until end_back.
     void begin_back(const std::vector<Vector2i> &p_chunks);
     void show_back(double p_head);

@@ -78,6 +78,7 @@ struct VividWater::Task {
     bool moves = false; // the change is seen happening
     float since = 1e9f;
     std::map<std::pair<int, int>, std::shared_ptr<const VividVoxelEdits>> edits; // own copies
+    std::vector<vivid_hydrology::Held> held; // in closed pits, from the save
     std::shared_ptr<Mailbox> mail;
 };
 
@@ -205,14 +206,27 @@ void VividWater::_work(void *p_userdata) {
         const vivid_hydrology::Domain &d = t->map->domain(t->ix, t->iz);
         std::shared_ptr<const vivid_hydrology::Domain> now;
         if (!t->edits.empty()) {
-            const auto cut = [t](float x, float z) {
+            // Both questions come one after the other for the same point: the land is worked out once.
+            struct { float x = 1e30f, z = 0.0f, natural = 0.0f, now = 0.0f; } last;
+            const auto ask = [t, &last](float x, float z) {
+                if (last.x == x && last.z == z) return;
+                last.x = x; last.z = z;
+                last.natural = last.now = t->biome->calculate_height(x, z);
                 const auto it = t->edits.find({ (int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size) });
-                if (it == t->edits.end()) return 0.0f;
-                const float h = t->biome->calculate_height(x, z);
-                return h - it->second->carve_height(x, z, h);
+                if (it != t->edits.end()) last.now = it->second->carve_height(x, z, last.natural);
             };
-            now = d.settled([t, &cut](float x, float z) { return t->biome->calculate_height(x, z) - cut(x, z); }, cut,
-                            t->moves ? (t->was ? t->was.get() : &d) : nullptr, t->since);
+            const auto cut = [t, &last, &ask](float x, float z) {
+                if (t->edits.find({ (int)std::floor(x / (float)t->chunk_size), (int)std::floor(z / (float)t->chunk_size) }) == t->edits.end()) return 0.0f;
+                ask(x, z);
+                return last.natural - last.now;
+            };
+            std::vector<vivid_hydrology::Changed> boxes;
+            const float cs = (float)t->chunk_size;
+            for (const auto &[c, e] : t->edits) boxes.push_back({ c.first * cs, c.second * cs, (c.first + 1) * cs, (c.second + 1) * cs });
+            std::vector<vivid_hydrology::Held> held = t->held;
+            if (t->was) for (const vivid_hydrology::Held &h : t->was->held(t->since)) held.push_back(h);
+            now = d.settled([&last, &ask](float x, float z) { ask(x, z); return last.now; }, cut,
+                            t->moves ? (t->was ? t->was.get() : &d) : nullptr, t->since, held, boxes);
         }
         const Ref<ArrayMesh> mesh = build_water_mesh(now ? *now : d);
         vivid_log::write_fmt(vivid_log::LEVEL_INFO,
@@ -236,6 +250,9 @@ void VividWater::_forget() {
 void VividWater::_look_around(const Vector3 &p_eye) {
     for (size_t i = basins.size(); i-- > 0;) {
         if (basins[i].busy || distance_to_domain(p_eye, basins[i].ix, basins[i].iz) < KEEP) continue;
+        const Basin &b = basins[i];
+        for (const vivid_hydrology::Held &h : b.given) held.push_back({ { b.ix, b.iz }, h });
+        if (b.now) for (const vivid_hydrology::Held &h : b.now->held(_since(b))) held.push_back({ { b.ix, b.iz }, h });
         if (basins[i].mesh) basins[i].mesh->queue_free();
         basins.erase(basins.begin() + (ptrdiff_t)i);
     }
@@ -279,6 +296,23 @@ void VividWater::_dispatch(Basin &p_basin) {
         copy->copy_from(*e);
         t->edits[{ c.x, c.y }] = copy;
     }
+    { // water of closed pits out of the save, as soon as all the land around them is read
+        const HashSet<Vector2i> &on_disk = terrain->persistence.edited_chunks_of(terrain->get_seed());
+        for (size_t i = held.size(); i-- > 0;) {
+            const auto &[where, h] = held[i];
+            if (where != std::pair<int, int>{ p_basin.ix, p_basin.iz }) continue;
+            const Vector2i at((int)std::floor(h.x / t->chunk_size), (int)std::floor(h.z / t->chunk_size));
+            bool read = true;
+            for (int z = -1; z <= 1; z++) for (int x = -1; x <= 1; x++) {
+                const Vector2i c = at + Vector2i(x, z);
+                read = read && (!on_disk.has(c) || terrain->persistence.loaded_edits_of(terrain->get_seed(), c));
+            }
+            if (!read) continue;
+            p_basin.given.push_back(h);
+            held.erase(held.begin() + (ptrdiff_t)i);
+        }
+        t->held = p_basin.given;
+    }
     // The last of the movement is over, or the cut is an old one read from the disk: the end at once.
     double latest = -1e9;
     for (const auto &[c, e] : t->edits) latest = MAX(latest, e->latest_time());
@@ -290,6 +324,37 @@ void VividWater::_dispatch(Basin &p_basin) {
     in_flight++;
     terrain->jobs.background_in_flight.fetch_add(1); // released by the worker on every exit
     WorkerThreadPool::get_singleton()->add_native_task(&VividWater::_work, t);
+}
+
+void VividWater::save_held() {
+    if (!terrain || !terrain->save_system || held_seed != terrain->get_seed()) return;
+    Array pits;
+    const auto add = [&pits](const vivid_hydrology::Held &h) {
+        Dictionary e;
+        e["x"] = h.x; e["z"] = h.z; e["volume"] = h.volume;
+        pits.push_back(e);
+    };
+    for (const auto &[where, h] : held) add(h);
+    for (const Basin &b : basins) {
+        for (const vivid_hydrology::Held &h : b.given) add(h);
+        if (b.now) for (const vivid_hydrology::Held &h : b.now->held(_since(b))) add(h);
+    }
+    terrain->save_system->save_water(held_seed, pits);
+}
+
+void VividWater::load_held() {
+    _forget(); // they are of the world before
+    map = nullptr;
+    held.clear();
+    held_seed = terrain->get_seed();
+    if (!terrain->save_system) return;
+    const Array pits = terrain->save_system->load_water(held_seed);
+    for (int64_t i = 0; i < pits.size(); i++) {
+        if (pits[i].get_type() != Variant::DICTIONARY) continue;
+        const Dictionary e = pits[i];
+        const vivid_hydrology::Held h{ (float)(double)e.get("x", 0.0), (float)(double)e.get("z", 0.0), (float)(double)e.get("volume", 0.0) };
+        if (std::isfinite(h.x) && std::isfinite(h.z) && h.volume > 0.0f && h.volume < 1e6f) held.push_back({ { vivid_hydrology::Map::index(h.x), vivid_hydrology::Map::index(h.z) }, h });
+    }
 }
 
 void VividWater::edited(const Vector2i &p_chunk) {
@@ -413,6 +478,7 @@ void VividWater::_apply_one() {
         }
         b.ready = true;
         b.now = letter.now;
+        b.given.clear();
         b.born = terrain->get_world_time();
         _tell_time(b);
         if (b.mesh) { b.mesh->set_mesh(letter.mesh); return; }
@@ -679,7 +745,7 @@ Dictionary VividWater::landmarks(const Vector3 &p_position) const {
     Array pools;
     for (const vivid_hydrology::Pool &p : d.pools) {
         Dictionary e;
-        e["at"] = Vector3(p.x, p.level, p.z); e["area"] = p.cells * 4.0f; e["deep"] = p.deep; e["arrives"] = p.move.end();
+        e["at"] = Vector3(p.x, p.level, p.z); e["area"] = p.cells * p.step * p.step; e["deep"] = p.deep; e["arrives"] = p.move.end();
         pools.push_back(e);
     }
     out["pools"] = pools; out["settles_in"] = d.settles_in;

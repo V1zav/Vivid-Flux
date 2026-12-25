@@ -17,6 +17,10 @@ constexpr float EVAPORATION = 0.045f;
 // Lake near a point: its index (or -1) and the metres to the shore.
 int lake_at(const Domain &d, float x, float z, float &r_shore);
 
+// The running segment in whose channel a point lies (-1: none) and where on it.
+int river_at(const Domain &d, float x, float z, float &r_t);
+float level_on(const Domain &d, int p_segment, float t); // of the water there
+
 } // namespace vivid_hydrology
 
 #endif // VIVID_HYDROLOGY_INNER_H

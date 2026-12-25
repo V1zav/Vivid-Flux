@@ -23,6 +23,7 @@ varying vec3 world;
 varying vec3 base_normal;
 varying vec4 info; // поперёк (м), вдоль (с пути), водопад, белая вода
 varying float standing; // фаза стоячей волны
+varying float running;  // яма наполняется: здесь вода ещё бежит вниз по земле
 
 void vertex() {
     world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -31,10 +32,17 @@ void vertex() {
     standing = CUSTOM1.w;
     // Вода идёт от прежнего уровня к новому: h = h0 (1 - t / T)^2, как в баке с дырой (Торричелли).
     float moved = 0.0;
+    running = 0.0;
     if (CUSTOM1.z > 0.0) {
         float since = mod(clock + phase - changed_at + 7200.0, 3600.0);
         float left = 1.0 - clamp((since - CUSTOM1.y) / CUSTOM1.z, 0.0, 1.0);
         moved = CUSTOM1.x * left * left;
+        // Наполняется яма: до её воды сверху бежит струя по земле (Pool::film), пока уровень её не накроет.
+        if (UV2.y > 0.5 && CUSTOM1.w < 0.0) {
+            float film = mix(moved, CUSTOM1.w, smoothstep(CUSTOM0.y, CUSTOM0.y + 0.4, since));
+            running = smoothstep(0.0, 0.15, film - moved);
+            moved = max(moved, film);
+        }
     }
     float far = distance(world, CAMERA_POSITION_WORLD);
     // Вдали земля рисуется грубее и вылезает из русла: вода поднимается ей навстречу.
@@ -77,17 +85,18 @@ void fragment() {
     float far = distance(world, CAMERA_POSITION_WORLD);
     float fall = smoothstep(0.35, 0.9, info.z);
     float still = UV2.y;
-    float white = info.w;
-    float speed = length(UV);
+    float white = mix(info.w, info.w * running, still);
+    vec2 current = mix(UV, UV * running, still);
+    float speed = length(current);
 
     // --- рябь ---
     // На реке узор едет в её собственных координатах: поперёк — метры, вдоль — секунды пути воды. Он движется
     // точно со скоростью потока и сам вытягивается на быстрине. Доли на 3600 с целые: часы шейдера идут по кругу.
     float river = (1.0 - still) * (1.0 - fall);
     float gone_by = info.y - clock - phase;
-    vec2 downstream = speed > 0.01 ? UV / speed : vec2(1.0, 0.0);
+    vec2 downstream = speed > 0.01 ? current / speed : vec2(1.0, 0.0);
     vec2 across = vec2(-downstream.y, downstream.x);
-    vec2 flow = UV + wind * mix(0.05, 0.35, still);
+    vec2 flow = current + wind * mix(0.05, 0.35, still);
     vec4 fine = drift(world.xz, flow, 0.16, 1.3);
     vec4 broad = drift(world.xz * vec2(0.96, 1.04), flow * 0.8, 0.043, 2.6);
     vec2 slope = (fine.rg - 0.5) * 1.1 + (broad.rg - 0.5) * 1.4;
@@ -143,7 +152,7 @@ void fragment() {
     vec3 pass = exp(-sigma * under);
 
     // --- пена ---
-    float foam_map = mix(drift(world.xz, UV, 0.22, 1.1).a, drift(world.xz, UV, 0.09, 1.9).a, 0.4);
+    float foam_map = mix(drift(world.xz, current, 0.22, 1.1).a, drift(world.xz, current, 0.09, 1.9).a, 0.4);
     float shore = (1.0 - smoothstep(0.0, 0.10 + 0.22 * min(1.0, speed * 0.5 + white), depth)) * (0.25 + 0.75 * min(1.0, speed * 0.6 + white));
     if (river > 0.0) {
         // Нити пены: их несёт середина потока, на быстрине они длиннее и гуще. По ним и видно, куда течёт.

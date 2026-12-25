@@ -182,6 +182,9 @@ public:
     // WORLD-CLOCK: world_clock.json {"version":1,"world_time":seconds}. Not bound.
     bool save_world_clock(int64_t seed, double p_world_time);
     bool load_world_clock(int64_t seed, double &r_world_time);
+    // OPEN-WAY: water.json {"pits":[{"x","z","volume"}]}, water in pits closed off since. Not bound.
+    bool save_water(int64_t seed, const Array &p_pits);
+    Array load_water(int64_t seed);
     // HISTORY: blows.log, records of vivid_history::Journal one after another. Not bound.
     bool save_blows(int64_t seed, const std::vector<uint8_t> &p_records, bool p_append);
     PackedByteArray load_blows(int64_t seed);
