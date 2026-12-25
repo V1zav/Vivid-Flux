@@ -60,7 +60,7 @@ func _run() -> void:
 		await _measure("dig", 9.0, func(t: float):
 			while dug[0] < mini(40, int(t / 0.15)):
 				var a: float = dug[0] * 0.45
-				var at := from + Vector3(cos(a), 0, sin(a)) * (5.0 + dug[0] * 0.12)
+				var at: Vector3 = from + Vector3(cos(a), 0, sin(a)) * (5.0 + dug[0] * 0.12)
 				_m.call("deform_sphere", Vector3(at.x, _m.call("ground_height", at.x, at.z) - 0.5, at.z), 2.6)
 				dug[0] += 1)
 	if only.has("slide"):

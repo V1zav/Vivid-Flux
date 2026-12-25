@@ -78,7 +78,12 @@ func _flat_shore(lakes: Array, water: Node) -> Dictionary:
 				var p: Vector3 = l.at + way * r
 				if water.call("state_at", p).near: continue
 				var high := 0.0
-				for q in 16: high = maxf(high, _m.call("ground_height", p.x + way.x * q, p.z + way.z * q) - l.at.y)
+				var low := 9.0
+				for q in range(1, 16):
+					var over: float = _m.call("ground_height", p.x + way.x * q, p.z + way.z * q) - l.at.y
+					high = maxf(high, over)
+					low = minf(low, over + (0.0 if q > 4 else 1.0))
+				if low < 0.3: break
 				if high < best.get("high", 1e9): best = {"high": high, "at": p, "out": way, "level": l.at.y}
 				break
 	return best
@@ -91,6 +96,7 @@ func _initialize() -> void:
 	_m = scene.get_node("VividTerrainManager")
 	_p = scene.get_node("VividPlayer")
 	_p.set_physics_process(false)
+	_p.visible = false
 	_p.set_process_input(false)
 	var weather := scene.get_node_or_null("VividWeather")
 	if weather: weather.call("force_now", int(_arg("weather", "0")))
