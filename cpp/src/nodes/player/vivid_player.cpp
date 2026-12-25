@@ -7,6 +7,8 @@
 #include "../terrain/vivid_terrain_manager.h"
 #include "../magic/vivid_workbench.h"
 #include "vivid_settings_menu.h"
+#include "../combat/vivid_strike.h"
+#include "../enemy/vivid_enemy.h"
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/viewport.hpp>
@@ -37,6 +39,12 @@ static const float CAMERA_MIN_EYE_HEIGHT = 0.45f;
 static const float CAMERA_CLEARANCE_SPEED = 12.0f;
 
 static const float INPUT_BUFFER_TIME = 0.2f; // 12 frames at 60 (VISION §3.6: 10-15)
+// The guard (COMBAT 10). Letting it go and pressing again at once leaves a narrow window, as in Sekiro.
+static const float PARRY_TIME = 0.2f;   // s, the window after a fresh press
+static const float PARRY_HASTY = 0.07f; // s, when it was let go less than ..
+static const float PARRY_REST = 0.5f;   // .. so long ago
+static const float GUARD_COS = 0.3f;    // it covers 72 degrees to each side
+static const float GUARD_PACE = 0.4f;   // of the walk
 
 VividPlayer::VividPlayer() {
     // Дефолтные настройки
@@ -91,6 +99,20 @@ void VividPlayer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_strike_way"), &VividPlayer::get_strike_way);
     ClassDB::bind_method(D_METHOD("get_strike_step"), &VividPlayer::get_strike_step);
     ClassDB::bind_method(D_METHOD("get_strike_bend"), &VividPlayer::get_strike_bend);
+    ClassDB::bind_method(D_METHOD("get_strike_time"), &VividPlayer::get_strike_time);
+    ClassDB::bind_method(D_METHOD("get_attack_phase"), &VividPlayer::attack_phase);
+    ClassDB::bind_method(D_METHOD("is_strike_heavy"), &VividPlayer::is_strike_heavy);
+    ClassDB::bind_method(D_METHOD("get_body_position"), &VividPlayer::get_body_position);
+    ClassDB::bind_method(D_METHOD("is_guarding"), &VividPlayer::is_guarding);
+    ClassDB::bind_method(D_METHOD("take_blow", "amount", "mass", "velocity", "source"), &VividPlayer::take_blow);
+    BIND_ENUM_CONSTANT(BLOW_HIT);
+    BIND_ENUM_CONSTANT(BLOW_DODGED);
+    BIND_ENUM_CONSTANT(BLOW_BLOCKED);
+    BIND_ENUM_CONSTANT(BLOW_PARRIED);
+    // A blow met her: end is one of BLOW_*, push what it carried, N*s.
+    ADD_SIGNAL(MethodInfo("blow_met", PropertyInfo(Variant::INT, "end"), PropertyInfo(Variant::VECTOR3, "at"), PropertyInfo(Variant::VECTOR3, "push")));
+    ADD_SIGNAL(MethodInfo("dodged", PropertyInfo(Variant::INT, "direction"))); // VividMove::Direction, 0 = a duck
+    ADD_SIGNAL(MethodInfo("strike_loaded", PropertyInfo(Variant::OBJECT, "move", PROPERTY_HINT_RESOURCE_TYPE, "VividMove"))); // the button is held: the wind-up grows into this
     ClassDB::bind_method(D_METHOD("take_damage", "amount", "source"), &VividPlayer::take_damage);
     ClassDB::bind_method(D_METHOD("get_hp"), &VividPlayer::get_hp);
     ClassDB::bind_method(D_METHOD("get_max_hp"), &VividPlayer::get_max_hp);
@@ -258,7 +280,7 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
             else magic.turn_wall(steps);
             return;
         }
-        if (event->is_action_pressed(act::CAST)) {
+        if (event->is_action_pressed(act::CAST) || event->is_action_pressed(act::KICK)) {
             magic.cancel_aim();
             return;
         }
@@ -279,13 +301,14 @@ void VividPlayer::_input(const Ref<InputEvent> &event) {
     // Edge-triggered actions (is_action_pressed without echo: one fire per press).
     if (event->is_action_pressed(act::DEBUG_FLY)) set_observer(!observer);
     else if (event->is_action_pressed(act::ATTACK)) _press_command(CMD_ATTACK);
-    else if (event->is_action_pressed(act::TRIAL_KICK)) _press_command(CMD_KICK);
-    else if (event->is_action_pressed(act::TRIAL_SHOVE)) _press_command(CMD_SHOVE);
+    else if (event->is_action_pressed(act::KICK)) _press_command(CMD_KICK);
+    else if (event->is_action_pressed(act::SHOVE)) _press_command(CMD_SHOVE);
+    else if (event->is_action_pressed(act::BLOCK)) _press_command(CMD_BLOCK);
     else if (event->is_action_pressed(act::CAST)) _press_command(CMD_CAST);
     else if (event->is_action_pressed(act::INTERACT)) _try_interact();          // pick up loot / POI
     else if (event->is_action_pressed(act::CAST_WALL)) magic.aim_wall(); // cast on release
     else if (event->is_action_pressed(act::CYCLE_ELEMENT)) magic.cycle_element();
-    else if (event->is_action_pressed(act::DASH)) _press_command(CMD_DASH);      // i-frames while dashing
+    else if (event->is_action_pressed(act::DASH) && !magic.is_aiming()) _press_command(CMD_DASH);      // and whoever keeps the key down goes on at a run
     else if (event->is_action_pressed(act::EXTRACT)) extract_run();             // TEMP stub (no Hub yet)
     else if (event->is_action_pressed(act::ABORT_RUN)) abort_run();             // TEMP fail-run stub
     else debug.handle_input(event);
@@ -313,7 +336,7 @@ void VividPlayer::_physics_process(double delta) {
     }
     if (observer) {
         _move_observer(input_dir, delta);
-        melee.update(delta, _sole(), up); // or a strike and the overload freeze where they were
+        melee.update(delta, _sole(), up, false, 0.0f); // or a strike and the overload freeze where they were
         magic.update(delta);
         _update_buffer(delta);
         debug.update(delta);
@@ -381,16 +404,18 @@ void VividPlayer::_physics_process(double delta) {
 
     const Vector3 recoil = melee.take_recoil();
     if (!grounded) slide += recoil / BODY_MASS; // on the ground her feet take it
-    const Vector3 step = is_dashing ? Vector3() : melee.get_way() * melee.step_speed();
+    const bool ducks = is_dashing && dash_dir == Vector3();
+    reel *= std::exp(-vivid_strike::settle_rate(CENTRE_HEIGHT, pull.length()) * (float)delta);
+    const Vector3 step = is_dashing && !ducks ? Vector3() : melee.get_way() * melee.step_speed() + reel;
     slide -= strike_step; // the walk alone
     strike_step = step;
-    if (is_dashing) {
+    if (is_dashing && !ducks) {
         // Dash overrides horizontal control with a fixed burst (gravity/jump still apply via `rise`).
         slide = dash_dir * dash_speed;
     } else {
         // Sprint: hold Shift for a faster ground speed (a run-pacing knob, not a new system).
-        bool sprinting = input->is_action_pressed(act::SPRINT) && input_dir.length() > 0.01f;
-        float move_speed = speed * (sprinting ? sprint_multiplier : 1.0f) * vivid_fluid::slowed(sunk);
+        bool sprinting = !guard_up && input->is_action_pressed(act::SPRINT) && input_dir.length() > 0.01f;
+        float move_speed = speed * (sprinting ? sprint_multiplier : guard_up ? GUARD_PACE : 1.0f) * vivid_fluid::slowed(sunk);
 
         // Интерполяция движения (Lerp)
         float accel = grounded ? 10.0f : (swims ? 4.0f : 3.0f);
@@ -412,9 +437,11 @@ void VividPlayer::_physics_process(double delta) {
         }
     _update_footsteps(delta);
 
-    melee.update(delta, _sole(), up);
+    melee.update(delta, _sole(), up, !busy && melee.get_move().is_valid() && input->is_action_pressed(melee.get_move()->get_action()), is_dashing ? dash_timer : 0.0f);
     magic.update(delta);
+    _forget_stale();
     _update_buffer(delta); // after the timers it waits for
+    _update_guard(delta);
 
     debug.update(delta);
 
@@ -492,6 +519,7 @@ void VividPlayer::set_observer(bool p_on) {
     set_velocity(Vector3());
     is_dashing = false;
     dash_timer = 0.0f;
+    guard_up = false;
     if (collision_shape) collision_shape->set_disabled(p_on); // nothing bumps into an observer
 }
 
@@ -609,21 +637,82 @@ void VividPlayer::set_sprint_multiplier(float v) { sprint_multiplier = v < 1.0f 
 float VividPlayer::get_sprint_multiplier() const { return sprint_multiplier; }
 
 bool VividPlayer::start_dash() {
-    if (dash_cd_timer > 0.0f || dash_timer > 0.0f) return false; // on cooldown / already dashing
-    Input *input = Input::get_singleton();
-    Vector2 idir = input->get_vector(vivid_input::MOVE_LEFT, vivid_input::MOVE_RIGHT,
-                                     vivid_input::MOVE_FORWARD, vivid_input::MOVE_BACK);
-    Vector3 d = get_global_transform().basis.xform(Vector3(idir.x, 0.0f, idir.y));
-    if (d.length() < 0.01f) {
-        d = -get_global_transform().basis.get_column(2); // no input → dash where we face (forward, -Z)
-    }
+    if (observer || dash_cd_timer > 0.0f || dash_timer > 0.0f) return false; // on cooldown / already dashing
+    // CANCELS: out of a recovery at once. A blow of the hand that is only beginning goes along with the dodge.
+    const VividMelee::Phase phase = melee.get_phase();
+    if (phase == VividMelee::ACTIVE || (phase == VividMelee::STARTUP && melee.holds_feet())) return false;
+    if (phase == VividMelee::RECOVERY) melee.cancel();
+    const Vector2 held = Input::get_singleton()->get_vector(vivid_input::MOVE_LEFT, vivid_input::MOVE_RIGHT,
+                                                            vivid_input::MOVE_FORWARD, vivid_input::MOVE_BACK);
+    Vector3 d = get_global_transform().basis.xform(Vector3(held.x, 0.0f, held.y));
     d -= up * d.dot(up);
-    if (d.length() < 0.01f) return false;
-    dash_dir = d.normalized();
+    dash_dir = d.length() < 0.01f ? Vector3() : d.normalized();
+    const int way = dash_dir == Vector3() ? (int)VividMove::ANY_WAY : _direction_of(held);
+    melee.leave_in(way == VividMove::FORWARD ? (int)VividMove::RUSH : way == VividMove::BACK ? (int)VividMove::SPRING
+                   : way == VividMove::SIDE ? VividMove::TWIST | (held.x < 0.0f ? VividMove::LEFT_WOUND : 0) : (int)VividMove::CROUCH,
+                   VividMelee::POSITION_LASTS + dash_time);
+    stale = Vector2(SIGN(held.x), SIGN(held.y));
+    guard_up = false;
     dash_timer = dash_time;
     dash_cd_timer = dash_cooldown;
     is_dashing = true;
+    emit_signal("dodged", way);
     return true;
+}
+
+// ========================================================================
+// GUARD
+// ========================================================================
+
+bool VividPlayer::_raise_guard(bool p_fresh) {
+    if (guard_up || observer || is_dashing || melee.get_phase() == VividMelee::ACTIVE) return false;
+    melee.cancel(); // a wind-up or a recovery
+    guard_up = true;
+    guard_least = PARRY_TIME;
+    parry_left = !p_fresh ? 0.0f : guard_rest < PARRY_REST ? PARRY_HASTY : PARRY_TIME;
+    return true;
+}
+
+void VividPlayer::_update_guard(double delta) {
+    const float dt = (float)delta;
+    parry_left -= dt;
+    guard_least -= dt;
+    guard_rest += dt;
+    const bool wants = !is_ui_open() && Input::get_singleton()->is_action_pressed(vivid_input::BLOCK);
+    if (guard_up) {
+        if (wants || guard_least > 0.0f) return;
+        guard_up = false;
+        guard_rest = 0.0f;
+    } else if (wants && buffered_command == CMD_NONE && melee.get_phase() != VividMelee::STARTUP) {
+        _raise_guard(false); // the key stayed down through a blow or a dodge: she covers herself, but parries nothing
+    }
+}
+
+int VividPlayer::take_blow(float p_amount, float p_mass, const Vector3 &p_velocity, Object *p_source) {
+    const Vector3 along = p_velocity - up * p_velocity.dot(up);
+    const float speed = along.length();
+    const Vector3 way = speed > 0.01f ? along / speed : get_global_transform().basis.get_column(2);
+    const Vector3 at = get_global_position() + up * 0.35f - way * 0.45f;
+    int end = BLOW_HIT;
+    if (is_invulnerable()) {
+        end = BLOW_DODGED;
+    } else if (guard_up && way.dot(get_global_transform().basis.get_column(2)) > GUARD_COS) { // it comes from ahead
+        end = parry_left > 0.0f ? BLOW_PARRIED : BLOW_BLOCKED;
+        melee.leave_in(VividMove::GUARD);
+        guard_rest = PARRY_REST; // it was no hammering: the next window is a full one
+        melee.sound_of_guard(end == BLOW_PARRIED, at, p_mass * speed);
+    }
+    if (end == BLOW_PARRIED) {
+        // The hand goes from the left to the right, and so does what flew at her.
+        if (VividEnemy *enemy = Object::cast_to<VividEnemy>(p_source))
+            enemy->take_strike(up.cross(way) * vivid_strike::turned_aside(p_mass, speed), 0.0f, 0.0f, this);
+    } else if (end == BLOW_BLOCKED) {
+        reel += way * vivid_strike::caught(p_mass, speed, BODY_MASS, get_gravity().length());
+    }
+    emit_signal("blow_met", end, at, way * (p_mass * speed));
+    if (end == BLOW_HIT || end == BLOW_BLOCKED) take_damage(end == BLOW_HIT ? p_amount : p_amount * vivid_strike::BLOCK_PASSES, p_source);
+    VIVID_LOG("[PLAYER] Blow of ", p_mass * speed, " N*s: ", end == BLOW_HIT ? "hit" : end == BLOW_DODGED ? "dodged" : end == BLOW_BLOCKED ? "blocked" : "parried");
+    return end;
 }
 
 // ========================================================================
@@ -638,6 +727,7 @@ bool VividPlayer::_try_command(int p_command) {
         case CMD_CAST: return cast_magic();
         case CMD_WALL: return cast_wall();
         case CMD_DASH: return start_dash();
+        case CMD_BLOCK: return _raise_guard(true);
         default: return true;
     }
 }
@@ -658,12 +748,36 @@ void VividPlayer::_update_buffer(double delta) {
     if (_try_command(buffered_command) || buffer_timer <= 0.0f) buffered_command = CMD_NONE;
 }
 
-bool VividPlayer::start_move(const StringName &p_action) {
+Vector2 VividPlayer::_held_way() const {
     namespace act = vivid_input;
-    // The key held with the button chooses the move: left or right goes before ahead or back.
-    const Vector2 held = is_ui_open() ? Vector2() : Input::get_singleton()->get_vector(act::MOVE_LEFT, act::MOVE_RIGHT, act::MOVE_FORWARD, act::MOVE_BACK);
-    const int direction = std::fabs(held.x) > 0.3f ? VividMove::SIDE : held.y < -0.3f ? VividMove::FORWARD : held.y > 0.3f ? VividMove::BACK : VividMove::ANY_WAY;
-    if (!melee.start(p_action, direction, _sole(), up)) return false;
+    return is_ui_open() ? Vector2() : Input::get_singleton()->get_vector(act::MOVE_LEFT, act::MOVE_RIGHT, act::MOVE_FORWARD, act::MOVE_BACK);
+}
+
+// Left or right goes before ahead or back.
+int VividPlayer::_direction_of(const Vector2 &p_held) {
+    return std::fabs(p_held.x) > 0.3f ? VividMove::SIDE : p_held.y < -0.3f ? VividMove::FORWARD : p_held.y > 0.3f ? VividMove::BACK : VividMove::ANY_WAY;
+}
+
+void VividPlayer::_forget_stale() {
+    const Vector2 held = _held_way();
+    const bool rests = melee.get_phase() == VividMelee::IDLE && melee.get_position() == 0;
+    if (rests || SIGN(held.x) != stale.x) stale.x = 0.0f;
+    if (rests || SIGN(held.y) != stale.y) stale.y = 0.0f;
+}
+
+bool VividPlayer::start_move(const StringName &p_action) {
+    Input *input = Input::get_singleton();
+    _forget_stale(); // the key may have come up and down again since the last tick
+    Vector2 held = _held_way();
+    if (stale.x != 0.0f) held.x = 0.0f;
+    if (stale.y != 0.0f) held.y = 0.0f;
+    VividMelee::Press press;
+    press.action = p_action;
+    press.direction = _direction_of(held);
+    for (const Ref<VividMove> &m : melee.get_moves())
+        if (!m->get_chord().is_empty() && input->is_action_pressed(m->get_chord())) press.with.push_back(m->get_chord());
+    if (!melee.start(press, input->is_action_pressed(p_action), _sole(), up)) return false;
+    guard_up = false;
     emit_signal("strike_started", melee.get_move());
     return true;
 }
@@ -690,6 +804,8 @@ void VividPlayer::_die() {
     abort_run();
     hp = max_hp;
     melee.cancel();
+    guard_up = false;
+    reel = Vector3();
     _drop_commands();
     const VividTerrainManager *terrain = Object::cast_to<VividTerrainManager>(get_tree()->get_first_node_in_group("terrain_manager"));
     Vector3 p = get_global_position();

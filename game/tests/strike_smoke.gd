@@ -3,7 +3,7 @@ extends SceneTree
 ##   Godot_console.exe --headless --fixed-fps 60 --path . -s res://tests/strike_smoke.gd
 ##   bash tools/play.sh -s res://tests/strike_smoke.gd -- film [jab hook kick shove] [front side back]   -> logs/strike/*.png
 
-const MOVES := {"jab": [&"attack", false], "hook": [&"attack", true], "kick": [&"kick", false], "shove": [&"shove", false]} # action, A held
+const MOVES := {"jab": [&"attack", false], "hook": [&"attack", true], "kick": [&"kick", true], "shove": [&"shove", false]} # action, A held
 const NAMES := ["stands", "steps", "falls"]
 const LIMB := {"jab": ["LeftMiddleProximal"], "hook": ["LeftMiddleProximal"], "kick": ["RightFoot", "RightToes"], "shove": ["LeftMiddleProximal", "RightMiddleProximal"]}
 const AWAY := {"jab": 1.0, "hook": 0.75, "kick": 1.35, "shove": 0.9} # metres from her to the skin of the beast it is good at
@@ -173,7 +173,7 @@ func _others() -> void:
 	_player.start_move(&"attack")
 	await _ticks(30)
 	Input.action_release(&"move_forward")
-	_check(_landed.size() == 1 and _landed[0][2].length() > 16.5, "a jab on the run hits harder: %.1f N*s, standing 15.9" % (_landed[0][2].length() if _landed else 0.0))
+	_check(_landed.size() == 1 and _landed[0][0].display_name == "Lunge" and _landed[0][2].length() > 36.0, "a lunge on the run hits harder: %.1f N*s, standing 34.5" % (_landed[0][2].length() if _landed else 0.0))
 	e.queue_free()
 	# kick on the run: she stops for it
 	e = await _beast("side", 9.0)

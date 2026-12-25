@@ -5,6 +5,7 @@ display_name = "Lunge"
 nature = 0
 action = &"attack"
 direction = 1
+opens = 2
 gives = 17
 likes = 2
 mass = 4.0

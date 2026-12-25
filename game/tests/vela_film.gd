@@ -342,7 +342,7 @@ func _run() -> void:
 			await wait(.6)
 	if "beast" in ask: # the four blows at the dummy of the key L, as the player sees them: out of ease, then on the run
 		let_go(); player.rotation = Vector3.ZERO
-		for blow in [["jab", &"attack", &"", .1], ["hook", &"attack", &"move_left", .35], ["kick", &"trial_kick", &"", 0.0], ["shove", &"trial_shove", &"", .1], ["run_jab", &"attack", &"move_forward", 0.0], ["run_kick", &"trial_kick", &"move_forward", 0.0]]:
+		for blow in [["jab", &"attack", &"", .1], ["hook", &"attack", &"move_left", .35], ["kick", &"kick", &"", 0.0], ["shove", &"shove", &"", .1], ["run_jab", &"attack", &"move_forward", 0.0], ["run_kick", &"kick", &"move_forward", 0.0]]:
 			vela.set("_fists_up", 0.0); player.velocity = Vector3.ZERO; await wait(.5)
 			var press := func(action: StringName, down: bool): var e := InputEventAction.new(); e.action = action; e.pressed = down; Input.parse_input_event(e)
 			press.call(&"debug_dummy", true); press.call(&"debug_dummy", false); await wait(.8)

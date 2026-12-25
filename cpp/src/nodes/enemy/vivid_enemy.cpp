@@ -3,6 +3,7 @@
 #include "vivid_enemy_director.h"
 #include "vivid_enemy_path.h"
 #include "../combat/vivid_strike.h"
+#include "../player/vivid_player.h"
 #include "../terrain/vivid_terrain_manager.h"
 #include "../../core/vivid_log.h"
 #include "../../core/vivid_physics_layers.h"
@@ -543,12 +544,13 @@ void VividEnemy::_run_attack(Node3D *p_player, float p_delta) {
         case STATE_ATTACK:
             if (!did_hit && p_player && _can_reach(p_player, kind->get_hit_radius() + PLAYER_RADIUS)) {
                 did_hit = true; // a dodge spends the lunge as well
-                const bool dodged = p_player->has_method("is_invulnerable") && (bool)p_player->call("is_invulnerable");
-                if (dodged) { // flies on past the player
-                    VIVID_LOG("[ENEMY] Lunge dodged.");
-                } else {
-                    if (p_player->has_method("take_damage")) p_player->call("take_damage", attack_damage, this);
-                    state_timer = 0.0f; // stops in front of the player
+                VividPlayer *player = Object::cast_to<VividPlayer>(p_player);
+                const int end = player ? player->take_blow(attack_damage, kind->get_mass(), heading * (kind->get_lunge_distance() / kind->get_lunge_time()), this)
+                                       : (int)VividPlayer::BLOW_DODGED;
+                if (state != STATE_ATTACK) break; // turned aside it stumbles
+                if (end != VividPlayer::BLOW_DODGED) { // she took its run: it stops in front of her, else it flies on past
+                    state_timer = 0.0f;
+                    set_velocity(up * get_velocity().dot(up));
                 }
             }
             if (state_timer <= 0.0f) _enter(STATE_RECOVERY, kind->get_recovery_time());

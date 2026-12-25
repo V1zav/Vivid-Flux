@@ -57,4 +57,14 @@ float bend_to(float p_reach, float p_rise, float p_target) {
     return std::min(MOST_BENT, std::max(0.0f, std::atan2(p_rise, reach) - std::atan2(p_target, reach)));
 }
 
+float turned_aside(float p_mass, float p_speed) {
+    return std::max(0.0f, p_mass * p_speed) * std::sin(PARRY_TURN);
+}
+
+float caught(float p_mass, float p_speed, float p_own_mass, float p_gravity) {
+    if (p_mass <= 0.0f || p_own_mass <= 0.0f || p_speed <= 0.0f) return 0.0f;
+    const float impulse = p_mass * p_own_mass / (p_mass + p_own_mass) * p_speed;
+    return shove(impulse / ARMS_GIVE, ARMS_GIVE, 1.0f, p_own_mass, p_gravity) / p_own_mass;
+}
+
 } // namespace vivid_strike

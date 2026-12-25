@@ -18,7 +18,8 @@ public:
     enum Nature { DIRECT, ROUND, LIGHT, HEAVY };
     enum Direction { ANY_WAY, FORWARD, BACK, SIDE };
     // Where the last move left the body (COMBAT 3). Bits.
-    enum Position { RUSH = 1, SPRING = 2, TWIST = 4, CROUCH = 8, CLOSE = 16, GUARD = 32, TURNED = 64 };
+    enum Position { RUSH = 1, SPRING = 2, TWIST = 4, CROUCH = 8, CLOSE = 16, GUARD = 32, TURNED = 64,
+                    LEFT_WOUND = 128 }; // goes with TWIST: the left side is the wound one, else the right
 
 private:
     String display_name;
@@ -28,6 +29,7 @@ private:
     int direction = ANY_WAY;      // Direction held with it
     bool hold = false;            // the button is held, not tapped
     int from = 0;                 // positions it can only start from; 0 = any
+    int opens = 0;                // positions in which the button alone, with no direction, gives this move (COMBAT 3)
     int gives = 0;                // where it leaves the body
     int likes = 0;                // what makes it flow from the move before
     float mass = 2.0f;            // effective, behind the contact
@@ -65,6 +67,8 @@ public:
     bool get_hold() const { return hold; }
     void set_from(int p_v) { from = p_v; }
     int get_from() const { return from; }
+    void set_opens(int p_v) { opens = p_v; }
+    int get_opens() const { return opens; }
     void set_gives(int p_v) { gives = p_v; }
     int get_gives() const { return gives; }
     void set_likes(int p_v) { likes = p_v; }

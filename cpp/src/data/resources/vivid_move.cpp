@@ -5,7 +5,7 @@
 using namespace godot;
 
 namespace {
-const char *const POSITIONS = "Rush,Spring,Twist,Crouch,Close,Guard,Turned"; // VividMove::Position
+const char *const POSITIONS = "Rush,Spring,Twist,Crouch,Close,Guard,Turned,Left wound"; // VividMove::Position
 }
 
 void VividMove::_bind_methods() {
@@ -31,6 +31,9 @@ void VividMove::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_from", "p_v"), &VividMove::set_from);
     ClassDB::bind_method(D_METHOD("get_from"), &VividMove::get_from);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "from", PROPERTY_HINT_FLAGS, POSITIONS), "set_from", "get_from");
+    ClassDB::bind_method(D_METHOD("set_opens", "p_v"), &VividMove::set_opens);
+    ClassDB::bind_method(D_METHOD("get_opens"), &VividMove::get_opens);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "opens", PROPERTY_HINT_FLAGS, POSITIONS), "set_opens", "get_opens");
     ClassDB::bind_method(D_METHOD("set_gives", "p_v"), &VividMove::set_gives);
     ClassDB::bind_method(D_METHOD("get_gives"), &VividMove::get_gives);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "gives", PROPERTY_HINT_FLAGS, POSITIONS), "set_gives", "get_gives");

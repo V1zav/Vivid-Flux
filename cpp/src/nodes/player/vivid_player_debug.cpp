@@ -160,7 +160,7 @@ void VividPlayerDebug::update(double delta) {
                         : swing == VividMelee::ACTIVE  ? " ATK:ACTIVE"
                         : swing == VividMelee::RECOVERY ? " ATK:recovery" : "";
         text += "\nHP: " + String::num((int)player.get_hp()) + "/" + String::num((int)player.get_max_hp())
-              + (player.get_is_dashing() ? "  [DASH i-frames]" : "") + atk;
+              + (player.get_is_dashing() ? "  [DASH i-frames]" : player.is_guarding() ? "  [GUARD]" : "") + atk;
         text += "\nOverload: " + String::num((int)magic.get_overload()) + "/" + String::num((int)magic.get_overload_max())
               + (magic.is_overheated() ? "  [OVERHEAT]" : "")
               + "   Element: " + spell;
@@ -171,16 +171,17 @@ void VividPlayerDebug::update(double delta) {
         text += "\nCarrying: " + String::num_int64(loot.size()) + " (run loot)";
         // Key hints follow the current bindings (INPUT-ACTIONS), not literals.
         namespace act = vivid_input;
-        text += "\n[" + key_label(act::ATTACK) + "]Attack [" + key_label(act::CAST) + "]Beam ["
-              + key_label(act::CAST_WALL) + "]Wall [" + key_label(act::DASH) + "]Dash ["
-              + key_label(act::SPRINT) + "]Sprint [" + key_label(act::INTERACT) + "]Interact ["
+        text += "\n[" + key_label(act::ATTACK) + "]Hand [" + key_label(act::KICK) + "]Leg, hold = heavy, WASD = which  [" + key_label(act::SHOVE) + "]Shove ["
+              + key_label(act::BLOCK) + "]Block/parry [" + key_label(act::DASH) + "]Dodge, hold = sprint";
+        text += "\n[" + key_label(act::CAST) + "]Beam ["
+              + key_label(act::CAST_WALL) + "]Wall [" + key_label(act::INTERACT) + "]Interact ["
               + key_label(act::EXTRACT) + "]Extract [" + key_label(act::ABORT_RUN) + "]Fail";
         text += "\n[" + key_label(act::DEBUG_TP_PLAINS) + "]Plains [" + key_label(act::DEBUG_TP_HILLS) + "]Hills ["
               + key_label(act::DEBUG_TP_MOUNTAINS) + "]Mtn [" + key_label(act::DEBUG_TP_ORIGIN) + "]Origin ["
               + key_label(act::DEBUG_UNSTUCK) + "]Unstuck [" + key_label(act::DEBUG_HUD) + "]HUD";
         text += "\n[" + key_label(act::DEBUG_CARVE) + "]Carve sphere r4  [" + key_label(act::DEBUG_CUT) + "]Blade cut  [" + key_label(act::DEBUG_FELL_FLAT) + "]Fell flat  [" + key_label(act::DEBUG_FELL_SLANT) + "]Fell slanted  [" + key_label(act::DEBUG_REWIND) + "]Rewind the last blow (+" + key_label(act::SPRINT) + ": all)";
         text += "\n[" + key_label(act::DEBUG_FLY) + "]Observer" + (player.is_observer() ? " ON, wheel = speed " + String::num(player.get_observer_speed(), 0) : String(""))
-              + "  [" + key_label(act::DEBUG_DUMMY) + "]Dummy beast  [" + key_label(act::DEBUG_GRAVITY) + "]Gravity bubble  [" + key_label(act::DEBUG_WEATHER) + "]Weather  ["
+              + "  [" + key_label(act::DEBUG_DUMMY) + "]Dummy beast, again: it attacks  [" + key_label(act::DEBUG_GRAVITY) + "]Gravity bubble  [" + key_label(act::DEBUG_WEATHER) + "]Weather  ["
               + key_label(act::TOGGLE_FULLSCREEN) + "]Fullscreen  [" + key_label(act::TOGGLE_MOUSE) + "]Settings";
     }
 
@@ -201,14 +202,24 @@ void VividPlayerDebug::_spawn_gravity_zone() {
     scene->add_child(zone);
 }
 
-// A beast that only stands and takes blows, two metres ahead with its face to the player. One at a time.
+// A beast that only stands and takes blows, two metres ahead with its face to the player. The next press lets it
+// attack (it bites weakly), the third takes it away.
 void VividPlayerDebug::_place_dummy() {
     Node *scene = player.get_parent();
     if (!scene) return;
-    if (Node *old = Object::cast_to<Node>(ObjectDB::get_instance(dummy_id))) old->queue_free();
+    if (VividEnemy *old = Object::cast_to<VividEnemy>(ObjectDB::get_instance(dummy_id))) {
+        if (old->get_enable_attack()) {
+            old->queue_free();
+            dummy_id = 0;
+        } else {
+            old->set_enable_attack(true);
+        }
+        return;
+    }
     VividEnemy *dummy = memnew(VividEnemy);
     dummy->set_data(ResourceLoader::get_singleton()->load("res://resources/enemies/inugami.tres"));
     dummy->set_enable_attack(false);
+    dummy->set_attack_damage(1.0f);
     dummy->set_max_hp(100000.0f);
     const Transform3D at = player.get_global_transform();
     const Vector3 up = player.get_up_direction(), ahead = -at.basis.get_column(2);

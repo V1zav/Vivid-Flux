@@ -25,6 +25,9 @@ const char *const JUMP = "jump";
 const char *const SPRINT = "sprint";
 const char *const DASH = "dash";
 const char *const ATTACK = "attack";
+const char *const KICK = "kick";
+const char *const SHOVE = "shove";
+const char *const BLOCK = "block";
 const char *const CAST = "cast";
 const char *const CAST_WALL = "cast_wall";
 const char *const PLACE_UP = "place_up";
@@ -51,8 +54,6 @@ const char *const DEBUG_WEATHER = "debug_weather";
 const char *const DEBUG_FELL_FLAT = "debug_fell_flat";
 const char *const DEBUG_FELL_SLANT = "debug_fell_slant";
 const char *const DEBUG_REWIND = "debug_rewind";
-const char *const TRIAL_KICK = "trial_kick";
-const char *const TRIAL_SHOVE = "trial_shove";
 const char *const DEBUG_DUMMY = "debug_dummy";
 
 namespace {
@@ -63,6 +64,9 @@ namespace {
 struct ActionDef {
     const char *const *name;
     const char *defaults;
+    // The default of an older version. It stands in the settings of whoever has run that one, so a line that still
+    // says it was never chosen by anybody and follows the new default (MOVED-KEYS).
+    const char *was = nullptr;
 };
 const ActionDef ACTIONS[] = {
     { &MOVE_LEFT, "key:A, key:Left, joy_axis:0-" },
@@ -75,10 +79,13 @@ const ActionDef ACTIONS[] = {
     { &LOOK_DOWN, "joy_axis:3+" },
     { &JUMP, "key:Space, joy_button:0" },
     { &SPRINT, "key:Shift, joy_button:7" },
-    { &DASH, "key:Q, joy_button:1" },
+    { &DASH, "key:Shift, joy_button:1", "key:Q, joy_button:1" },
     { &ATTACK, "mouse:1, joy_axis:5+" },
-    { &CAST, "mouse:2, joy_axis:4+" },
-    { &CAST_WALL, "key:F, joy_button:3" },
+    { &KICK, "mouse:2, joy_axis:4+" },
+    { &SHOVE, "key:F, joy_button:3" },
+    { &BLOCK, "key:Q, joy_button:9" },
+    { &CAST, "mouse:3, key:U, joy_button:11", "mouse:2, joy_axis:4+" },
+    { &CAST_WALL, "mouse:8, key:Y, joy_button:12", "key:F, joy_button:3" },
     { &PLACE_UP, "mouse:4, joy_button:10" },
     { &PLACE_DOWN, "mouse:5, joy_button:9" },
     { &CYCLE_ELEMENT, "key:C, joy_button:14" },
@@ -103,8 +110,6 @@ const ActionDef ACTIONS[] = {
     { &DEBUG_FELL_FLAT, "key:N" },
     { &DEBUG_FELL_SLANT, "key:M" },
     { &DEBUG_REWIND, "key:R" },
-    { &TRIAL_KICK, "mouse:3, key:U" },
-    { &TRIAL_SHOVE, "mouse:8, key:Y" },
     { &DEBUG_DUMMY, "key:L" },
 };
 constexpr int ACTION_COUNT = (int)(sizeof(ACTIONS) / sizeof(ACTIONS[0]));
@@ -244,7 +249,8 @@ void setup() {
     bool wrote_defaults = false;
     for (int i = 0; i < ACTION_COUNT; i++) {
         const String name = *ACTIONS[i].name;
-        if (!vivid_settings::has("input", name)) {
+        const bool moved = ACTIONS[i].was && String(vivid_settings::get("input", name, String())) == String(ACTIONS[i].was);
+        if (moved || !vivid_settings::has("input", name)) {
             // Fill the file with the current binding so it can be edited.
             String line;
             const TypedArray<InputEvent> cur = map->action_get_events(name);

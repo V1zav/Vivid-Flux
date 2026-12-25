@@ -5,6 +5,7 @@ display_name = "Uppercut"
 nature = 3
 action = &"attack"
 direction = 2
+opens = 8
 gives = 2
 likes = 24
 mass = 3.0

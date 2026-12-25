@@ -71,6 +71,22 @@ private:
     VividMelee melee{ *this };
     Vector3 strike_step; // what the running blow added to the velocity in the last tick
     static constexpr float BODY_MASS = 70.0f; // kg, the person of COMBAT 8
+    static constexpr float CENTRE_HEIGHT = 1.0f; // m, of the same person
+    // The key held with a button chooses the move. One that is still down from a dodge does not count until it is
+    // pressed anew (COMBAT 2); it counts again when the body is back in its stance.
+    Vector2 stale;
+    Vector2 _held_way() const;
+    static int _direction_of(const Vector2 &p_held);
+    void _forget_stale();
+
+    // GUARD (COMBAT 10): held on the block key; its first moment after a fresh press parries.
+    bool guard_up = false;
+    float parry_left = 0.0f;
+    float guard_least = 0.0f;       // a tap keeps it up for a moment too
+    float guard_rest = 1.0f;        // since it was let go: hammering the key narrows the window
+    Vector3 reel;                   // m/s a caught blow gave her
+    bool _raise_guard(bool p_fresh);
+    void _update_guard(double delta);
     Vector3 _sole() const { return get_global_position() - up * (capsule_shape->get_height() * 0.5f); }
     void _die();
 
@@ -80,7 +96,7 @@ private:
 
     // INPUT-BUFFER (VISION §3.6): a command pressed a moment too early (recovery, cooldown) fires on
     // the first tick it can. One slot: the newest press wins.
-    enum Command { CMD_NONE, CMD_ATTACK, CMD_CAST, CMD_WALL, CMD_DASH, CMD_KICK, CMD_SHOVE };
+    enum Command { CMD_NONE, CMD_ATTACK, CMD_CAST, CMD_WALL, CMD_DASH, CMD_KICK, CMD_SHOVE, CMD_BLOCK };
     int buffered_command = CMD_NONE;
     float buffer_timer = 0.0f;
     bool _try_command(int p_command);    // true = it happened
@@ -144,7 +160,7 @@ public:
     void set_sprint_multiplier(float v);
     float get_sprint_multiplier() const;
 
-    // Dash / dodge. is_invulnerable() is the i-frame window combat will read.
+    // Dodge: with a direction a burst that way, without one a duck on the spot. is_invulnerable() is the i-frame window combat will read.
     // Actions return false when they cannot happen right now (cooldown, recovery, overheat).
     bool start_dash();
     bool get_is_dashing() const { return is_dashing; }
@@ -156,7 +172,15 @@ public:
     Vector3 get_strike_step() const { return strike_step; } // m/s: what the blow walks by itself
     float get_strike_bend() const { return melee.get_bend(); }
     VividMelee::Phase get_attack_phase() const { return melee.get_phase(); }
+    int attack_phase() const { return melee.get_phase(); } // the same for scripts: 0 idle, 1 wind-up, 2 blow, 3 recovery
+    bool is_guarding() const { return guard_up; }
+    int get_body_position() const { return melee.get_position(); } // VividMove::Position bits
+    float get_strike_time() const { return melee.get_clip_time(); }
+    bool is_strike_heavy() const { return melee.is_heavy(); }
     void take_damage(float amount, Object *source);
+    // A body of so many kg runs into her at p_velocity: dodged, turned aside, caught on the arms or felt.
+    enum BlowEnd { BLOW_HIT, BLOW_DODGED, BLOW_BLOCKED, BLOW_PARRIED };
+    int take_blow(float p_amount, float p_mass, const Vector3 &p_velocity, Object *p_source);
     float get_hp() const { return hp; }
     float get_max_hp() const { return max_hp; }
 
@@ -221,5 +245,7 @@ private:
 };
 
 }
+
+VARIANT_ENUM_CAST(VividPlayer::BlowEnd);
 
 #endif // VIVID_PLAYER_H

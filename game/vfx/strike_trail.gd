@@ -60,11 +60,15 @@ func follow(ends: Array, delta: float) -> void:
 
 ## The limb met something: `push` is what the target got, nothing for a wall.
 func burst(move: VividMove, at: Vector3, push: Vector3, _balance: int) -> void:
+	if move.push_force == 0.0:
+		puff(at, push)
+
+
+func puff(at: Vector3, push: Vector3) -> void:
 	_puff.global_position = at
 	_puff.amount_ratio = clampf(push.length() / 60.0, 0.25, 1.0) if push != Vector3.ZERO else 0.4
 	(_puff.process_material as ParticleProcessMaterial).direction = push.normalized() if push != Vector3.ZERO else Vector3.UP
-	if move.push_force == 0.0:
-		_puff.restart()
+	_puff.restart()
 
 
 func _make_puff() -> GPUParticles3D:

@@ -5,6 +5,7 @@ display_name = "Sweep"
 nature = 2
 action = &"kick"
 direction = 2
+opens = 8
 gives = 12
 likes = 12
 mass = 4.0

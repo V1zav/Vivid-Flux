@@ -30,15 +30,16 @@ namespace vivid_input {
 extern const char *const MOVE_LEFT, *const MOVE_RIGHT, *const MOVE_FORWARD, *const MOVE_BACK;
 extern const char *const LOOK_LEFT, *const LOOK_RIGHT, *const LOOK_UP, *const LOOK_DOWN;
 extern const char *const JUMP, *const SPRINT, *const DASH;
-extern const char *const ATTACK, *const CAST, *const CAST_WALL, *const CYCLE_ELEMENT,
+// The hands, the legs, the palms and the guard (COMBAT 2).
+extern const char *const ATTACK, *const KICK, *const SHOVE, *const BLOCK;
+// Magic for trying things out: on keys the fight does not need.
+extern const char *const CAST, *const CAST_WALL, *const CYCLE_ELEMENT,
     *const WORKBENCH;
 // A spell being placed: turn it; with SPRINT held, move it farther / nearer.
 extern const char *const PLACE_UP, *const PLACE_DOWN;
 extern const char *const INTERACT, *const EXTRACT, *const ABORT_RUN, *const TOGGLE_MOUSE,
     *const TOGGLE_FULLSCREEN;
-// Until the controls of the moves are built (COMBAT_PLAN, stage 3): `kick` and `shove` keep their names
-// free for then, or the bindings of today would stay in the settings of whoever has run this.
-extern const char *const TRIAL_KICK, *const TRIAL_SHOVE, *const DEBUG_DUMMY;
+extern const char *const DEBUG_DUMMY;
 extern const char *const DEBUG_HUD, *const DEBUG_TP_PLAINS, *const DEBUG_TP_HILLS,
     *const DEBUG_TP_MOUNTAINS, *const DEBUG_TP_ORIGIN, *const DEBUG_UNSTUCK,
     *const DEBUG_CARVE, *const DEBUG_CUT, *const DEBUG_FLY, *const FLY_DOWN, *const DEBUG_GRAVITY,

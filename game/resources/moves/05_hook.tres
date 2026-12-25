@@ -12,6 +12,7 @@ display_name = "Hook"
 nature = 1
 action = &"attack"
 direction = 3
+opens = 128
 gives = 4
 likes = 20
 mass = 2.0

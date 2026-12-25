@@ -28,6 +28,8 @@ const SWIMS_FROM := 0.62           # of the body under water (vivid_fluid.h)
 const GLIDE_FROM := 13.0          # m/s: no legs run faster, here she lets the wind carry her ..
 const GLIDE_TO := 11.5            # .. and here she runs again. A stand-in until fast travel is a skill
 const BRAKES_FROM := 3.0          # m/s: slower she just stops
+const PARRY_LASTS := 0.4          # s, the clip
+const DUCK_LASTS := 0.4            # s she bends down when she dodges on the spot
 const STANDS_BELOW := 1.0         # m/s: a blow begun slower than this is one of the whole body
 const LONG_IDLE: Array[StringName] = [&"idle_look", &"idle_weight", &"idle_stretch_arms", &"idle_stretch_legs"]
 const OWN_LOOK: Array[StringName] = [&"idle_look", &"idle_stretch_arms", &"idle_stretch_legs"]
@@ -79,6 +81,10 @@ var _blow: VividMove                # that blow
 var _trail: Trail
 var _trail_on := false
 var _struck := false               # it began since the last frame
+var _chained := false              # .. out of another blow
+var _parry := 0.0                  # seconds the parry still shows
+var _duck := 0.0
+var _covers := false               # the arms are up before the face
 var _fists_up := 0.0               # seconds she still keeps the fighting stance; 0 she stands at ease
 var _facing := Vector3.FORWARD
 var _before := Vector3.ZERO
@@ -118,6 +124,8 @@ func _ready() -> void:
 	_facing = -_player.global_basis.z
 	_player.connect(&"magic_beam", func(_a, _b, _c, _d, _e): _aim_time = 0.6)
 	_player.connect(&"strike_started", _on_strike_started)
+	_player.connect(&"blow_met", _on_blow_met)
+	_player.connect(&"dodged", _on_dodged)
 	var data: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(DATA_PATH))
 	_moves = Moves.new(_model.find_children("*", "AnimationPlayer", true, false)[0] as AnimationPlayer, data)
 	_moves.play(&"idle", 0.0)
@@ -201,6 +209,7 @@ func _stretch_top() -> void:
 func _on_strike_started(move: VividMove) -> void:
 	if not _moves.has(move.clip):
 		return
+	_chained = _strike != &"" or _covers
 	_strike = move.clip
 	_blow = move
 	_strike_time = 0.0
@@ -209,13 +218,33 @@ func _on_strike_started(move: VividMove) -> void:
 	_aim_time = maxf(_aim_time, _strike_length + 0.2)
 
 
+func _on_blow_met(end: int, at: Vector3, push: Vector3) -> void:
+	if end != VividPlayer.BLOW_PARRIED and end != VividPlayer.BLOW_BLOCKED:
+		return
+	var parried := end == VividPlayer.BLOW_PARRIED
+	_trail.puff(at, push.cross(_player.up_direction) * -1.0 if parried else -push * 0.1)
+	if parried:
+		_parry = PARRY_LASTS
+		if _moves.clip == &"parry": # another one at once
+			_moves.play(&"parry", 0.05, true)
+
+
+func _on_dodged(direction: int) -> void:
+	if _fists_up > 0.0 or _aim_time > 0.0:
+		_aim_time = maxf(_aim_time, 0.6) # she does not turn her back to the one she fights
+	if direction == 0:
+		_duck = DUCK_LASTS
+		if _player.is_on_floor():
+			_moves.play(&"duck", 0.05, true)
+
+
 func _move_body(sole: Vector3, up: Vector3, delta: float) -> void:
 	var v := _velocity
 	_fall = -v.dot(up)
 	v -= up * v.dot(up)
 	var pace := v.length()
 	_aim_time = maxf(0.0, _aim_time - delta)
-	if Input.is_action_pressed(&"attack") or Input.is_action_pressed(&"cast_wall"):
+	if [&"attack", &"kick", &"shove", &"block", &"cast_wall"].any(func(action): return Input.is_action_pressed(action)):
 		_aim_time = 0.6
 	var way := _facing
 	if _strike != &"":
@@ -248,6 +277,16 @@ func _choose_move(pace: float, delta: float) -> void:
 		_trial = &""
 	if pace > 0.3 or in_air or _trial != &"":
 		_still_time = 0.0
+	if _strike != &"" and not _struck and _player.call(&"get_attack_phase") == 0: # it is over, or was given up for a guard or a dodge
+		_strike = &""
+		_moves.uncover()
+	_parry -= delta
+	_duck -= delta
+	if _strike == &"" and _covers_up(walks or in_air or swims):
+		return
+	if _duck > 0.0 and _strike == &"" and _moves.clip == &"duck" and not (walks or in_air or swims):
+		_fists_up = fists_up_for
+		return
 	if _strike != &"" and _strikes_standing(not _blow.plants and (walks or in_air or swims or pace > STANDS_BELOW), delta):
 		return
 	if walks or in_air or swims:
@@ -279,17 +318,37 @@ func _choose_move(pace: float, delta: float) -> void:
 		_stand(delta)
 
 
+## The guard: on the spot with the whole body, else with the arms over whatever the legs do.
+func _covers_up(in_motion: bool) -> bool:
+	var covers: bool = _player.call(&"is_guarding") or _parry > 0.0
+	if _covers and (not covers or not in_motion):
+		_moves.uncover()
+	_covers = covers and _moves.has(&"block") # a model of before has no guard
+	if not _covers:
+		return false
+	_fists_up = fists_up_for
+	_aim_time = maxf(_aim_time, 0.2)
+	if in_motion:
+		_moves.cover_over(&"parry_run" if _parry > 0.0 else &"block_run")
+	else:
+		_moves.play(&"parry" if _parry > 0.0 else &"block", 0.05 if _parry > 0.0 else 0.1)
+	return not in_motion
+
+
 ## A blow on the spot has the whole body. In motion the legs go on and the rest strikes; that may begin in the middle of it.
 func _strikes_standing(in_motion: bool, delta: float) -> bool:
 	var first := _struck
 	_struck = false
 	if first and not in_motion:
 		var step := StringName(_strike + "_step") # out of the relaxed pose her front foot steps into the stance
-		_moves.play(_strike if _fists_up > 0.0 else step, 0.06, true)
+		_moves.play(_strike if _fists_up > 0.0 else step, 0.12 if _chained else 0.06, true)
 		_fists_up = fists_up_for
 	elif in_motion and (first or _moves.clip.begins_with(_strike)):
 		_moves.strike_over(_strike + "_run", _strike_time, &"" if first else _moves.clip)
 	_strike_time += delta
+	if _player.call(&"get_attack_phase") == 1 and _strike_time > _blow.windup_time: # loaded: the game waits
+		_strike_time = _blow.windup_time
+		_moves.hold_blow(_strike, _strike_time)
 	if _strike_time >= _strike_length:
 		_strike = &""
 	return not in_motion and _fists_up > 0.0

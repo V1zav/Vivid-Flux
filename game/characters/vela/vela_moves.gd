@@ -134,6 +134,28 @@ func strike_over(p_clip: StringName, from: float, begun := &"") -> void:
 	_tree.set(&"parameters/blow_at/seek_request", from)
 
 
+## A blow that is loaded waits at the end of its wind-up: its clip is held at `p_time`, wherever it plays.
+func hold_blow(p_strike: StringName, p_time: float) -> void:
+	if clip.begins_with(p_strike):
+		_tree.set("parameters/%s_at/seek_request" % clip, p_time)
+	if _over_left > 0.0:
+		_tree.set(&"parameters/blow_at/seek_request", p_time)
+		_tree.set(&"parameters/begun_at/seek_request", p_time)
+		_over_left = _length[_blow.animation] - p_time
+
+
+## The part above the pelvis keeps this loop for as long as it is asked for.
+func cover_over(p_clip: StringName) -> void:
+	if _blow.animation != p_clip or _over_left <= OVER_ENDS:
+		strike_over(p_clip, 0.0)
+	_over_left = 1.0
+
+
+## .. and leaves it at once.
+func uncover() -> void:
+	_over_left = 0.0
+
+
 func has(p_clip: StringName) -> bool:
 	return _length.has(p_clip)
 

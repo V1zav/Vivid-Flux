@@ -61,6 +61,16 @@ constexpr float WAIST = 1.0f;    // m above the ground
 constexpr float MOST_BENT = 0.52f;
 float bend_to(float p_reach, float p_rise, float p_target);
 
+// A body of p_mass that flies at her at p_speed (COMBAT 10). Numbers of the two are fitted, not measured.
+// Parried it is turned aside by a small angle; what it gets across its way, N*s. It cannot plan a foot for that.
+constexpr float PARRY_TURN = 0.12f; // 7 degrees
+float turned_aside(float p_mass, float p_speed);
+// Caught on the arms it does not bounce, and the arms give way for so long; feet that stand ready hold what
+// GRIP lets them. m/s she is left with.
+constexpr float ARMS_GIVE = 0.25f;   // s
+constexpr float BLOCK_PASSES = 0.25f; // of what the blow would have done
+float caught(float p_mass, float p_speed, float p_own_mass, float p_gravity);
+
 } // namespace vivid_strike
 
 #endif // VIVID_STRIKE_H

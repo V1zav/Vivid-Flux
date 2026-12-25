@@ -23,6 +23,7 @@ struct Kind {
 };
 constexpr Kind BLOW = { 0.30f, 0.012f, 92.0f, 0.055f, 0.55f, 500.0f, 3200.0f, 0.001f, 0.014f };
 constexpr Kind PUSH = { 0.45f, 0.060f, 58.0f, 0.090f, 0.22f, 200.0f, 1100.0f, 0.020f, 0.070f };  // palms and cloth, no slap
+constexpr Kind PARRY = { 0.24f, 0.007f, 170.0f, 0.040f, 0.80f, 900.0f, 5200.0f, 0.001f, 0.020f };  // a slap of the palm, high and short
 constexpr Kind SWING = { 0.26f, 0.0f, 0.0f, 0.0f, 1.0f, 350.0f, 1500.0f, 0.095f, 0.045f };
 
 constexpr float PEAK = 0.8f; // of every sound; the mix is made where it is played

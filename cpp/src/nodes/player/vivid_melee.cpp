@@ -15,6 +15,7 @@
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -22,8 +23,18 @@ using namespace godot;
 
 namespace {
 
-// The moves her body can show so far.
-const char *const MOVES[] = { "01_jab", "05_hook", "11_roundhouse", "13_shove" };
+// Every move; the ones without a clip of their own borrow the picture, the way and the pace of another (LENT):
+// what is seen still is what hits, only the numbers are theirs. A clip in the .tres makes the loan void.
+const struct { const char *name, *lent; } MOVES[] = {
+    { "01_jab", nullptr }, { "02_power_straight", "01_jab" }, { "03_lunge", "01_jab" }, { "04_uppercut", "05_hook" },
+    { "05_hook", nullptr }, { "06_elbow", "05_hook" }, { "07_push_kick", "11_roundhouse" }, { "08_axe_kick", "11_roundhouse" },
+    { "09_knee", "11_roundhouse" }, { "10_sweep", "11_roundhouse" }, { "11_roundhouse", nullptr }, { "12_spinning_kick", "11_roundhouse" },
+    { "13_shove", nullptr }, { "19_backfist", "05_hook" }, { "20_back_kick", "11_roundhouse" } };
+constexpr float HOLD_AFTER = 0.18f;      // s: a tap is over by then, a guess
+constexpr float HEAVY_LOAD = 0.20f;      // s the heavy one gathers beyond its wind-up, a guess
+constexpr float CHAINS_FROM = 0.5f;      // of the recovery: from here the next blow may begin, a guess
+constexpr float FASTEST = 12.0f;         // m/s of her own that count in a blow: the dodge goes at 22, which no body does
+constexpr float COASTS = 10.0f;          // 1/s: how fast the speed of a dodge is lost after it (VividPlayer)
 constexpr float PATH_RATE = 60.0f;       // points of a limb_path a second
 constexpr uint32_t SOLID = vivid_layers::TERRAIN | vivid_layers::BARRIER | vivid_layers::DEBRIS;
 constexpr float SKIN = 800.0f;           // N a hide holds (COMBAT 7)
@@ -54,6 +65,10 @@ AudioStreamPlayer3D *make_sound(Node3D &p_body, const char *p_name, const vivid_
     return player;
 }
 
+Ref<VividMove> load_move(const char *p_name) {
+    return ResourceLoader::get_singleton()->load(String("res://resources/moves/") + p_name + ".tres");
+}
+
 VividEnemy *enemy_of(Object *p_hit) { // a hitbox hangs somewhere below its enemy
     Node *n = Object::cast_to<Node>(p_hit);
     for (int i = 0; n && i < 6; i++, n = n->get_parent())
@@ -64,38 +79,101 @@ VividEnemy *enemy_of(Object *p_hit) { // a hitbox hangs somewhere below its enem
 } // namespace
 
 void VividMelee::setup() {
-    for (const char *name : MOVES) {
-        const Ref<VividMove> m = ResourceLoader::get_singleton()->load(String("res://resources/moves/") + name + ".tres");
-        if (m.is_valid() && m->get_limb_path().is_valid()) moves.push_back(m);
-        else VIVID_ERR("[MELEE] no move or no path of the limb: ", name);
+    for (const auto &one : MOVES) {
+        Ref<VividMove> m = load_move(one.name);
+        if (m.is_valid() && m->get_limb_path().is_null() && one.lent) {
+            const Ref<VividMove> of = load_move(one.lent);
+            m = m->duplicate(); // the resource is shared with whoever else loads it
+            m->set_clip(of->get_clip());
+            m->set_windup_time(of->get_windup_time());
+            m->set_strike_time(of->get_strike_time());
+            m->set_recovery_time(of->get_recovery_time());
+            m->set_limb_path(of->get_limb_path());
+            m->set_limb_radius(of->get_limb_radius());
+            m->set_plants(of->get_plants());
+        }
+        if (m.is_valid() && m->get_limb_path().is_valid() && m->get_limb_path()->get_point_count() >= 2) moves.push_back(m);
+        else VIVID_ERR("[MELEE] no move or no path of the limb: ", one.name);
     }
     swept.instantiate();
     swing = make_sound(body, "SwingSound", vivid_strike_sound::SWING);
     blow = make_sound(body, "BlowSound", vivid_strike_sound::BLOW);
     push = make_sound(body, "PushSound", vivid_strike_sound::PUSH);
+    parry = make_sound(body, "ParrySound", vivid_strike_sound::PARRY);
 }
 
-bool VividMelee::start(const StringName &p_action, int p_direction, const Vector3 &p_sole, const Vector3 &p_up) {
-    if (phase != IDLE) return false; // no cancels for now; the input buffer queues it
-    // The one made for this direction, else the plain one, else whatever this button has.
+int VividMelee::leading(int p_position) {
+    // After a spin or a met blow nothing else matters; then what the moves of COMBAT 4 name first.
+    for (const int one : { VividMove::TURNED, VividMove::GUARD, VividMove::CROUCH, VividMove::TWIST, VividMove::SPRING, VividMove::RUSH })
+        if (p_position & one) return one == VividMove::TWIST ? p_position & (VividMove::TWIST | VividMove::LEFT_WOUND) : one;
+    return 0;
+}
+
+Ref<VividMove> VividMelee::choose(const std::vector<Ref<VividMove>> &p_moves, const Press &p_press) {
+    const int in = leading(p_press.position);
+    const bool plain = p_press.direction == VividMove::ANY_WAY;
     Ref<VividMove> best;
-    int fits = -1;
-    for (const Ref<VividMove> &m : moves) {
-        if (m->get_action() != p_action) continue;
-        const int fit = m->get_direction() == p_direction ? 2 : m->get_direction() == VividMove::ANY_WAY ? 1 : 0;
+    int fits = 0;
+    for (const Ref<VividMove> &m : p_moves) {
+        if (m->get_action() != p_press.action || m->get_hold() != p_press.hold) continue;
+        if (m->get_from() && !(m->get_from() & in)) continue;
+        const bool chord = !m->get_chord().is_empty();
+        if (chord && std::find(p_press.with.begin(), p_press.with.end(), m->get_chord()) == p_press.with.end()) continue;
+        // A direction asks for its own move. Without one the position chooses, but only among the light ones.
+        int fit = 0;
+        if (m->get_direction() == p_press.direction) fit = plain && m->get_from() ? 4 : plain ? 1 : 5;
+        else if (m->get_direction() == VividMove::ANY_WAY) fit = m->get_from() || p_press.hold ? 0 : 1;
+        if (plain && !p_press.hold && (m->get_opens() & in)) fit = 3;
+        if (fit == 0) continue;
+        if (chord) fit += 10;
         if (fit > fits) { fits = fit; best = m; }
     }
+    return best;
+}
+
+bool VividMelee::start(const Press &p_press, bool p_held, const Vector3 &p_sole, const Vector3 &p_up) {
+    if (phase == ACTIVE || (phase == STARTUP && move->get_action() == p_press.action)) return false; // the input buffer queues it
+    if (phase == RECOVERY && time < move->get_windup_time() + move->get_strike_time() + CHAINS_FROM * move->get_recovery_time()) return false;
+    Press press = p_press;
+    press.position = get_position();
+    press.hold = false;
+    const Ref<VividMove> best = choose(moves, press);
     if (best.is_null()) return false;
-    move = best;
-    path.clear();
-    for (int i = 0; i < move->get_limb_path()->get_point_count(); i++) path.push_back(move->get_limb_path()->get_point_position(i));
-    if (path.size() < 2) return false;
-    phase = STARTUP;
-    time = 0.0f;
-    stopped = false;
+    press.hold = true;
+    heavy = choose(moves, press);
+    held = p_held;
+    loaded = waits = false;
+    since = 0.0f;
     hits.clear();
+    stopped = false;
+    phase = STARTUP;
+    _take(best);
     _aim(p_sole, p_up);
     return true;
+}
+
+void VividMelee::_take(const Ref<VividMove> &p_move) {
+    if (move.is_null() || !loaded || move->get_clip() != p_move->get_clip()) time = 0.0f;
+    move = p_move;
+    path.clear();
+    for (int i = 0; i < move->get_limb_path()->get_point_count(); i++) path.push_back(move->get_limb_path()->get_point_position(i));
+}
+
+// The button is still down: the wind-up that runs becomes the one of the heavy move.
+void VividMelee::_load() {
+    loaded = true;
+    const StringName shown = move->get_clip();
+    _take(heavy);
+    body.emit_signal("strike_loaded", move);
+    if (move->get_clip() != shown) body.emit_signal("strike_started", move);
+}
+
+// Where her own speed takes her, level: a dodge goes at full speed to its end and then coasts to a stop.
+Vector3 VividMelee::_goes_in(float p_seconds, const Vector3 &p_up) const {
+    const Vector3 runs = body.get_velocity() - p_up * body.get_velocity().dot(p_up);
+    if (burst <= 0.0f && runs.length() <= FASTEST) return runs * p_seconds;
+    const float full = MIN(burst, p_seconds);
+    return runs * (full + (1.0f - std::exp(-COASTS * (p_seconds - full))) / COASTS);
 }
 
 // The blow goes where she looks, or to an enemy that stands about there; down to it if it is low.
@@ -109,8 +187,7 @@ void VividMelee::_aim(const Vector3 &p_sole, const Vector3 &p_up) {
     const float far = reach + move->get_step_distance() + AIDED_BEYOND;
     const int touch = MIN((int)path.size() - 1, (int)std::lround(move->get_strike_time() * PATH_RATE));
     // On the run she is nearer by the time of the touch.
-    const Vector3 runs = body.get_velocity() - p_up * body.get_velocity().dot(p_up);
-    const Vector3 sole = p_sole + (move->get_plants() ? Vector3() : runs * (move->get_windup_time() + move->get_strike_time()));
+    const Vector3 sole = p_sole + (move->get_plants() && burst <= 0.0f ? Vector3() : _goes_in(MAX(0.0f, move->get_windup_time() - time) + move->get_strike_time(), p_up));
     const Vector3 from = sole + p_up * path[touch].y;
     float best = 0.0f, high = 0.0f;
     const TypedArray<Node> enemies = body.get_tree()->get_nodes_in_group("enemy");
@@ -142,7 +219,7 @@ Vector3 VividMelee::_limb_at(float p_time, const Vector3 &p_sole, const Vector3 
 }
 
 float VividMelee::step_speed() const {
-    return phase == IDLE ? 0.0f : vivid_strike::step_speed(move->get_step_distance(), move->get_step_time(), time);
+    return phase == IDLE || waits ? 0.0f : vivid_strike::step_speed(move->get_step_distance(), move->get_step_time(), time);
 }
 
 Vector3 VividMelee::take_recoil() {
@@ -151,11 +228,25 @@ Vector3 VividMelee::take_recoil() {
     return r;
 }
 
-void VividMelee::update(double delta, const Vector3 &p_sole, const Vector3 &p_up) {
-    if (phase == IDLE) return;
+void VividMelee::update(double delta, const Vector3 &p_sole, const Vector3 &p_up, bool p_held, float p_burst) {
+    burst = p_burst;
+    if (phase == IDLE) {
+        position_left -= (float)delta;
+        return;
+    }
     time += (float)delta;
+    since += (float)delta;
+    waits = false;
+    if (phase == STARTUP) {
+        held = held && p_held;
+        const bool may_grow = held && !loaded && heavy.is_valid();
+        if (may_grow && since >= HOLD_AFTER) _load();
+        _aim(p_sole, p_up); // neither the target nor she stands still: a dodge only gets up speed after the press
+        waits = time >= move->get_windup_time() && (loaded ? since < move->get_windup_time() + HEAVY_LOAD : may_grow);
+        if (waits) time = move->get_windup_time();
+    }
     const float sets_off = move->get_windup_time(), lasts = ((float)path.size() - 1.0f) / PATH_RATE;
-    if (phase == STARTUP && time >= sets_off) {
+    if (phase == STARTUP && time >= sets_off && !waits) {
         phase = ACTIVE;
         limb = _limb_at(0.0f, p_sole, p_up);
         _sound(swing, limb, move->is_shove() ? -16.0f : -14.0f + 1.2f * (move->get_speed() - 7.0f), move->is_shove() ? 0.7f : move->get_speed() / 9.0f);
@@ -164,7 +255,10 @@ void VividMelee::update(double delta, const Vector3 &p_sole, const Vector3 &p_up
         const Vector3 to = _limb_at(time - sets_off, p_sole, p_up);
         if (!stopped) _sweep(to, p_up);
         limb = to;
-        if (time >= sets_off + lasts) phase = RECOVERY;
+        if (time >= sets_off + lasts) {
+            phase = RECOVERY;
+            leave_in(move->get_gives());
+        }
     }
     if (phase == RECOVERY && time >= sets_off + move->get_strike_time() + move->get_recovery_time()) phase = IDLE;
 }
@@ -214,7 +308,7 @@ void VividMelee::_strike(VividEnemy *p_enemy, const Vector3 &p_at, const Vector3
         impulse = shove(move->get_push_force(), move->get_contact_time(), p_enemy->brace_against(body.get_global_position()),
                         p_enemy->get_mass(), p_enemy->get_gravity().length());
     } else {
-        const Contact c = collide(move->get_mass(), closing_speed(move->get_speed(), body.get_velocity().dot(dir), p_enemy->get_velocity().dot(dir)),
+        const Contact c = collide(move->get_mass(), closing_speed(move->get_speed(), MIN(FASTEST, (float)body.get_velocity().dot(dir)), p_enemy->get_velocity().dot(dir)),
                                   move->get_contact_time(), p_enemy->get_mass());
         impulse = c.impulse;
         const float cracked = crack(c, SKIN);
@@ -227,6 +321,12 @@ void VividMelee::_strike(VividEnemy *p_enemy, const Vector3 &p_at, const Vector3
     _sound(move->is_shove() ? push : blow, p_at, loud, move->is_shove() ? 1.0f : CLAMP(std::pow(2.0f / move->get_mass(), 0.35f) * 1.15f, 0.6f, 1.3f));
     body.emit_signal("strike_landed", move, p_at, dir * impulse, stands);
     VIVID_LOG("[MELEE] ", move->get_display_name(), ": ", impulse, " N*s, ", stands == STANDS ? "stands" : stands == STEPS ? "steps" : "falls");
+}
+
+// Parried it is a slap of the hand, caught on the arms a dull push.
+void VividMelee::sound_of_guard(bool p_parried, const Vector3 &p_at, float p_impulse) {
+    const float loud = CLAMP(20.0f * std::log10(MAX(p_impulse, 1.0f) / 150.0f), -12.0f, 3.0f);
+    _sound(p_parried ? parry : push, p_at, loud, 1.0f);
 }
 
 void VividMelee::_sound(AudioStreamPlayer3D *p_player, const Vector3 &p_at, float p_loud_db, float p_pitch) {

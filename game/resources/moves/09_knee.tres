@@ -5,6 +5,7 @@ display_name = "Knee"
 nature = 0
 action = &"kick"
 direction = 1
+opens = 33
 gives = 16
 likes = 17
 mass = 9.0

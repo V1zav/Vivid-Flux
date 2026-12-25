@@ -26,6 +26,7 @@
 #include "../data/resources/vivid_move.h"
 #include "../nodes/combat/vivid_strike.h"
 #include "../nodes/combat/vivid_strike_sound.h"
+#include "../nodes/player/vivid_melee.h"
 #include "../data/resources/vivid_enemy_data.h"
 #include "../nodes/world/vivid_weather.h"
 #include "../nodes/character/vivid_gaze.h"
@@ -1109,7 +1110,7 @@ void test_input_bindings() {
         if (!map->has_action(vivid_input::action_name(i)) || map->action_get_events(vivid_input::action_name(i)).is_empty()) missing++;
     }
     check(missing == 0, "input.defaults_registered");
-    check(FileAccess::file_exists(path) && vivid_settings::get("input", "dash", String()) == String("key:Q, joy_button:1"),
+    check(FileAccess::file_exists(path) && vivid_settings::get("input", "dash", String()) == String("key:Shift, joy_button:1"),
           "input.defaults_written_to_settings");
 
     vivid_settings::set("input", "dash", "key:K");
@@ -1119,6 +1120,17 @@ void test_input_bindings() {
     vivid_input::setup();
     const TypedArray<InputEvent> dash = map->action_get_events(vivid_input::DASH);
     check(dash.size() == 1 && vivid_input::describe(dash[0]) == "key:K", "input.user_override_applied");
+
+    // MOVED-KEYS: a line that is still the default of an older version follows the new one, a chosen one stays.
+    vivid_settings::set("input", "dash", "key:Q, joy_button:1");
+    vivid_settings::set("input", "cast", "key:P");
+    vivid_settings::save();
+    vivid_settings::reset();
+    vivid_input::reset_for_tests();
+    for (const char *one : { "dash", "cast" }) map->erase_action(one);
+    vivid_input::setup();
+    check(vivid_settings::get("input", "dash", String()) == String("key:Shift, joy_button:1") && vivid_input::key_label("dash") == "Shift" &&
+              vivid_input::key_label("cast") == "P", "input.old_default_follows_the_new_one");
 
     DirAccess::remove_absolute(ProjectSettings::get_singleton()->globalize_path(path));
     vivid_settings::set_path(saved_path);
@@ -1821,6 +1833,80 @@ void test_combat_moves() {
 }
 
 // The body that is pushed, walks and bends: pure formulas with answers known beforehand.
+// COMBAT 2-4 as a table: button, direction, held or not, position of the body -> the move.
+void test_combat_choice() {
+    using M = VividMove;
+    std::vector<Ref<VividMove>> moves;
+    const String folder = "res://resources/moves/";
+    const PackedStringArray files = DirAccess::get_files_at(folder);
+    for (int64_t i = 0; i < files.size(); i++)
+        if (const Ref<VividMove> m = ResourceLoader::get_singleton()->load(folder + files[i]); m.is_valid()) moves.push_back(m);
+    const auto asks = [&](const char *p_action, int p_direction, bool p_hold, int p_position) {
+        VividMelee::Press press;
+        press.action = p_action;
+        press.direction = p_direction;
+        press.hold = p_hold;
+        press.position = p_position;
+        const Ref<VividMove> m = VividMelee::choose(moves, press);
+        return m.is_valid() ? String(m->get_display_name()) : String("-");
+    };
+    const struct { const char *action; int direction; bool hold; int position; const char *move; } ROWS[] = {
+        // section 4: what is pressed
+        { "attack", M::ANY_WAY, false, 0, "Jab" }, { "attack", M::ANY_WAY, true, 0, "Power straight" }, { "attack", M::FORWARD, false, 0, "Lunge" },
+        { "attack", M::BACK, false, 0, "Uppercut" }, { "attack", M::SIDE, false, 0, "Hook" }, { "attack", M::SIDE, true, 0, "Elbow" },
+        { "kick", M::ANY_WAY, false, 0, "Push kick" }, { "kick", M::ANY_WAY, true, 0, "Axe kick" }, { "kick", M::FORWARD, false, 0, "Knee" },
+        { "kick", M::BACK, false, 0, "Sweep" }, { "kick", M::SIDE, false, 0, "Roundhouse" }, { "kick", M::SIDE, true, 0, "Spinning kick" },
+        { "shove", M::ANY_WAY, false, 0, "Shove" }, { "shove", M::FORWARD, false, 0, "Shove" },
+        // forward and low have no heavy one: the light one goes on
+        { "attack", M::FORWARD, true, 0, "-" }, { "kick", M::BACK, true, 0, "-" }, { "shove", M::ANY_WAY, true, 0, "-" },
+        // section 3: the button alone, by the position
+        { "attack", M::ANY_WAY, false, M::GUARD, "Jab" }, { "kick", M::ANY_WAY, false, M::GUARD, "Knee" },
+        { "attack", M::ANY_WAY, false, M::TWIST, "Jab" }, { "kick", M::ANY_WAY, false, M::TWIST, "Roundhouse" },
+        { "attack", M::ANY_WAY, false, M::TWIST | M::LEFT_WOUND, "Hook" }, { "kick", M::ANY_WAY, false, M::TWIST | M::LEFT_WOUND, "Roundhouse" },
+        { "attack", M::ANY_WAY, false, M::SPRING, "Lunge" }, { "kick", M::ANY_WAY, false, M::SPRING, "Roundhouse" },
+        { "attack", M::ANY_WAY, false, M::CROUCH, "Uppercut" }, { "kick", M::ANY_WAY, false, M::CROUCH, "Sweep" },
+        { "attack", M::ANY_WAY, false, M::RUSH, "Jab" }, { "kick", M::ANY_WAY, false, M::RUSH, "Knee" },
+        { "attack", M::ANY_WAY, false, M::TURNED, "Backfist" }, { "kick", M::ANY_WAY, false, M::TURNED, "Back kick" },
+        // a direction and a held button do not ask the position
+        { "attack", M::SIDE, false, M::CROUCH, "Hook" }, { "kick", M::FORWARD, false, M::TURNED, "Knee" },
+        { "attack", M::ANY_WAY, true, M::CROUCH, "Power straight" }, { "kick", M::ANY_WAY, true, M::TURNED, "Axe kick" },
+    };
+    for (const auto &row : ROWS) {
+        const String got = asks(row.action, row.direction, row.hold, row.position);
+        const String what = String(row.move) + " asked, " + got + " given, position " + String::num_int64(row.position);
+        check(got == row.move, "combat.press_gives_its_move", what.utf8().get_data());
+    }
+    // Several positions at once: what each move of section 4 names first decides.
+    check(VividMelee::leading(M::SPRING | M::TWIST | M::TURNED | M::LEFT_WOUND) == M::TURNED && VividMelee::leading(M::CROUCH | M::TWIST) == M::CROUCH &&
+              VividMelee::leading(M::RUSH | M::TWIST) == M::TWIST && VividMelee::leading(M::CLOSE | M::RUSH) == M::RUSH && VividMelee::leading(M::CLOSE) == 0,
+          "combat.one_position_decides");
+    // A chord is a key held with the press; without it the move is not there.
+    Ref<VividMove> own;
+    own.instantiate();
+    own->set_display_name("Own");
+    own->set_chord("block");
+    moves.push_back(own);
+    VividMelee::Press press;
+    press.action = "attack";
+    const bool without = VividMelee::choose(moves, press) != own;
+    press.with.push_back("block");
+    check(without && VividMelee::choose(moves, press) == own, "combat.chord_has_its_own_move");
+}
+
+void test_combat_guard() {
+    using namespace vivid_strike;
+    const auto near = [](float a, float b, float e) { return std::abs(a - b) < e; };
+    // The inugami jumps 6 m in 0.28 s: 35 kg at 21.43 m/s, 750 N*s.
+    const float leap = 6.0f / 0.28f, aside = turned_aside(35.0f, leap);
+    check(near(aside, 89.78f, 0.05f) && balance(aside / BEAST_MASS, { BEAST.centre_height, 0.2f, BEAST.step }, EARTH) == STEPS, "combat.parried_beast_steps_aside");
+    // 500 N*s in 0.25 s against feet that hold 549 N: 363 N*s are left. More than one step can catch; that she may fall is stage 4.
+    const float back = caught(35.0f, leap, 70.0f, EARTH);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3f m/s, %.2f m", back, capture_distance(back, 1.0f, EARTH));
+    check(near(back, 5.18f, 0.01f), "combat.caught_blow_sets_her_back", buf);
+    check(caught(2.0f, 7.0f, 70.0f, EARTH) == 0.0f && caught(35.0f, 0.0f, 70.0f, EARTH) == 0.0f, "combat.a_light_blow_does_not_move_a_guard");
+}
+
 void test_combat_body() {
     using namespace vivid_strike;
     char buf[128];
@@ -2726,6 +2812,8 @@ int VividSelfTest::run() {
     test_combat_balance();
     test_combat_moves();
     test_combat_body();
+    test_combat_choice();
+    test_combat_guard();
     test_hydrology();
     test_water_settles();
     test_water_open_way();
