@@ -1,7 +1,7 @@
 extends SceneTree
 ## Looks at the water: walks a free camera over the falls, lakes and rivers near the origin and saves a
 ## picture of each to logs/water_*.png. No checks, the pictures are for the eye.
-##   bash tools/play.sh -s res://tests/water_film.gd -- settings=user://water_film.cfg [only=fall,lake,river,wide] [weather=1] [seed=N]
+##   bash tools/play.sh -s res://tests/water_film.gd -- settings=user://water_film.cfg [only=fall,lake,river,wide,pit] [weather=1] [seed=N]
 
 var _args := OS.get_cmdline_user_args()
 var _m: Node
@@ -66,6 +66,22 @@ func _shore(at: Vector3) -> Vector3:
 			var h: float = _m.call("ground_height", p.x, p.z)
 			if h > at.y + 0.8 and r > 25: return Vector3(p.x, h, p.z)
 	return at
+
+## Where the bank of a lake is lowest for 16 m inland: the waterline there and the way out of the lake.
+func _flat_shore(lakes: Array, water: Node) -> Dictionary:
+	var best := {}
+	for l in lakes:
+		if l.frozen or l.area < 4000.0: continue
+		for k in 24:
+			var way := Vector3(1, 0, 0).rotated(Vector3.UP, k * TAU / 24.0)
+			for r in range(8, 200):
+				var p: Vector3 = l.at + way * r
+				if water.call("state_at", p).near: continue
+				var high := 0.0
+				for q in 16: high = maxf(high, _m.call("ground_height", p.x + way.x * q, p.z + way.z * q) - l.at.y)
+				if high < best.get("high", 1e9): best = {"high": high, "at": p, "out": way, "level": l.at.y}
+				break
+	return best
 
 func _initialize() -> void:
 	var scene: Node = load("res://node_3d.tscn").instantiate()
@@ -158,6 +174,27 @@ func _initialize() -> void:
 		await _snap("cut0", from, r.at, 6.0)
 		_m.call("deform_box", r.at + Vector3(0, 1.0, 0), Vector3(17, 7, 17))
 		await _snap("cut1", from, r.at, 6.0)
+	if only.has("pit"): # a pit by a lake, deeper than its level: closed first, then let in through a channel, then filled up again
+		var spot := _flat_shore(land.lakes, water)
+		var out: Vector3 = spot.out
+		var level: float = spot.level
+		var pit: Vector3 = spot.at + out * 7.0
+		var from: Vector3 = spot.at + out * 17.0 + Vector3(-out.z, 0, out.x) * 9.0 + Vector3(0, 7.5, 0)
+		var above: Vector3 = spot.at + out * 3.6 + Vector3(0, 21, 0)
+		print("WATER pit ", spot)
+		await _snap("pit0", from, pit - out * 4.0, 8.0)
+		var turn := Basis(Vector3.UP, atan2(-out.z, out.x))
+		_m.call("deform_box", Vector3(pit.x, level + 1.0, pit.z), Vector3(2.8, 4.0, 2.8), turn)
+		await _snap("pit1_closed", from, pit - out * 2.0, 6.0)
+		await _snap("pit1_closed_top", above, spot.at + out * 3.5, 0.3)
+		print("WATER pit closed: ", water.call("state_at", Vector3(pit.x, level - 2.0, pit.z)))
+		_m.call("deform_box", Vector3(spot.at.x, level + 1.0, spot.at.z) + out * 2.0, Vector3(4.4, 2.2, 1.3), turn)
+		for k in 6:
+			await _snap("pit2_open%d" % k, from, pit - out * 2.0, 1.2 if k < 5 else 14.0)
+			print("WATER pit open: ", water.call("state_at", Vector3(pit.x, level - 2.0, pit.z)))
+		await _snap("pit2_open_top", above, spot.at + out * 3.5, 0.3)
+		_m.call("heap_up", spot.at + out * 2.0, Vector2(2.2, 2.2), level + 0.8)
+		await _snap("pit3_shut", from, pit - out * 2.0, 6.0)
 	if only.has("dam"): # a river of the plain is dammed up, then the dam is cut through
 		var rivers: Array = land.rivers.filter(func(r): return not r.frozen and r.width > 7.0 and r.rough < 0.1 and absf(r.at.x) < 500.0 and absf(r.at.z) < 500.0)
 		var r: Dictionary = rivers[int(_arg("n", str(rivers.size() / 2)))] # n=: a stretch well below the outlet
