@@ -6,7 +6,7 @@ extends SceneTree
 ## About a minute for each half: only=stand,run,dig,slide and only=lake,river,rain,enemies,strikes.
 ## Nothing else may run meanwhile (tasklist); compare two runs of each in turns.
 
-const SEED := 424243 # nobody plays here: its edits are wiped
+var SEED := 424243 # nobody plays here: its edits are wiped
 
 var _args := {}
 var _m: Node
@@ -18,11 +18,12 @@ func _initialize() -> void:
 	for a in OS.get_cmdline_user_args():
 		var kv := a.split("=", true, 1)
 		_args[kv[0]] = kv[1] if kv.size() > 1 else true
+	if _args.has("world"): SEED = int(_args.world) # with only=load: a copy of a world somebody has dug up
 	_run()
 
 func _run() -> void:
 	var only: PackedStringArray = String(_args.get("only", "stand,run,dig,slide,lake,river,rain,enemies,strikes")).split(",")
-	if not only.has("load"):
+	if not only.has("load") and not _args.has("world"):
 		var old := "user://saves/worlds/world_%d/" % SEED
 		for sub in ["voxel_deltas/", ""]:
 			if DirAccess.dir_exists_absolute(old + sub): for f in DirAccess.get_files_at(old + sub): DirAccess.remove_absolute(old + sub + f)

@@ -179,6 +179,10 @@ public:
     // PROFESSIONAL NOTE: Загружает воксельные дельты для чанка
     // Возвращает пустой PackedByteArray если файл не существует
     PackedByteArray load_voxel_deltas(int64_t seed, const Vector2i &coords);
+    // SMALL-SAVES: the clock, the pits and the journal of blows are written every ten seconds, and a file costs
+    // the disk and the virus scanner some milliseconds: a worker writes them, one after another in the order they
+    // came. Whoever reads them or removes the folder calls this first (the loads below do it themselves).
+    void finish_writes();
     // WORLD-CLOCK: world_clock.json {"version":1,"world_time":seconds}. Not bound.
     bool save_world_clock(int64_t seed, double p_world_time);
     bool load_world_clock(int64_t seed, double &r_world_time);
@@ -196,6 +200,15 @@ public:
     
     // FIX #17: Публичный сеттер для обновления seed текущего мира (вызывается из VividTerrainManager)
     void set_current_world_seed(int64_t p_seed) { current_world_seed = p_seed; }
+
+private:
+    struct SmallWrite { String path; PackedByteArray data; bool append; };
+    std::vector<SmallWrite> small_writes; // still to do
+    std::mutex small_mutex;
+    bool small_busy = false;   // a worker goes through them
+    int64_t small_task = -1;   // the last one, not waited for yet; main thread
+    void _write_later(const String &p_path, const PackedByteArray &p_data, bool p_append);
+    static void _run_small_writes(void *p_self);
 };
 
 }

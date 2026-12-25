@@ -7,6 +7,7 @@
 #include "../core/vivid_settings.h"
 #include "../core/vivid_audio.h"
 #include <godot_cpp/classes/dir_access.hpp>
+#include <godot_cpp/classes/fast_noise_lite.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/input_map.hpp>
 #include <godot_cpp/classes/json.hpp>
@@ -38,11 +39,15 @@
 #include "../nodes/terrain/vivid_marching_cubes_mesher.h"
 #include "../nodes/terrain/vivid_surface_nets_mesher.h"
 #include "../nodes/terrain/vivid_terrain_persistence.h"
+#include "../nodes/terrain/vivid_sparse_voxel_chunk.h"
 #include "../nodes/terrain/vivid_voxel_edits.h"
+#include "../nodes/terrain/vivid_voxel_sampler.h"
+#include "../data/resources/vivid_biome_data.h"
 #include "../nodes/terrain/vivid_world_save_system.h"
 
 #include <godot_cpp/core/class_db.hpp>
 
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -1174,6 +1179,270 @@ void test_surface_nets_bricks_match_full() {
     char buf[96];
     std::snprintf(buf, sizeof(buf), "full %d bricks %d", (int)(full.indices.size() / 3), brick_tris);
     check(full.indices.size() > 0 && brick_tris == full.indices.size() / 3, "sn.bricks_union_equals_full", buf);
+}
+
+// ===== The ground as a mesher sees it =====
+
+// The noises a real world has: caves and overhangs move the field below the surface.
+Ref<VividBiomeData> test_biome(int p_seed, bool p_caves) {
+    const auto noise = [](int p_s, float p_frequency) {
+        Ref<FastNoiseLite> n;
+        n.instantiate();
+        n->set_seed(p_s);
+        n->set_frequency(p_frequency);
+        return n;
+    };
+    Ref<VividBiomeData> b;
+    b.instantiate();
+    b->set_base_noise(noise(3, 0.01f));
+    if (p_caves) {
+        b->set_cave_noise(noise(5, 0.05f));
+        b->set_overhang_noise(noise(7, 0.03f));
+        b->set_overhang_intensity(0.09f);
+    }
+    b->set_master_seed(p_seed);
+    return b;
+}
+
+// A chunk's density the way VividSparseVoxelChunk works it out, brushes included.
+struct Sampled {
+    VividVoxelGrid grid;
+    float at(int x, int y, int z) const { // world coordinates; NaN outside
+        const int i = x - (int)grid.world_origin.x, j = y - (int)grid.world_origin.y, k = z - (int)grid.world_origin.z;
+        if (i < 0 || j < 0 || k < 0 || i >= grid.size_xz || j >= grid.size_y || k >= grid.size_xz) return NAN;
+        return grid.density[((int64_t)k * grid.size_y + j) * grid.size_xz + i];
+    }
+};
+Sampled sample_ground(const Ref<VividBiomeData> &p_biome, const Vector2i &p_chunk, int p_step, const VividVoxelEdits *p_edits) {
+    constexpr int CS = 32, RES = CS + 1, DEEP = 8;
+    PackedFloat32Array heights;
+    heights.resize(RES * RES);
+    double sum = 0.0;
+    for (int z = 0; z < RES; z++) for (int x = 0; x < RES; x++)
+        sum += heights[z * RES + x] = p_biome->calculate_height((float)(p_chunk.x * CS + x), (float)(p_chunk.y * CS + z));
+    float y0 = 0.0f;
+    int tall = 0;
+    VividVoxelSampler::compute_grid_bounds(heights, DEEP, p_edits ? p_edits->required_floor_y() : FLT_MAX, p_edits ? p_edits->required_ceiling_y() : -FLT_MAX, y0, tall);
+    Sampled out;
+    out.grid = VividVoxelSampler::sample_chunk(p_biome.ptr(), heights, RES, CS, Vector3((float)(p_chunk.x * CS), y0, (float)(p_chunk.y * CS)),
+                                               p_step, (float)(sum / (RES * RES)), DEEP, std::max(tall, RES), 2 * p_step);
+    if (p_edits) p_edits->apply_to_grid(out.grid.density.ptrw(), out.grid.size_xz, out.grid.size_y, out.grid.world_origin, 1.0f);
+    return out;
+}
+
+void test_ground_sampler() {
+    char buf[200];
+    // Bounds by hand: heights 10.2 .. 30.7, 8 m of rock below, 2 planes above.
+    PackedFloat32Array some;
+    some.push_back(10.2f); some.push_back(30.7f); some.push_back(17.0f); some.push_back(12.0f);
+    float y0 = 0.0f, dug_y0 = 0.0f, heap_y0 = 0.0f;
+    int tall = 0, dug_tall = 0, heap_tall = 0;
+    VividVoxelSampler::compute_grid_bounds(some, 8, FLT_MAX, -FLT_MAX, y0, tall);
+    VividVoxelSampler::compute_grid_bounds(some, 8, -5.5f, -FLT_MAX, dug_y0, dug_tall);
+    VividVoxelSampler::compute_grid_bounds(some, 8, FLT_MAX, 40.5f, heap_y0, heap_tall);
+    std::snprintf(buf, sizeof(buf), "%.0f + %d, dug %.0f + %d, heaped %.0f + %d", y0, tall, dug_y0, dug_tall, heap_y0, heap_tall);
+    check(y0 == 2.0f && tall == 32 && dug_y0 == -14.0f && dug_tall == 48 && heap_y0 == 2.0f && heap_tall == 42, "ground.grid_bounds", buf);
+
+    // Without caves the field is the depth under the surface, in metres, at every step: at 1 to the
+    // last bit, coarser only inside the rock and there within what a straight line leaves out.
+    const Ref<VividBiomeData> plain = test_biome(11, false), caves = test_biome(11, true);
+    for (const int step : { 1, 2, 4 }) {
+        const Sampled s = sample_ground(plain, Vector2i(2, -3), step, nullptr);
+        float worst = 0.0f, near_surface = 0.0f;
+        int wrong_side = 0;
+        for (int z = -96; z <= -64; z++) for (int x = 64; x <= 96; x++) {
+            const float h = plain->calculate_height((float)x, (float)z);
+            for (int y = (int)s.grid.world_origin.y; !std::isnan(s.at(x, y, z)); y++) {
+                const float off = std::abs(s.at(x, y, z) - (h - (float)y));
+                worst = std::max(worst, off);
+                if (std::abs(h - (float)y) < 2.0f) near_surface = std::max(near_surface, off);
+                wrong_side += (s.at(x, y, z) >= 0.0f) != ((float)y <= h);
+            }
+        }
+        std::snprintf(buf, sizeof(buf), "step %d: off by %.4f at most, %.4f at the surface, %d on the wrong side", step, worst, near_surface, wrong_side);
+        check(s.grid.is_valid() && wrong_side == 0 && near_surface < 1e-3f && worst < (step == 1 ? 1e-3f : 3.0f), "ground.density_is_depth", buf);
+    }
+    // Caves never move the surface: SURFACE AUTHORITY.
+    {
+        const Sampled s = sample_ground(caves, Vector2i(2, -3), 1, nullptr);
+        int moved = 0, hollow = 0;
+        for (int z = -96; z <= -64; z++) for (int x = 64; x <= 96; x++) {
+            const float h = caves->calculate_height((float)x, (float)z);
+            for (int y = (int)s.grid.world_origin.y; !std::isnan(s.at(x, y, z)); y++) {
+                const float d = s.at(x, y, z), depth = h - (float)y;
+                if (depth <= 0.0f) moved += std::abs(d - depth) > 1e-3f;
+                else hollow += std::abs(d - depth) > 0.01f;
+            }
+        }
+        std::snprintf(buf, sizeof(buf), "%d samples in the air moved, %d in the rock changed", moved, hollow);
+        check(moved == 0 && hollow > 100, "ground.caves_leave_the_surface", buf);
+    }
+}
+
+// Random cuts and heaps, always the same ones.
+struct Rounds {
+    uint32_t state;
+    float next(float p_from, float p_to) {
+        state = state * 1664525u + 1013904223u;
+        return p_from + (p_to - p_from) * (float)(state >> 8) / 16777216.0f;
+    }
+};
+// One random edit around p_at, the same for every store it is given to.
+void random_edit(Rounds &r, const Vector3 &p_at, float p_far, double p_time, const std::vector<std::pair<VividVoxelEdits *, VividEditBounds>> &p_stores) {
+    const Vector3 at = p_at + Vector3(r.next(-p_far, p_far), r.next(-6, 4), r.next(-p_far, p_far));
+    const Basis turned(Vector3(r.next(-1, 1), r.next(-1, 1), r.next(-1, 1.01f)).normalized(), r.next(0, 6.28f));
+    const Vector3 size(r.next(0.6f, 6), r.next(0.6f, 3), r.next(0.6f, 6));
+    const float kind = r.next(0, 6), round = r.next(1, 5);
+    std::vector<VividVoxelEdits::Layer> heap;
+    if (kind >= 5.0f)
+        for (int z = -4; z <= 4; z++) for (int x = -4; x <= 4; x++) {
+            const float high = 3.0f - 0.7f * std::sqrt((float)(x * x + z * z));
+            if (high > 0.1f) heap.push_back({ (int)std::lround(at.x) + x, (int)std::lround(at.z) + z, p_at.y - 4.0f, p_at.y + high, true, 0 });
+        }
+    for (const auto &[e, clip] : p_stores) {
+        if (kind < 1.5f) e->carve_sphere(at, round, clip, p_time);
+        else if (kind < 3.0f) e->carve_box(at, size, turned, clip, p_time);
+        else if (kind < 4.0f) e->carve_cone(at - Vector3(0, 2, 0), r.state % 2 ? 0.7f : 1.2f, 9.0f, clip, p_time);
+        else if (kind < 5.0f) e->carve_wedge(Vector3(at.x, p_at.y, at.z), Vector3(size.x + 2.0f, 0.5f * size.y, 3.0f + size.z), Basis(), clip, p_time);
+        else e->add_layers(heap, p_time, clip);
+    }
+}
+
+// The three ways to ask what a cut left: runs of a column, the density grid, the height of the far mesh.
+void test_cut_models_agree() {
+    char buf[200];
+    int differ = 0, asked = 0, off = 0, cut = 0, heaped = 0, first = -1;
+    float worst = 0.0f;
+    for (int round = 0; round < 60; round++) {
+        Rounds r{ 7919u * (uint32_t)(round + 1) };
+        const float h = 20.0f + r.next(0.05f, 0.95f);
+        const int natural = (int)std::floor(h);
+        VividVoxelEdits e;
+        for (int k = 0; k < 1 + round % 7; k++) random_edit(r, Vector3(0, h, 0), 7.0f, 1.0 + k, { { &e, VividEditBounds() } });
+        constexpr int SIDE = 25, TALL = 40;
+        Grid g = plane_grid(SIDE, TALL, h);
+        e.apply_to_grid(g.d.data(), SIDE, TALL, Vector3(-12, 0, -12), 1.0f);
+        std::vector<std::pair<int, int>> runs;
+        for (int z = 0; z < SIDE; z++) for (int x = 0; x < SIDE; x++) {
+            runs = { { INT_MIN, natural } };
+            e.cut_column(x - 12, z - 12, runs);
+            int top = INT_MIN;
+            for (const auto &q : runs) top = std::max(top, q.second);
+            for (int y = 0; y < TALL; y++) {
+                bool solid = false;
+                for (const auto &q : runs) solid = solid || (y >= q.first && y <= q.second);
+                const bool wrong = solid != (g.at(x, y, z) >= 0.0f);
+                if (wrong && first < 0) first = round;
+                differ += wrong;
+                asked++;
+            }
+            // The surface lies between the last solid sample and the next one.
+            const float height = e.carve_height((float)(x - 12), (float)(z - 12), h);
+            const float miss = std::max((float)top - height, height - (float)(top + 1));
+            worst = std::max(worst, miss);
+            off += miss > 0.011f;
+            cut += top < natural; heaped += top > natural;
+        }
+    }
+    std::snprintf(buf, sizeof(buf), "%d of %d samples differ, first in round %d", differ, asked, first);
+    check(differ == 0, "ground.column_is_the_grid", buf);
+    std::snprintf(buf, sizeof(buf), "%d of %d columns off, by %.3f m at most; %d cut, %d heaped up", off, 60 * 25 * 25, worst, cut, heaped);
+    check(off == 0 && cut > 2000 && heaped > 200, "ground.height_is_the_grid", buf);
+}
+
+// Two chunks side by side, each with heights, bounds and brushes of its own, meet in one surface.
+void test_ground_seams() {
+    char buf[240];
+    const Ref<VividBiomeData> biome = test_biome(11, true);
+    for (const int step : { 1, 2, 4 }) {
+        int samples = 0, differ = 0, shared = 0, torn = 0, other_floor = 0, first = -1;
+        float worst = 0.0f, apart = 0.0f;
+        for (int round = 0; round < 8; round++) {
+            Rounds r{ 104729u * (uint32_t)(round + 1) };
+            const Vector2i a(round * 5 - 17, 3 - round * 2), b = a + (round % 2 ? Vector2i(0, 1) : Vector2i(1, 0));
+            const bool along_x = b.x != a.x;
+            const float bx = (float)(b.x * 32) + (along_x ? 0.0f : 16.0f), bz = (float)(b.y * 32) + (along_x ? 16.0f : 0.0f);
+            VividVoxelEdits ea, eb;
+            for (int k = 0; round > 0 && k < 6; k++)
+                random_edit(r, Vector3(bx, biome->calculate_height(bx, bz), bz), 9.0f, 1.0 + k,
+                            { { &ea, VividSparseVoxelChunk::sampled_region(a, 32) }, { &eb, VividSparseVoxelChunk::sampled_region(b, 32) } });
+            const float deep = std::min(ea.required_floor_y(), eb.required_floor_y());
+            if (deep < 1e8f) { ea.require_floor_y(deep); eb.require_floor_y(deep); } // as _apply_brush does
+            const Sampled sa = sample_ground(biome, a, step, &ea), sb = sample_ground(biome, b, step, &eb);
+            other_floor += sa.grid.world_origin.y != sb.grid.world_origin.y;
+            const int y0 = (int)std::max(sa.grid.world_origin.y, sb.grid.world_origin.y);
+            const Vector3 o = sb.grid.world_origin;
+            for (int k = 0; k < sb.grid.size_xz; k++) for (int i = 0; i < sb.grid.size_xz; i++)
+                for (int y = y0;; y++) {
+                    const int x = (int)o.x + i, z = (int)o.z + k;
+                    const float da = sa.at(x, y, z), db = sb.at(x, y, z);
+                    if (std::isnan(da) || std::isnan(db)) break;
+                    samples++;
+                    const float d = std::abs(da - db);
+                    if (d > 1e-4f) { differ++; if (first < 0) first = round; }
+                    worst = std::max(worst, d);
+                }
+            const auto mesh = [step](const Sampled &s) {
+                return VividSurfaceNetsMesher::generate_mesh(s.grid.density.ptr(), s.grid.size_xz, s.grid.size_xz - 1, step, s.grid.world_origin.y, s.grid.size_y, 0.6f, 2 * step, 2 * step);
+            };
+            const VividSurfaceNetsMesher::MeshData ma = mesh(sa), mb = mesh(sb);
+            // What b has outside its own ground is the last row of a.
+            for (int64_t i = 0; i < mb.vertices.size(); i++) {
+                const Vector3 v = mb.vertices[i];
+                const float over = along_x ? v.x : v.z, side = along_x ? v.z : v.x;
+                if (over >= 0.0f || side < 1.0f || side > 31.0f) continue;
+                const Vector3 there = v + (along_x ? Vector3(32, 0, 0) : Vector3(0, 0, 32));
+                float nearest = 1e9f;
+                for (int64_t k = 0; k < ma.vertices.size(); k++) nearest = std::min(nearest, (ma.vertices[k] - there).length_squared());
+                shared++;
+                torn += nearest > 1e-6f;
+                apart = std::max(apart, std::sqrt(nearest));
+            }
+        }
+        std::snprintf(buf, sizeof(buf), "step %d: %d of %d samples differ, by %.4f at most, first in round %d; %d of 8 pairs start at other depths", step, differ, samples, worst, first, other_floor);
+        check(samples > 10000 && differ == 0 && other_floor > 0, "ground.neighbours_sample_alike", buf);
+        std::snprintf(buf, sizeof(buf), "step %d: %d of %d vertices on the seam have no partner, %.4f m at most", step, torn, shared, apart);
+        check(shared > 100 && torn == 0, "ground.seam_is_closed", buf);
+    }
+}
+
+// The same land at steps 1, 2 and 4. On a slope that is a plane a coarse mesh lies in the same plane; on
+// real land it may cut corners, but no further than the land bends within a step.
+void test_ground_steps() {
+    char buf[200];
+    const Ref<VividBiomeData> plain = test_biome(11, false);
+    for (const int step : { 1, 2, 4 }) {
+        const int halo = 2 * step, side = 33 + 2 * halo;
+        PackedFloat32Array slope;
+        slope.resize(side * side);
+        const auto plane = [](float x, float z) { return 21.3f + 0.31f * x - 0.17f * z; };
+        for (int z = 0; z < side; z++) for (int x = 0; x < side; x++) slope[z * side + x] = plane((float)(x - halo), (float)(z - halo));
+        float y0 = 0.0f;
+        int tall = 0;
+        VividVoxelSampler::compute_grid_bounds(slope, 8, FLT_MAX, -FLT_MAX, y0, tall);
+        tall = std::max(tall, side);
+        const PackedFloat32Array d = VividVoxelSampler::build_density_grid(plain.ptr(), slope, side, side - 1, Vector3((float)-halo, y0, (float)-halo), step, plane(16, 16), 8, tall);
+        const VividSurfaceNetsMesher::MeshData m = VividSurfaceNetsMesher::generate_mesh(d.ptr(), side, side - 1, step, y0, tall, 0.6f, halo, halo);
+        float off = 0.0f;
+        for (int64_t i = 0; i < m.vertices.size(); i++) off = std::max(off, std::abs(m.vertices[i].y - plane(m.vertices[i].x, m.vertices[i].z)));
+        const int cells = 32 / step;
+        std::snprintf(buf, sizeof(buf), "step %d: %d vertices, %.4f m off the slope", step, (int)m.vertices.size(), off);
+        check(m.vertices.size() >= cells * cells && off < 0.02f, "ground.a_slope_is_a_slope", buf);
+
+        const Vector2i c(2, -3);
+        const Sampled s = sample_ground(plain, c, step, nullptr);
+        const VividSurfaceNetsMesher::MeshData land = VividSurfaceNetsMesher::generate_mesh(s.grid.density.ptr(), s.grid.size_xz, s.grid.size_xz - 1, step, s.grid.world_origin.y, s.grid.size_y, 0.6f, halo, halo);
+        float worst = 0.0f, bends = 0.0f;
+        const auto height = [&](float x, float z) { return plain->calculate_height(64.0f + x, -96.0f + z); };
+        for (int z = 0; z <= 32; z += step) for (int x = 0; x <= 32; x += step) {
+            const float w = (float)step;
+            bends = std::max(bends, std::abs(height(x - w, z) + height(x + w, z) - 2.0f * height(x, z)));
+            bends = std::max(bends, std::abs(height(x, z - w) + height(x, z + w) - 2.0f * height(x, z)));
+        }
+        for (int64_t i = 0; i < land.vertices.size(); i++) worst = std::max(worst, std::abs(land.vertices[i].y - height(land.vertices[i].x, land.vertices[i].z)));
+        std::snprintf(buf, sizeof(buf), "step %d: %.3f m off the land, it bends by %.3f m", step, worst, bends);
+        check(land.vertices.size() > 0 && worst < bends + 0.05f, "ground.steps_show_one_land", buf);
+    }
 }
 
 void test_marching_cubes_plane() {
@@ -2376,6 +2645,10 @@ int VividSelfTest::run() {
     test_surface_nets_plane();
     test_surface_nets_bricks_match_full();
     test_surface_nets_skirts();
+    test_ground_sampler();
+    test_cut_models_agree();
+    test_ground_seams();
+    test_ground_steps();
     test_input_bindings();
     test_sound_mix();
     test_beam_optics();

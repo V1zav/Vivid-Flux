@@ -16,7 +16,7 @@ using namespace godot;
 
 VividTerrainPersistence::VividTerrainPersistence() {}
 
-VividTerrainPersistence::~VividTerrainPersistence() { _finish_write(true); }
+VividTerrainPersistence::~VividTerrainPersistence() { _finish_reads(); _finish_write(true); }
 
 void VividTerrainPersistence::init(VividWorldSaveSystem *p_save_system) {
     save_system_ref = p_save_system;
@@ -194,6 +194,7 @@ void VividTerrainPersistence::save_some_edits(int seed) {
 }
 
 void VividTerrainPersistence::save_all_edits(int seed) {
+    _finish_reads();
     _finish_write(true);
     if (stores_seed != seed || !save_system_ref) return;
     for (KeyValue<Vector2i, Store> &pair : stores) {
@@ -205,6 +206,7 @@ void VividTerrainPersistence::save_all_edits(int seed) {
 }
 
 void VividTerrainPersistence::forget_edits() {
+    _finish_reads();
     _finish_write(true);
     stores.clear();
     edited_chunks_loaded = false;
@@ -228,6 +230,7 @@ std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::loaded_edits_of(int se
 
 std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::edits_of(int seed, const Vector2i &coords, bool p_create, int chunk_size) {
     if (stores_seed != seed) {
+        _finish_reads();
         _finish_write(true);
         stores.clear();
         stores_seed = seed;
@@ -257,18 +260,62 @@ std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::edits_of(int seed, con
     return s.edits;
 }
 
-std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::_read(int seed, const Vector2i &coords, uint32_t &r_version) {
-    if (!save_system_ref) return nullptr;
-    const PackedByteArray file = save_system_ref->load_voxel_deltas(seed, coords);
+void VividTerrainPersistence::_run_read(void *p_read) {
+    Read &r = *static_cast<Read *>(p_read);
+    const Ref<FileAccess> f = FileAccess::open(r.path, FileAccess::READ);
+    if (f.is_null()) return;
+    const PackedByteArray file = f->get_buffer((int64_t)f->get_length());
     uint32_t raw_size = 0;
     if (file.size() >= 4) std::memcpy(&raw_size, file.ptr(), 4);
-    if (raw_size == 0 || raw_size > MAX_EDIT_BLOB) return nullptr;
+    if (raw_size == 0 || raw_size > MAX_EDIT_BLOB) return;
     const PackedByteArray plain = file.slice(4).decompress((int64_t)raw_size, FileAccess::COMPRESSION_ZSTD);
     auto edits = std::make_shared<VividVoxelEdits>();
-    if ((uint32_t)plain.size() != raw_size || !edits->deserialize(plain.ptr(), raw_size, &r_version)) {
+    if ((uint32_t)plain.size() == raw_size && edits->deserialize(plain.ptr(), raw_size, &r.version)) r.edits = edits;
+}
+
+void VividTerrainPersistence::read_ahead(int seed, const Vector2i &p_center, int p_radius) {
+    if (!save_system_ref || (stores_seed != seed && !stores.is_empty())) return; // the first edits_of() changes the world
+    stores_seed = seed;
+    for (const Vector2i &c : edited_chunks_of(seed)) {
+        if (std::abs(c.x - p_center.x) > p_radius || std::abs(c.y - p_center.y) > p_radius) continue;
+        if (stores.has(c) || reads.count({ c.x, c.y })) continue;
+        auto r = std::make_unique<Read>();
+        r->coords = c;
+        r->path = save_system_ref->voxel_deltas_path(seed, c);
+        r->task = WorkerThreadPool::get_singleton()->add_native_task(&VividTerrainPersistence::_run_read, r.get(), true);
+        reads[{ c.x, c.y }] = std::move(r);
+    }
+}
+
+bool VividTerrainPersistence::is_reading(const Vector2i &coords) const {
+    const auto at = reads.find({ coords.x, coords.y });
+    return at != reads.end() && !WorkerThreadPool::get_singleton()->is_task_completed(at->second->task);
+}
+
+void VividTerrainPersistence::_finish_reads() {
+    for (const auto &[c, r] : reads) WorkerThreadPool::get_singleton()->wait_for_task_completion(r->task);
+    reads.clear();
+}
+
+std::shared_ptr<VividVoxelEdits> VividTerrainPersistence::_read(int seed, const Vector2i &coords, uint32_t &r_version) {
+    if (!save_system_ref) return nullptr;
+    std::unique_ptr<Read> r;
+    const auto ahead = reads.find({ coords.x, coords.y });
+    if (ahead != reads.end()) {
+        WorkerThreadPool::get_singleton()->wait_for_task_completion(ahead->second->task);
+        r = std::move(ahead->second);
+        reads.erase(ahead);
+    } else {
+        r = std::make_unique<Read>();
+        r->path = save_system_ref->voxel_deltas_path(seed, coords);
+        if (!FileAccess::file_exists(r->path)) return nullptr;
+        _run_read(r.get());
+    }
+    if (!r->edits) {
         VIVID_ERR("[EDIT-PERSIST] chunk ", coords, ": saved edit file is not a valid edit store; ignored");
         return nullptr;
     }
-    VIVID_LOG("[EDIT-PERSIST] restored chunk ", coords, " edits=", edits->edit_count());
-    return edits;
+    r_version = r->version;
+    VIVID_LOG("[EDIT-PERSIST] restored chunk ", coords, " edits=", r->edits->edit_count());
+    return r->edits;
 }

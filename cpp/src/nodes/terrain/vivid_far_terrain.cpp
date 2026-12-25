@@ -235,6 +235,7 @@ void VividFarTerrain::process(const Vector3 &p_player_pos) {
     if (!to_load.empty()) { // a file or two a frame; when all are read the shell is built again
         const uint64_t t0 = vivid_prof::now_usec();
         while (!to_load.empty() && vivid_prof::now_usec() - t0 < 1000) {
+            if (manager->persistence.is_reading(to_load.back())) return; // EDITS-AHEAD
             manager->edits_of(to_load.back());
             if (manager->water) manager->water->edited(to_load.back());
             to_load.pop_back();

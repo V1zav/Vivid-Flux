@@ -11,9 +11,11 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/fast_noise_lite.hpp>
+#include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -28,7 +30,7 @@ VividWorldSaveSystem::VividWorldSaveSystem() {
     current_world_seed = -1;
 }
 
-VividWorldSaveSystem::~VividWorldSaveSystem() {}
+VividWorldSaveSystem::~VividWorldSaveSystem() { finish_writes(); }
 
 // ========================================================================
 // PROFESSIONAL NOTE: Определение базовой директории сохранений
@@ -947,6 +949,7 @@ bool VividWorldSaveSystem::load_player_data(int64_t seed, Vector3 &out_position,
 // ========================================================================
 
 bool VividWorldSaveSystem::delete_world_folder(int64_t seed) {
+    finish_writes();
     std::lock_guard<std::mutex> lock(io_mutex);
     
     String world_dir = get_world_dir(seed);
@@ -1055,24 +1058,64 @@ bool VividWorldSaveSystem::replace_file(const String &p_path, const PackedByteAr
     return false;
 }
 
+void VividWorldSaveSystem::_write_later(const String &p_path, const PackedByteArray &p_data, bool p_append) {
+    bool start = false;
+    {
+        std::lock_guard<std::mutex> lock(small_mutex);
+        small_writes.push_back({ ProjectSettings::get_singleton()->globalize_path(p_path), p_data, p_append });
+        start = !small_busy;
+        small_busy = true;
+    }
+    if (!start) return;
+    WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+    if (small_task >= 0) pool->wait_for_task_completion(small_task); // it has nothing left to do
+    small_task = pool->add_native_task(&VividWorldSaveSystem::_run_small_writes, this);
+}
+
+void VividWorldSaveSystem::_run_small_writes(void *p_self) {
+    VividWorldSaveSystem &s = *static_cast<VividWorldSaveSystem *>(p_self);
+    while (true) {
+        SmallWrite w;
+        {
+            std::lock_guard<std::mutex> lock(s.small_mutex);
+            if (s.small_writes.empty()) { s.small_busy = false; return; }
+            w = s.small_writes.front();
+            s.small_writes.erase(s.small_writes.begin());
+        }
+        bool ok = false;
+        if (w.append) {
+            const std::filesystem::path path = std::filesystem::u8path(w.path.utf8().get_data());
+            std::error_code err;
+            std::filesystem::create_directories(path.parent_path(), err);
+            std::ofstream out(path, std::ios::binary | std::ios::app);
+            out.write(reinterpret_cast<const char *>(w.data.ptr()), (std::streamsize)w.data.size());
+            out.close();
+            ok = !out.fail();
+        } else {
+            ok = replace_file(w.path, w.data);
+        }
+        if (!ok) VIVID_ERR_WORKER("[SAVE] cannot write %s", w.path.utf8().get_data());
+    }
+}
+
+void VividWorldSaveSystem::finish_writes() {
+    if (small_task < 0) return;
+    WorkerThreadPool::get_singleton()->wait_for_task_completion(small_task);
+    small_task = -1;
+}
+
 bool VividWorldSaveSystem::save_world_clock(int64_t seed, double p_world_time) {
     std::lock_guard<std::mutex> lock(io_mutex);
     const String dir = get_world_dir(seed);
-    if (!_ensure_directory(dir)) return false;
     Dictionary d;
     d["version"] = 1;
     d["world_time"] = p_world_time;
-    Ref<FileAccess> f = FileAccess::open(dir + String("world_clock.json"), FileAccess::WRITE);
-    if (f.is_null()) {
-        VIVID_ERR("[CLOCK] cannot write world_clock.json for seed ", seed);
-        return false;
-    }
-    f->store_string(JSON::stringify(d));
-    f->close();
+    _write_later(dir + String("world_clock.json"), JSON::stringify(d).to_utf8_buffer(), false);
     return true;
 }
 
 bool VividWorldSaveSystem::load_world_clock(int64_t seed, double &r_world_time) {
+    finish_writes();
     std::lock_guard<std::mutex> lock(io_mutex);
     const String path = get_world_dir(seed) + String("world_clock.json");
     if (!FileAccess::file_exists(path)) return false;
@@ -1090,21 +1133,15 @@ bool VividWorldSaveSystem::save_water(int64_t seed, const Array &p_pits) {
     std::lock_guard<std::mutex> lock(io_mutex);
     const String path = get_world_dir(seed) + String("water.json");
     if (p_pits.is_empty() && !FileAccess::file_exists(path)) return true;
-    if (!_ensure_directory(get_world_dir(seed))) return false;
     Dictionary d;
     d["version"] = 1;
     d["pits"] = p_pits;
-    Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
-    if (f.is_null()) {
-        VIVID_ERR("[WATER] cannot write water.json for seed ", seed);
-        return false;
-    }
-    f->store_string(JSON::stringify(d));
-    f->close();
+    _write_later(path, JSON::stringify(d).to_utf8_buffer(), false);
     return true;
 }
 
 Array VividWorldSaveSystem::load_water(int64_t seed) {
+    finish_writes();
     std::lock_guard<std::mutex> lock(io_mutex);
     const String path = get_world_dir(seed) + String("water.json");
     if (!FileAccess::file_exists(path)) return Array();
@@ -1117,20 +1154,15 @@ Array VividWorldSaveSystem::load_water(int64_t seed) {
 bool VividWorldSaveSystem::save_blows(int64_t seed, const std::vector<uint8_t> &p_records, bool p_append) {
     std::lock_guard<std::mutex> lock(io_mutex);
     const String dir = get_world_dir(seed), path = dir + String("blows.log");
-    if (!_ensure_directory(dir)) return false;
-    const bool there = p_append && FileAccess::file_exists(path);
-    Ref<FileAccess> f = FileAccess::open(path, there ? FileAccess::READ_WRITE : FileAccess::WRITE);
-    if (f.is_null()) {
-        VIVID_ERR("[HISTORY] cannot write blows.log for seed ", seed);
-        return false;
-    }
-    if (there) f->seek_end();
-    f->store_buffer(p_records.data(), p_records.size());
-    f->close();
+    PackedByteArray data;
+    data.resize((int64_t)p_records.size());
+    if (!p_records.empty()) std::memcpy(data.ptrw(), p_records.data(), p_records.size());
+    _write_later(path, data, p_append);
     return true;
 }
 
 PackedByteArray VividWorldSaveSystem::load_blows(int64_t seed) {
+    finish_writes();
     std::lock_guard<std::mutex> lock(io_mutex);
     const String path = get_world_dir(seed) + String("blows.log");
     return FileAccess::file_exists(path) ? FileAccess::get_file_as_bytes(path) : PackedByteArray();

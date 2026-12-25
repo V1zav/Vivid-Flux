@@ -8,6 +8,7 @@
 #include <godot_cpp/templates/hash_set.hpp>
 #include <godot_cpp/templates/list.hpp>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -72,6 +73,10 @@ public:
     std::shared_ptr<VividVoxelEdits> edits_of(int seed, const Vector2i &coords, bool p_create, int chunk_size);
     // Already in memory, or null.
     std::shared_ptr<VividVoxelEdits> loaded_edits_of(int seed, const Vector2i &coords) const;
+    // EDITS-AHEAD: files of the edited chunks around are read and unpacked on workers before anybody asks for
+    // them. edits_of() takes what is ready, waits for the one it needs, reads itself what nobody began.
+    void read_ahead(int seed, const Vector2i &p_center, int p_radius);
+    bool is_reading(const Vector2i &coords) const; // asked now it would have to wait
     // SAVE-WORKER: one write at a time, on a worker, from a snapshot. One writer is what keeps the
     // order: an older state of a chunk cannot land on top of a newer one. The write carries its own
     // path, so it belongs to its world whatever happens to the seed meanwhile; and nothing below
@@ -103,6 +108,16 @@ private:
     };
     HashMap<Vector2i, Store> stores;
     int stores_seed = 0;
+    struct Read {
+        Vector2i coords;
+        String path;
+        std::shared_ptr<VividVoxelEdits> edits; // null: not a valid file
+        uint32_t version = 0;
+        int64_t task = 0;
+    };
+    std::map<std::pair<int, int>, std::unique_ptr<Read>> reads; // the workers' until their tasks are over
+    static void _run_read(void *p_read); // on a worker, or right here
+    void _finish_reads(); // of a world that is left
     std::shared_ptr<VividVoxelEdits> _read(int seed, const Vector2i &coords, uint32_t &r_version);
 
     struct Write {

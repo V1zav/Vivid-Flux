@@ -233,6 +233,7 @@ void VividTerrainManager::_process(double delta) {
     world_time += delta * (double)time_scale;
     clock_save_accum += delta;
     if (clock_save_accum >= CLOCK_SAVE_PERIOD) {
+        VIVID_PROF_SCOPE(PERSIST);
         clock_save_accum = 0.0;
         _save_world_clock();
     }
@@ -395,6 +396,7 @@ void VividTerrainManager::update_streaming(const Vector2i &current_chunk) {
             "). Active Chunks: ", active_chunks.size());
     }
 
+    if (!is_editor_mode) persistence.read_ahead(seed, current_chunk, render_distance + 6); // EDITS-AHEAD
     streamer.update_streaming(current_chunk, is_editor_mode, render_distance,
                               hysteresis_chunks, chunk_size, seed,
                               use_voxel_mode ? 1 : 0, collision_radius_chunks);
@@ -1456,6 +1458,7 @@ void VividTerrainManager::begin_shutdown() {
     // runs before any chunk leaves the tree, so their own EXIT_TREE save would find no manager.
     persist_all_voxel_edits();
     _save_world_clock();
+    if (save_system) save_system->finish_writes();
 
     int detached = 0;
     for (const KeyValue<Vector2i, VividTerrainChunk*> &pair : active_chunks) {
