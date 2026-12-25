@@ -144,6 +144,7 @@ func _go(from: Vector3, to: Vector3, wait: float) -> void:
 
 func _measure(what: String, seconds: float, step := Callable()) -> void:
 	_free_run()
+	if what != "load": await create_timer(0.4).timeout # the switch itself costs a frame of 20 ms
 	var times: PackedFloat32Array = []
 	var gpu: PackedFloat32Array = []
 	var began := Time.get_ticks_usec()
