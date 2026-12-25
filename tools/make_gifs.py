@@ -95,6 +95,6 @@ if __name__ == "__main__":
         if group != last: page.append(f"<h2>{group[3:]}</h2>"); last = group
         page.append(f'<figure><img loading="lazy" src="{name}" alt="{title}"><figcaption>{title}{" — " + keys if keys else ""} <small>{name}</small></figcaption></figure>')
     (to / "index.html").write_text('<!doctype html><html lang="ru"><meta charset="utf-8"><title>Движения Велы</title><style>body{background:#121218;color:#eee;font:16px "Segoe UI",sans-serif;margin:24px}'
-        "figure{display:inline-block;width:min(560px,94vw);margin:0 16px 24px 0;vertical-align:top}img{width:100%;border-radius:6px}small{color:#888}h2{margin:32px 0 12px}</style>"
+        "figure{display:inline-block;width:min(560px,100%);margin:0 16px 24px 0;vertical-align:top}img{width:100%;border-radius:6px}small{color:#888}h2{margin:32px 0 12px}</style>"
         f"<h1>Движения Велы: {len(made)}</h1>" + "\n".join(page), encoding="utf-8")
     print(len(made), "gifs,", round(sum(m[4] for m in made) / 1e6), "MB")
